@@ -157,8 +157,9 @@ def _text(value: Any) -> str:
 
 
 def _tag_meta(tag: str, *, latest: dict[str, Any] | None = None) -> dict[str, Any]:
-    """{prev, days, rc_count} of a release: tag metadata, read from Git (milliseconds)."""
-    if tag == rs.LATEST_RELEASE:
+    """{prev, days, rc_count} of a release: tag metadata, read from Git (milliseconds). `latest`: the range
+    info of 'latest' or of a prospective release (`compute_release_stats(cycle=)`), read instead of the tags."""
+    if tag == rs.LATEST_RELEASE or latest is not None:
         info = latest or rs.latest_info()
         prev_name = info["prev"]
         prev_sha = info["prev_sha"]
@@ -294,9 +295,16 @@ def _new_employers() -> dict[str, dict[str, Any]]:
     return defaultdict(lambda: {"commits": 0, "authors": set()})
 
 
-def compute_release_stats(tag: str, progress: Callable | None = None, *, latest: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Release stats from Git: the release's commit pass, `git rev-list --count --merges`, `git diff --shortstat`."""
-    info = (latest or rs.latest_info()) if tag == rs.LATEST_RELEASE else None
+def compute_release_stats(tag: str, progress: Callable | None = None, *, latest: dict[str, Any] | None = None,
+                          cycle: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Release stats from Git: the release's commit pass, `git rev-list --count --merges`, `git diff --shortstat`.
+    `cycle` (`release_service.release_cycle()` of a release candidate whose final release is not tagged): the
+    prospective release `base..rc` instead of the candidate's own range, reported as `cycle["release"]`."""
+    if cycle is not None:
+        info: dict[str, Any] | None = {"prev": cycle["base"], "prev_sha": cycle["base_sha"], "sha": cycle["head_sha"],
+                                       "rc_count": cycle["rc_count"]}
+    else:
+        info = (latest or rs.latest_info()) if tag == rs.LATEST_RELEASE else None
     if info is not None:
         prev, sha = info["prev_sha"], info["sha"]
         commits = rs.release_commits_now(tag, range_override=(prev, sha))
@@ -360,11 +368,14 @@ def compute_release_stats(tag: str, progress: Callable | None = None, *, latest:
             first_timers = [k for k, t in earliest.items() if k in first_seen and first_seen[k] >= t]
     else:
         first_timers = None
-    return _report(tag, "git", commits=len(commits), merges=merges,
-                   diffstat=(int(m_files.group(1)) if m_files else None, int(m_add.group(1)) if m_add else 0,
-                             int(m_del.group(1)) if m_del else 0),
-                   authors=authors, roles=roles, names=names, employers=employers, first_timers=first_timers,
-                   latest=info)
+    out = _report(tag, "git", commits=len(commits), merges=merges,
+                  diffstat=(int(m_files.group(1)) if m_files else None, int(m_add.group(1)) if m_add else 0,
+                            int(m_del.group(1)) if m_del else 0),
+                  authors=authors, roles=roles, names=names, employers=employers, first_timers=first_timers,
+                  latest=info)
+    if cycle is not None:
+        out.update(release=cycle["release"], prospective=True)
+    return out
 
 
 def _release_range(tag: str) -> dict[str, Any] | None:
@@ -509,17 +520,18 @@ def _check_release(tag: str) -> None:
         raise HTTPException(status_code=404, detail=f"Not a release of this repository: {tag}")
 
 
-def _stats_key(tag: str, *, latest: dict[str, Any] | None = None) -> str:
+def _stats_key(tag: str, *, latest: dict[str, Any] | None = None, cycle: dict[str, Any] | None = None) -> str:
+    if cycle is not None:
+        return f"{get_active_repo_name()}|stats|{REPORT_FORMAT}|cycle|{cycle['base_sha'] or '-'}|{cycle['head_sha']}|{cycle['rc_count']}"
     if tag == rs.LATEST_RELEASE:
         info = latest or rs.latest_info()
         return f"{get_active_repo_name()}|stats|{REPORT_FORMAT}|latest|{info['prev_sha'] or '-'}|{info['sha']}|{info['rc_count']}"
     return f"{get_active_repo_name()}|stats|{REPORT_FORMAT}|{rs.tag_commits()[tag]}"
 
 
-def release_stats(tag: str, wait: float = 0.0) -> dict[str, Any]:
-    """Job state of a release's stats: from the parser's tables when they cover it (answered at once),
+def _own_release_stats(tag: str, wait: float) -> dict[str, Any]:
+    """Job state of a release's own stats: from the parser's tables when they cover it (answered at once),
     else the Git job (202 while it builds, cached on disk per tag commit)."""
-    _check_release(tag)
     if tag == rs.LATEST_RELEASE:
         info = rs.latest_info()
         ck = _stats_key(tag, latest=info)
@@ -529,6 +541,34 @@ def release_stats(tag: str, wait: float = 0.0) -> dict[str, Any]:
         return {"state": "done", "result": hit}
     ck = _stats_key(tag)
     return _job(f"insights:{ck}", lambda p: compute_release_stats(tag, p), ck, wait)
+
+
+def _with_result(state: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    """`state` with `fields` merged into a copy of its finished result (job results are shared: never mutated)."""
+    if state.get("state") != "done" or not isinstance(state.get("result"), dict):
+        return state
+    return {**state, "result": {**state["result"], **fields}}
+
+
+def release_stats(tag: str, wait: float = 0.0, *, cycle: bool = False) -> dict[str, Any]:
+    """Job state of a release's stats; the result carries `cycle` (`release_service.release_cycle()`: the release a
+    release candidate, or 'latest' past its first -rc, belongs to; else None).
+
+    `cycle=True` on such a revision answers the stats of that release instead: the final release's own stats
+    when it is tagged, else the prospective release `base..rc` (`prospective: true`, a Git job cached per range;
+    'latest' already spans `base..head`, so its own stats are relabelled). On any other revision it is ignored."""
+    _check_release(tag)
+    info = rs.release_cycle(tag)
+    if not cycle or info is None:
+        state = _own_release_stats(tag, wait)
+    elif not info["prospective"]:
+        state = _own_release_stats(info["final"], wait)
+    elif tag == rs.LATEST_RELEASE:
+        state = _with_result(_own_release_stats(tag, wait), release=info["release"], prospective=True)
+    else:
+        ck = _stats_key(tag, cycle=info)
+        state = _job(f"insights:{ck}", lambda p, _c=info: compute_release_stats(tag, p, cycle=_c), ck, wait)
+    return _with_result(state, cycle=info)
 
 
 def release_stats_series(tags: list[str]) -> list[dict[str, Any]]:
@@ -1418,6 +1458,9 @@ def _pull_threads(commit_ids: list[int]) -> dict[int, dict[str, Any]]:
 
 
 def merge_window(tag: str, wait: float = 0.0) -> dict[str, Any]:
+    # An -rc of the unreleased cycle has no final release yet: its merge window is the 'latest' one
+    if rs.is_latest_cycle_tag(tag):
+        tag = rs.LATEST_RELEASE
     _check_release(tag)
     if tag == rs.LATEST_RELEASE:
         info = rs.latest_info()

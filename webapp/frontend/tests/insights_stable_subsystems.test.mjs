@@ -225,6 +225,35 @@ test("InsightsView passes AbortSignal to resolveInsightsTag, preserves _resolveE
   view.dispose();
 });
 
+test("api.resolveInsightsTag shares one request between concurrent asks; an aborted caller does not cancel it", async () => {
+  const realFetchJson = api._fetchJson;
+  let calls = 0;
+  let release;
+  api._fetchJson = (url) => {
+    calls++;
+    return new Promise((r) => { release = () => r({ data: { rev: "v7.4-rc1", tag: "v7.4-rc1", exact: true, latest: true, final: null } }); });
+  };
+  try {
+    api.clearInsightsResolveMemo();
+    const ctl = new AbortController();
+    const first = api.resolveInsightsTag("v7.4-rc1", { signal: ctl.signal });
+    const second = api.resolveInsightsTag("v7.4-rc1");
+    ctl.abort();
+    await assert.rejects(first, (e) => e.name === "AbortError");
+    release();
+    assert.equal((await second).latest, true);
+    assert.equal(calls, 1);
+    // Not permanent (an unreleased -rc): asked again once the shared request settled
+    const third = api.resolveInsightsTag("v7.4-rc1");
+    release();
+    await third;
+    assert.equal(calls, 2);
+  } finally {
+    api._fetchJson = realFetchJson;
+    api.clearInsightsResolveMemo();
+  }
+});
+
 test("api.clearInsightsResolveMemo and sync.isInsightsCacheKey scope invalidation per repo", () => {
   api._insightsResolveMemo.set("linux|v6.6", { tag: "v6.6" });
   api._insightsResolveMemo.set("man-pages|man-pages-6.9", { tag: "man-pages-6.9" });

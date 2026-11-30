@@ -27,7 +27,11 @@ export function insightsSections() {
  * tab's header revision (`GET /webapi/insights/resolve`).
  */
 export function resolveSectionRelease(sectionId, resolved, fallbackVersion = "") {
-  if (!resolved) return fallbackVersion || "";
+  if (!resolved) {
+    // Unresolved: a merge window is only asked of 'latest' or a final release, never an -rc or stable tag
+    if (sectionId === "merge-window" && fallbackVersion !== "latest" && !parseTag(fallbackVersion)?.final) return "";
+    return fallbackVersion || "";
+  }
   if (sectionId === "merge-window") {
     if (resolved.rev === "latest" || (resolved.latest && (!resolved.exact || !resolved.final))) return "latest";
     return resolved.final || "";
@@ -60,9 +64,11 @@ export class InsightsView extends SectionedView {
   async prepareRender() {
     this.resolved = null;
     this._resolveError = null;
-    this.abort?.abort();
-    this.abort = new AbortController();
-    const signal = this.abort.signal;
+    // Its own controller: a list reload (which aborts `this.abort`) must not cancel the resolve and leave
+    // the sections querying the raw header revision
+    this._resolveAbort?.abort();
+    this._resolveAbort = new AbortController();
+    const signal = this._resolveAbort.signal;
     const ver = this.version;
     const client = this.api || api;
     if (ver && typeof client.resolveInsightsTag === "function") {
@@ -128,6 +134,11 @@ export class InsightsView extends SectionedView {
       return;
     }
     return super.loadList();
+  }
+
+  dispose() {
+    this._resolveAbort?.abort();
+    super.dispose();
   }
 
   showDetail(row, key) {

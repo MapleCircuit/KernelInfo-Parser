@@ -167,6 +167,13 @@ test("insights sections resolve header tags, commits, and latest without sv-rele
     assert.equal(resolveSectionRelease("stable", unreleasedCommit), "v7.3");
     assert.equal(resolveSectionRelease("security", unreleasedCommit), "v7.3");
 
+    // Unresolved: the merge window never asks the raw -rc / stable tag (the server answers 400)
+    assert.equal(resolveSectionRelease("merge-window", null, "v7.4-rc1"), "");
+    assert.equal(resolveSectionRelease("merge-window", null, "v3.0.5"), "");
+    assert.equal(resolveSectionRelease("merge-window", null, "v7.3"), "v7.3");
+    assert.equal(resolveSectionRelease("merge-window", null, "latest"), "latest");
+    assert.equal(resolveSectionRelease("release-stats", null, "v7.4-rc1"), "v7.4-rc1");
+
     const statsSec = insightsSections().find((s) => s.id === "release-stats");
     let capturedOpts = null;
     const seriesUrls = [];

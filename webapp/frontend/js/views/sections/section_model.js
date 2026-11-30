@@ -68,7 +68,8 @@ export function rowSearchText(section, row) {
 /**
  * Rows matching the query (every word, case-insensitive) and every active chip. Chips are
  * {id, label, test(row, ctx), group?}; chips sharing a `group` are ORed together, while distinct
- * groups and ungrouped chips are ANDed. A chip without `test` is a server-side filter.
+ * groups and ungrouped chips are ANDed. A chip without `test` is a server-side filter; one with `reload: true`
+ * makes the view fetch its list again when toggled (the section's `fetchList` reads it from `ctx.view.tab.filter`).
  */
 export function filterRows(section, rows, query, chips, ctx = null) {
   const words = String(query || "").toLowerCase().split(/\s+/).filter(Boolean);

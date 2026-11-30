@@ -211,7 +211,8 @@ def latest_branch() -> str:
 
 
 def latest_info() -> dict[str, Any]:
-    """Current unreleased cycle ('latest'): {branch, sha, prev, prev_sha, rc1, rc1_sha, rc_count}."""
+    """Current unreleased cycle ('latest'): {branch, sha, prev, prev_sha, rc1, rc1_sha, rc_count, rc_last}
+    (`rc_last`: the newest release candidate of the cycle the head contains, None in the merge window)."""
     branch = latest_branch()
     sha = resolve_sha(branch) if branch else None
     if not sha:
@@ -268,6 +269,7 @@ def latest_info() -> dict[str, Any]:
         "rc1": rc1,
         "rc1_sha": tags.get(rc1) if rc1 else None,
         "rc_count": len(post_rcs),
+        "rc_last": max(post_rcs, key=release_key) if post_rcs else None,
     }
     _LATEST_CACHE["latest"] = (tags, branch, sha, info)
     return dict(info)
@@ -783,6 +785,69 @@ def _tag_in_latest_cycle(tag: str, sha: str) -> bool:
     )
 
 
+def is_latest_cycle_tag(tag: str) -> bool:
+    """Whether ``tag`` is a mainline -rc of the unreleased cycle: no final release carries it yet and the
+    'latest' branch head contains it after the previous final release (so its release is 'latest')."""
+    if not tag or tag == LATEST_RELEASE:
+        return False
+    tags = tag_commits()
+    p = parse_tag(tag)
+    if tag not in tags or not p or not p.get("pre") or _final_for(tag, tags) is not None:
+        return False
+    return _tag_in_latest_cycle(tag, tags[tag])
+
+
+def release_cycle(tag: str) -> dict[str, Any] | None:
+    """The release a release candidate (or 'latest' past its first -rc) belongs to, for Insights release stats:
+    {release, final, prospective, base, base_sha, head, head_sha, rc, rc_count, commit_scope}, or None for any
+    other revision (a final release, a stable update, 'latest' in its merge window).
+
+    - `release`: the final tag when it exists (`final`, `prospective: false`), else the name the release will
+      carry (`series_name()`, `prospective: true`);
+    - `base`: the previous final release (`previous_in()` of the release; None for the first release), the
+      start of the cumulative range `base..head` the prospective stats cover;
+    - `head`: the release candidate itself, or 'latest' (`rc`: its newest -rc);
+    - `commit_scope`: the commit-query term of that range (`in:<final>`, `in:latest`, `range:<base>..<rc>`; empty
+      without an earlier release: a query at the -rc covers all of its history)."""
+    tags = tag_commits()
+    if tag == LATEST_RELEASE:
+        info = _safe_latest_info()
+        if not info or not info.get("rc_last"):
+            return None
+        rc, head, head_sha, rc_count = info["rc_last"], LATEST_RELEASE, info["sha"], int(info["rc_count"])
+    else:
+        p = parse_tag(tag) if tag in tags else None
+        if not p or p["kind"] != "mainline" or not p["pre"]:
+            return None
+        rc, head, head_sha = tag, tag, tags[tag]
+        rc_count = sum(1 for t in tags if (q := parse_tag(t)) and q["family"] == p["family"] and q["series"] == p["series"]
+                       and 0 < q["pre"] <= p["pre"])
+    final = final_of(rc, set(tags))
+    final = final if final and final != rc else None
+    release = final or series_name(parse_tag(rc)["series"])
+    # 'latest' keeps the base its own stats start from (the newest final release its head contains)
+    base = info["prev"] if head == LATEST_RELEASE else previous_in(release, list(tags))
+    prospective = final is None
+    if not prospective:
+        scope = f"in:{final}"
+    elif head == LATEST_RELEASE:
+        scope = f"in:{LATEST_RELEASE}"
+    else:
+        scope = f"range:{base}..{rc}" if base else ""  # no earlier release: all history up to the -rc
+    return {
+        "release": release,
+        "final": final,
+        "prospective": prospective,
+        "base": base,
+        "base_sha": tags.get(base) if base else None,
+        "head": head,
+        "head_sha": head_sha,
+        "rc": rc,
+        "rc_count": rc_count,
+        "commit_scope": scope,
+    }
+
+
 def resolve_release_tag(rev: str) -> dict[str, Any]:
     """Resolve a tag, 'latest', branch, or commit SHA to its release tag context for Insights."""
     if rev == LATEST_RELEASE:
@@ -804,7 +869,7 @@ def resolve_release_tag(rev: str) -> dict[str, Any]:
     if rev in tags:
         sha = tags[rev]
         final = _final_for(rev, tags)
-        is_latest = bool(final is None and (parse_tag(rev) or {}).get("pre") and _tag_in_latest_cycle(rev, sha))
+        is_latest = final is None and is_latest_cycle_tag(rev)
         return {
             "rev": rev,
             "sha": sha,

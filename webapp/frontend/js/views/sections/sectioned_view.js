@@ -159,8 +159,11 @@ export class SectionedView {
       const chips = parseChips(this.tab.filter);
       if (chips.has(b.dataset.chip)) chips.delete(b.dataset.chip);
       else chips.add(b.dataset.chip);
+      const chip = resolveChips(this.section, this.rows, this.ctx()).find((c) => c.id === b.dataset.chip);
       this.persist({ filter: formatChips(chips) });
       this.applyFilter();
+      // A `reload` chip selects what the section fetches (not a row filter): the list is fetched again
+      if (chip?.reload) this.loadList();
     });
     containerEl.querySelector(".sv-download").onclick = (e) => {
       e.stopPropagation();

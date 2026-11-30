@@ -83,12 +83,16 @@ def get_stable_summary(
 
 
 @router.get("/{version_name}/release-stats", dependencies=[Depends(require_feature("commits"))])
-def get_release_stats(version_name: str) -> Any:
+def get_release_stats(
+    version_name: str,
+    cycle: Annotated[bool, Query(description="On a release candidate (or 'latest' past its first -rc): the stats of "
+                                             "the release it belongs to, prospective while that release is untagged")] = False,
+) -> Any:
     """Statistics of a release (H6): commits, merges, authors, first-timers, lines, days, -rc count, top
     authors / reviewers / testers / reporters / ackers / sign-offs, employers. The version is the release."""
     from webapp.backend.services.insights_service import release_stats
     safe_rev(version_name)
-    return job_answer(release_stats(version_name, wait=2.0))
+    return job_answer(release_stats(version_name, wait=2.0, cycle=cycle))
 
 
 @router.get("/release-stats/series", dependencies=[Depends(require_feature("commits"))])

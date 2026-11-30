@@ -105,6 +105,48 @@ class TestReleaseStatsSources(unittest.TestCase):
         self.assertIsNone(ins.db_release_stats("v3.0.1")["first_time_authors"])  # a stable update: not applicable
         self.assertEqual(ins.release_stats("v3.1")["result"]["source"], "database")
 
+    def test_release_cycle_of_a_tagged_release_reads_the_final_release_stats(self) -> None:
+        """v3.1-rc1 with v3.1 in the database: cycle=1 answers v3.1's own (database) stats."""
+        cyc = rs.release_cycle("v3.1-rc1")
+        self.assertEqual((cyc["release"], cyc["final"], cyc["prospective"], cyc["base"], cyc["commit_scope"]),
+                         ("v3.1", "v3.1", False, "v3.0", "in:v3.1"))
+        own = ins.release_stats("v3.1-rc1")["result"]
+        self.assertEqual(own["release"], "v3.1-rc1")
+        self.assertEqual(own["cycle"], cyc)
+        got = ins.release_stats("v3.1-rc1", cycle=True)["result"]
+        want = ins.release_stats("v3.1")["result"]
+        self.assertEqual(got["source"], "database")
+        self.assertEqual(got["cycle"], cyc)
+        self.assertIsNone(want["cycle"])
+        self.assertEqual({k: v for k, v in got.items() if k != "cycle"}, {k: v for k, v in want.items() if k != "cycle"})
+        # A final release or a stable update has no cycle: cycle=1 is ignored
+        for tag in ("v3.1", "v3.0.1"):
+            self.assertIsNone(rs.release_cycle(tag))
+            self.assertEqual(ins.release_stats(tag, cycle=True)["result"]["release"], tag)
+
+    def test_release_stats_route_forwards_cycle(self) -> None:
+        from unittest import mock
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from webapp.backend.routers import insights as insights_router
+        app = FastAPI()
+        app.include_router(insights_router.router)
+        client = TestClient(app)
+        seen: list[tuple[str, bool]] = []
+
+        def fake(tag: str, wait: float = 0.0, *, cycle: bool = False) -> dict:
+            seen.append((tag, cycle))
+            return {"state": "done", "result": {"release": "v7.4" if cycle else tag, "cycle": {"release": "v7.4"}}}
+
+        with mock.patch("webapp.backend.config.repo_feature_enabled", return_value=True), \
+                mock.patch("webapp.backend.services.insights_service.release_stats", side_effect=fake):
+            self.assertEqual(client.get("/webapi/insights/v7.4-rc2/release-stats").json()["release"], "v7.4-rc2")
+            self.assertEqual(client.get("/webapi/insights/v7.4-rc2/release-stats?cycle=1").json()["release"], "v7.4")
+            self.assertEqual(client.get("/webapi/insights/latest/release-stats?cycle=true").status_code, 200)
+        self.assertEqual(seen, [("v7.4-rc2", False), ("v7.4-rc2", True), ("latest", True)])
+
     def test_git_fallback(self) -> None:
         self.db.delete_rows("m_release_segment", {"tag": "v3.1-rc1"})  # one segment of v3.0..v3.1 missing
         self.assertIsNone(ins.db_release_stats("v3.1"))
@@ -913,6 +955,118 @@ F:\t*/
             self.assertEqual(info2["prev"], "v7.3")
             self.assertEqual(info2["rc1"], "v7.4-rc1")
             self.assertEqual(info2["rc_count"], 1)
+
+            # An -rc of the unreleased cycle is detected up front: its merge window is the 'latest' one
+            self.assertTrue(rs.is_latest_cycle_tag("v7.4-rc1"))
+            self.assertFalse(rs.is_latest_cycle_tag("v7.3"))
+            self.assertFalse(rs.is_latest_cycle_tag("latest"))
+            self.assertFalse(rs.is_latest_cycle_tag("v9.9-rc1"))
+            self.assertTrue(rs.resolve_release_tag("v7.4-rc1")["latest"])
+            with mock.patch.object(ins, "_job", lambda name, fn, ck, wait: {"state": "done", "result": ck}):
+                ck = ins.merge_window("v7.4-rc1")["result"]
+            self.assertIn("|mw|", ck)
+            self.assertIn("|latest|", ck)
+
+    def test_release_cycle_prospective_stats_of_unreleased_candidates_and_latest(self) -> None:
+        """An -rc whose final release is not tagged (and 'latest' past its first -rc) offers the prospective
+        release: previous final release..-rc / head, not the incremental -rc delta (webapp/API.md section 4.10)."""
+        import shutil
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        if not shutil.which("git"):
+            raise unittest.SkipTest("git is not installed")
+        tmp = Path(tempfile.mkdtemp(prefix="ki_cycle_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def g(email: str, *args: str) -> str:
+            env = {"PATH": os.environ.get("PATH", ""), "GIT_AUTHOR_NAME": email.split("@")[0], "GIT_AUTHOR_EMAIL": email,
+                   "GIT_COMMITTER_NAME": "Linus", "GIT_COMMITTER_EMAIL": "torvalds@example.com",
+                   "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+            return subprocess.run(["git", "-C", str(tmp), *args], check=True, capture_output=True, text=True, env=env).stdout
+
+        def change(email: str, text: str, msg: str) -> None:
+            (tmp / "f.c").write_text(text)
+            g(email, "add", "-A")
+            g(email, "commit", "-q", "-m", msg)
+
+        g("torvalds@example.com", "init", "-q", "-b", "master")
+        change("torvalds@example.com", "0\n", "base")
+        g("torvalds@example.com", "tag", "v7.3")
+        change("alice@example.com", "1\n", "merge window work")
+        run_job = lambda name, fn, ck, wait: {"state": "done", "result": fn(lambda *a, **k: None)}
+        repo_meta = {"name": tmp.name, "repo_dir": str(tmp), "default_branch": "master"}
+        with mock.patch.object(rs, "get_repo_dir", lambda: tmp), \
+             mock.patch.object(ins, "get_repo_dir", lambda: tmp), \
+             mock.patch("webapp.backend.config.get_active_repository", lambda: repo_meta), \
+             mock.patch.object(ins, "_job", run_job):
+            rs.clear_caches()
+            self.addCleanup(rs.clear_caches)
+            # 'latest' in its merge window resolves to the final v7.3: no cycle, cycle=1 is ignored
+            self.assertIsNone(rs.release_cycle("latest"))
+            self.assertIsNone(rs.release_cycle("v7.3"))
+            plain = ins.release_stats("latest", cycle=True)["result"]
+            self.assertEqual(plain["release"], "latest")
+            self.assertIsNone(plain["cycle"])
+            self.assertNotIn("prospective", plain)
+
+            g("torvalds@example.com", "tag", "v7.4-rc1")
+            change("bob@example.com", "2\n", "rc2 fix")
+            g("torvalds@example.com", "tag", "v7.4-rc2")
+            rs.clear_caches()
+            ins._RANGES.clear()
+
+            c1 = rs.release_cycle("v7.4-rc1")
+            self.assertEqual((c1["release"], c1["final"], c1["prospective"], c1["base"], c1["head"], c1["rc_count"]),
+                             ("v7.4", None, True, "v7.3", "v7.4-rc1", 1))
+            self.assertEqual(c1["commit_scope"], "range:v7.3..v7.4-rc1")
+            c2 = rs.release_cycle("v7.4-rc2")
+            self.assertEqual((c2["release"], c2["base"], c2["rc"], c2["rc_count"]), ("v7.4", "v7.3", "v7.4-rc2", 2))
+            self.assertEqual(c2["commit_scope"], "range:v7.3..v7.4-rc2")
+
+            # The -rc's own stats are its delta and carry the cycle; cycle=1 spans v7.3..v7.4-rc2
+            own = ins.release_stats("v7.4-rc2")["result"]
+            self.assertEqual((own["release"], own["prev"], own["commits"]), ("v7.4-rc2", "v7.4-rc1", 1))
+            self.assertEqual(own["cycle"], c2)
+            pro = ins.release_stats("v7.4-rc2", cycle=True)["result"]
+            self.assertEqual((pro["release"], pro["prev"], pro["commits"], pro["authors"]), ("v7.4", "v7.3", 2, 2))
+            self.assertTrue(pro["prospective"])
+            self.assertEqual(pro["rc_count"], 2)
+            self.assertEqual(pro["first_time_authors"], 2)
+            self.assertEqual(pro["lines_added"], 1)
+            self.assertEqual(pro["cycle"], c2)
+            # -rc1: its own range already starts at v7.3
+            rc1 = ins.release_stats("v7.4-rc1", cycle=True)["result"]
+            self.assertEqual((rc1["release"], rc1["prev"], rc1["commits"], rc1["rc_count"]), ("v7.4", "v7.3", 1, 1))
+            self.assertNotEqual(ins._stats_key("v7.4-rc1", cycle=c1), ins._stats_key("v7.4-rc2", cycle=c2))
+
+            # 'latest' past its first -rc: the prospective release is v7.3..head
+            cl = rs.release_cycle("latest")
+            self.assertEqual((cl["release"], cl["base"], cl["head"], cl["rc"], cl["rc_count"], cl["commit_scope"]),
+                             ("v7.4", "v7.3", "latest", "v7.4-rc2", 2, "in:latest"))
+            latest_own = ins.release_stats("latest")["result"]
+            self.assertEqual(latest_own["release"], "latest")
+            self.assertEqual(latest_own["cycle"], cl)
+            latest_pro = ins.release_stats("latest", cycle=True)["result"]
+            self.assertEqual((latest_pro["release"], latest_pro["prev"], latest_pro["commits"], latest_pro["branch"]),
+                             ("v7.4", "v7.3", 2, "master"))
+            self.assertTrue(latest_pro["prospective"])
+            self.assertNotIn("prospective", latest_own)  # the shared job result is not mutated
+
+            # Once v7.4 is tagged, the -rc's cycle is the final release
+            change("carol@example.com", "3\n", "final fix")
+            g("torvalds@example.com", "tag", "v7.4")
+            rs.clear_caches()
+            ins._RANGES.clear()
+            c2f = rs.release_cycle("v7.4-rc2")
+            self.assertEqual((c2f["release"], c2f["final"], c2f["prospective"], c2f["commit_scope"]),
+                             ("v7.4", "v7.4", False, "in:v7.4"))
+            fin = ins.release_stats("v7.4-rc2", cycle=True)["result"]
+            self.assertEqual((fin["release"], fin["prev"], fin["commits"]), ("v7.4", "v7.3", 3))
+            self.assertNotIn("prospective", fin)
+            self.assertIsNone(rs.release_cycle("latest"))  # 'latest' now sits on the final release
 
     def test_resolve_release_tag_autodetects_commits_and_branches(self) -> None:
         import shutil

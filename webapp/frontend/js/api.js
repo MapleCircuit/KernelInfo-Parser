@@ -85,6 +85,7 @@ class ApiClient {
     this._versionsInFlight = new Map();
     this._versionsMemo = new Map();
     this._insightsResolveMemo = new Map();
+    this._insightsResolveInFlight = new Map();
     // Called with (X-KIP-Sync header, repository of the request) of every API response (js/sync.js)
     this.onSyncHeader = null;
     // Called with the parsed JSON body of GET /webapi/sync (js/sync.js)
@@ -483,18 +484,34 @@ class ApiClient {
 
   /**
    * Resolve a revision (tag, 'latest', branch, or commit SHA) to its release tag context for Insights.
-   * Permanent answers (exact tags, exact tag commits, or indexed release membership) are memoized in memory.
+   * Permanent answers (exact tags, exact tag commits, or indexed release membership) are memoized in memory;
+   * concurrent asks for the same revision share one request (a caller's `signal` only drops its own wait).
    */
   async resolveInsightsTag(rev, { signal = null } = {}) {
     const ver = this._sanitizeVer(rev);
     const memoKey = `${this.repo || ""}|${ver}`;
     const hit = this._insightsResolveMemo?.get(memoKey);
     if (hit) return hit;
-    const { data } = await this._fetchJson(`/webapi/insights/resolve?rev=${encodeURIComponent(ver)}`, { signal });
-    if (data && data.final && (data.exact || data.source === "exact_sha" || data.source === "release_index")) {
-      this._insightsResolveMemo?.set(memoKey, data);
+    const inFlight = this._insightsResolveInFlight || (this._insightsResolveInFlight = new Map());
+    let pending = inFlight.get(memoKey);
+    if (!pending) {
+      pending = this._fetchJson(`/webapi/insights/resolve?rev=${encodeURIComponent(ver)}`).then(({ data }) => {
+        if (data && data.final && (data.exact || data.source === "exact_sha" || data.source === "release_index")) {
+          this._insightsResolveMemo?.set(memoKey, data);
+        }
+        return data;
+      }).finally(() => {
+        if (inFlight.get(memoKey) === pending) inFlight.delete(memoKey);
+      });
+      inFlight.set(memoKey, pending);
     }
-    return data;
+    if (!signal) return pending;
+    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    });
   }
 
   /** Clear memoized `/webapi/insights/resolve` entries (all repos when `repo == null`, else only `repo`). */
@@ -502,11 +519,15 @@ class ApiClient {
     if (!this._insightsResolveMemo) return;
     if (repo === null || repo === undefined) {
       this._insightsResolveMemo.clear();
+      this._insightsResolveInFlight?.clear();
       return;
     }
     const prefix = `${repo}|`;
     for (const key of this._insightsResolveMemo.keys()) {
       if (key.startsWith(prefix)) this._insightsResolveMemo.delete(key);
+    }
+    for (const key of [...(this._insightsResolveInFlight?.keys() || [])]) {
+      if (key.startsWith(prefix)) this._insightsResolveInFlight.delete(key);
     }
   }
 

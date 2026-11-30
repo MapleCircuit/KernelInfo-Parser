@@ -7,7 +7,7 @@ import { state } from "../../state.js";
 import { escapeHtml } from "../../components/modal.js";
 import { showPersonModal } from "../../components/person_modal.js";
 import { registerInsightsSection } from "./insights_view.js";
-import { toTsv } from "../sections/section_model.js";
+import { parseChips, toTsv } from "../sections/section_model.js";
 import { compareReleases } from "../sections/release_order.js";
 import { barChartSvg, hbarsHtml, kpiHtml, sparklineSvg } from "../../utils/svg_charts.js";
 import { hasFeature, isManPagesRepo, projectOf, repoInsights } from "../../utils/projects.js";
@@ -27,6 +27,26 @@ function sectionSlot(sec, ctx) {
   return slot;
 }
 
+const ROLE_CHIPS = Object.entries(ROLE_LABEL).map(([id, label]) => ({ id, label, test: (r) => r.role === id }));
+/** Chip id of the release a release candidate belongs to (`f=cycle`): it selects `release-stats?cycle=1`. */
+export const CYCLE_CHIP = "cycle";
+
+/**
+ * The first `sv-chips` entry of release stats on a release candidate (or 'latest' past its first -rc): the
+ * `cycle` the server reports (`release_service.release_cycle()`), labelled with its release (`vX.Y`, or
+ * `vX.Y (so far)` while untagged). A `reload` chip without `test`: toggling it fetches the list again.
+ */
+export function releaseCycleChip(cycle) {
+  if (!cycle?.release) return null;
+  const end = cycle.prospective ? (cycle.head === "latest" ? "latest" : cycle.rc) : cycle.release;
+  const span = `${cycle.base || "first commit"}..${end}`;
+  return {
+    id: CYCLE_CHIP, reload: true,
+    label: cycle.prospective ? `${cycle.release} (so far)` : cycle.release,
+    title: cycle.prospective ? `The upcoming ${cycle.release} release so far (${span})` : `The whole ${cycle.release} release (${span})`,
+  };
+}
+
 function targetRev(ctx, reportRev) {
   return reportRev || (ctx.release === "latest" ? (ctx.view?.version || ctx.release) : ctx.release);
 }
@@ -41,9 +61,19 @@ registerInsightsSection({
     if (!ctx.release) return { rows: [], emptyText: "No release tag found for this revision." };
     const client = ctx.api || api;
     const verKey = client._vk ? client._vk(ctx.release) : ctx.release;
-    const r = await client.getInsights(ctx.release, "release-stats", { ...ctx, cacheKey: `rstats2_${verKey}`, networkFirst: ctx.release === "latest" });
     const slot = sectionSlot(this, ctx);
-    slot.targetRev = r.branch || r.head || ctx.release;
+    // `f=cycle` asks for the release this revision belongs to, unless it is already known to have none
+    const knownNone = slot.cycleOf === ctx.release && !slot.cycle;
+    const useCycle = parseChips(ctx.view?.tab?.filter).has(CYCLE_CHIP) && !knownNone;
+    const r = await client.getInsights(ctx.release, useCycle ? "release-stats?cycle=1" : "release-stats",
+      { ...ctx, cacheKey: `rstats2_${verKey}${useCycle ? "_cycle" : ""}`, networkFirst: ctx.release === "latest" });
+    slot.cycleOf = ctx.release;
+    slot.cycle = r.cycle || null;
+    const inCycle = Boolean(useCycle && r.cycle);
+    // Profiles and commit links follow the shown range: the final release, the -rc / branch of a prospective one
+    slot.targetRev = r.branch || r.head || (inCycle && !r.prospective ? r.release : ctx.release);
+    slot.scope = inCycle ? r.cycle.commit_scope : `in:${ctx.release}`;
+    slot.label = inCycle ? (r.prospective ? `${r.release} (so far)` : r.release) : ctx.release;
     const rows = [];
     for (const [role, list] of Object.entries(r.top || {})) {
       list.forEach((p, i) => rows.push({ role, rank: i + 1, ...p, key: `${role}:${p.email || p.person}` }));
@@ -54,9 +84,10 @@ registerInsightsSection({
     try {
       const all = (await ctx.view?.defaultReleases?.()) || [];
       let start = 0;
-      if (ctx.release !== "latest") {
-        const idx = all.indexOf(ctx.release);
-        start = idx >= 0 ? idx : all.findIndex((t) => compareReleases(t, ctx.release) <= 0);
+      const trendRelease = inCycle ? r.release : ctx.release;
+      if (trendRelease !== "latest") {
+        const idx = all.indexOf(trendRelease);
+        start = idx >= 0 ? idx : all.findIndex((t) => compareReleases(t, trendRelease) <= 0);
         if (start < 0) start = all.length;
       }
       const window = all.slice(start, start + 12).reverse();
@@ -73,20 +104,35 @@ registerInsightsSection({
       [r.days == null ? "—" : `${r.days} d`, "since " + (r.prev || "?")], [`+${n(r.lines_added)} −${n(r.lines_removed)}`, "lines", `${n(r.files_changed)} files`],
       [n(r.rc_count), "release candidates"],
     ]) + `<div class="sv-sub">Employers (by commits)</div>${hbarsHtml((r.employers || []).slice(0, 12).map((e) => ({ label: e.org, value: e.commits, title: `${e.authors} authors` })))}${trend}`;
-    const endLabel = r.branch ? `${r.branch} (unreleased)` : r.release;
-    const source = r.release === "latest"
-      ? "unreleased cycle · computed from Git"
-      : (r.source === "database" ? "from the parser's release statistics" : "computed from Git (not summarized by the parser yet)");
-    return { rows, summaryHtml, note: `${r.release}: ${r.prev || "first release"}..${endLabel} · ${source}${r.first_time_authors == null ? " · first-timers: mainline releases only" : ""}` };
+    const endLabel = r.branch ? `${r.branch} (unreleased)` : (r.prospective ? r.cycle?.rc || ctx.release : r.release);
+    const source = r.prospective
+      ? "upcoming release so far · computed from Git"
+      : r.release === "latest"
+        ? "unreleased cycle · computed from Git"
+        : (r.source === "database" ? "from the parser's release statistics" : "computed from Git (not summarized by the parser yet)");
+    const name = r.prospective ? `${r.release} (so far)` : r.release;
+    return { rows, summaryHtml, note: `${name}: ${r.prev || "first release"}..${endLabel} · ${source}${r.first_time_authors == null ? " · first-timers: mainline releases only" : ""}` };
   },
   rowKey: (r) => r.key,
   rowText: (r) => `${r.person} ${r.email} ${ROLE_LABEL[r.role]}`,
   rowHtml: (r) => `<span class="sv-tag info">${escapeHtml(ROLE_LABEL[r.role] || r.role)}</span><span class="sv-row-main">${escapeHtml(r.person)}</span><span class="sv-row-sub">${n(r.count)}${r.share ? ` · ${(r.share * 100).toFixed(1)}%` : ""}</span>`,
-  chips: Object.entries(ROLE_LABEL).map(([id, label]) => ({ id, label, test: (r) => r.role === id })),
-  detailHtml: (r, ctx) => `<h2>${escapeHtml(r.person)}</h2>
-    <dl class="sv-kv"><dt>Email</dt><dd>${escapeHtml(r.email)}</dd><dt>${escapeHtml(ROLE_LABEL[r.role])}</dt><dd>${n(r.count)} commit(s) in ${escapeHtml(ctx.release)}${r.share ? ` (${(r.share * 100).toFixed(2)}%)` : ""}</dd></dl>
+  chips: ROLE_CHIPS,
+  // The release-cycle chip first (a release candidate or 'latest' past its first -rc), then the role chips
+  getChips(rows, ctx) {
+    const slot = sectionSlot(this, ctx);
+    const chip = slot.cycleOf === ctx?.release ? releaseCycleChip(slot.cycle) : null;
+    return chip ? [chip, ...ROLE_CHIPS] : ROLE_CHIPS;
+  },
+  detailHtml(r, ctx) {
+    const slot = sectionSlot(this, ctx);
+    const label = slot.cycleOf === ctx.release && slot.label ? slot.label : ctx.release;
+    const scope = slot.cycleOf === ctx.release && slot.scope !== undefined ? slot.scope : `in:${ctx.release}`;
+    const who = r.role === "authors" || r.role === "first" ? `author:${r.email}` : `${{ reviewers: "reviewer", testers: "tested", reporters: "reported", ackers: "acked", signers: "signed" }[r.role]}:${r.email}`;
+    return `<h2>${escapeHtml(r.person)}</h2>
+    <dl class="sv-kv"><dt>Email</dt><dd>${escapeHtml(r.email)}</dd><dt>${escapeHtml(ROLE_LABEL[r.role])}</dt><dd>${n(r.count)} commit(s) in ${escapeHtml(label)}${r.share ? ` (${(r.share * 100).toFixed(2)}%)` : ""}</dd></dl>
     <p><a href="#" data-profile="${escapeHtml(r.email || r.person)}">Developer profile</a> ·
-       <a href="#" data-query="${escapeHtml(`${r.role === "authors" || r.role === "first" ? `author:${r.email}` : `${{ reviewers: "reviewer", testers: "tested", reporters: "reported", ackers: "acked", signers: "signed" }[r.role]}:${r.email}`} in:${ctx.release}`)}">Their commits in ${escapeHtml(ctx.release)}</a></p>`,
+       <a href="#" data-query="${escapeHtml(scope ? `${who} ${scope}` : who)}">Their commits in ${escapeHtml(label)}</a></p>`;
+  },
   onDetailClick(e, ctx) {
     const rev = targetRev(ctx, sectionSlot(this, ctx).targetRev);
     const prof = e.target.closest("[data-profile]");
