@@ -9,6 +9,11 @@
  * - kip-api: API responses, network-first with cache fallback for offline use. Bounded: past
  *   API_CACHE_LIMIT entries the oldest are dropped (the page keeps its own IndexedDB cache too).
  *   Replies marked `Cache-Control: no-store` (version catalog deltas) are passed through, not kept.
+ *
+ * A bot-check (Anubis) challenge page answering any of these requests is passed through and never kept:
+ * the shell is kept only when it is HTML without challenge markers, everything else only when it is not
+ * HTML. The page drops kip-shell before a challenge reload (js/utils/challenge_recovery.js), so the
+ * navigation reaches the proxy and solves the challenge.
  */
 const SHELL_CACHE = "kip-shell";
 const ASSET_CACHE = "kip-assets";
@@ -18,6 +23,21 @@ const API_CACHE_LIMIT = 300;
 // Entries are trimmed once every this many writes (listing the cache's keys is not free)
 const API_TRIM_EVERY = 25;
 let apiWrites = 0;
+const SHELL_KEY = "/";
+const HTML_TYPE = /^\s*(text\/html|application\/xhtml\+xml)\b/i;
+const CHALLENGE_MARKERS = /anubis|\/\.within\.website\//i;
+
+function isHtml(response) {
+  return HTML_TYPE.test(response.headers.get("Content-Type") || "");
+}
+
+/** Whether a 200 reply may be kept: the shell is a challenge-free HTML page, anything else is not HTML. */
+function isCacheable(response, cacheKey) {
+  if (!response || response.status !== 200) return Promise.resolve(false);
+  if (cacheKey !== SHELL_KEY) return Promise.resolve(!isHtml(response));
+  if (!isHtml(response)) return Promise.resolve(false);
+  return response.clone().text().then((text) => !CHALLENGE_MARKERS.test(text), () => false);
+}
 
 /** Drop the oldest API responses beyond API_CACHE_LIMIT (Cache Storage lists keys in insertion order). */
 function trimApiCache(cache) {
@@ -52,7 +72,8 @@ function cacheFirst(request, cacheName, cacheKey = request) {
   return caches.open(cacheName).then((cache) => cache.match(cacheKey).then((cached) => {
     if (cached) return cached;
     return fetch(request).then((response) => {
-      if (response && response.status === 200) cache.put(cacheKey, response.clone());
+      const copy = response && response.status === 200 ? response.clone() : null;
+      isCacheable(response, cacheKey).then((keep) => (keep ? cache.put(cacheKey, copy) : null)).catch(() => {});
       return response;
     });
   })).catch(() => new Response("Offline", {
@@ -84,7 +105,8 @@ function networkFirst(request, cacheName) {
   return fetch(request)
     .then((response) => {
       // `no-store` replies (e.g. a version catalog delta, valid only against the client's own copy) are not kept
-      if (response && response.status === 200 && !/no-store/i.test(response.headers.get("Cache-Control") || "")) {
+      // An HTML answer to an API request is a bot-check challenge page (no /webapi/ route answers HTML)
+      if (response && response.status === 200 && !isHtml(response) && !/no-store/i.test(response.headers.get("Cache-Control") || "")) {
         const copy = response.clone();
         caches.open(cacheName).then((cache) => cache.put(cacheKey, copy).then(() => {
           if (++apiWrites % API_TRIM_EVERY === 0) return trimApiCache(cache);
@@ -107,7 +129,7 @@ self.addEventListener("fetch", (event) => {
 
   if (request.mode === "navigate" && SHELL_PATHS.has(url.pathname)) {
     // One shell entry whatever the shell path or query (?repo=, deep links)
-    event.respondWith(cacheFirst(request, SHELL_CACHE, "/"));
+    event.respondWith(cacheFirst(request, SHELL_CACHE, SHELL_KEY));
   } else if (url.pathname === "/boot.js") {
     event.respondWith(cacheFirst(request, SHELL_CACHE));
   } else if (url.pathname.startsWith("/b/")) {

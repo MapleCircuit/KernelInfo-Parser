@@ -6,6 +6,7 @@ import { localDB } from "./db.js";
 import { state } from "./state.js";
 import { VERSION_CATALOG_FORMAT, catalogFromBody, isCatalog, versionsFromCatalog } from "./utils/version_catalog.js";
 import { pollJob } from "./utils/job_poll.js";
+import { challengeRecovery } from "./utils/challenge_recovery.js";
 import { grepParams } from "./utils/grep_format.js";
 import { blameQuery, formatBlameOpts } from "./views/code_view/blame_options.js";
 
@@ -142,15 +143,19 @@ class ApiClient {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), HEARTBEAT_TIMEOUT_MS);
     try {
-      const res = await fetch(`${this.baseUrl}/webapi/sync`, {
+      const url = `${this.baseUrl}/webapi/sync`;
+      const res = await fetch(url, {
         method: "GET",
         signal: controller.signal,
         headers: { Accept: "application/json", ...(this.repo ? { "X-KI-Repo": this.repo } : {}) },
         cache: "no-store",
       });
+      // An Anubis challenge page: the tab reloads (never settles) or the loop guard gave up (server answered)
+      if (challengeRecovery.isChallenge(res, url)) return challengeRecovery.recover(res, url).catch(() => true);
       const ok = res.ok;
       this._setServerUp(ok);
       if (ok) {
+        challengeRecovery.noteSuccess();
         try {
           const syncData = await res.json();
           if (this.onSyncData) {
@@ -306,9 +311,15 @@ class ApiClient {
       const syncHeader = response.headers.get("X-KIP-Sync");
       if (syncHeader && this.onSyncHeader) this.onSyncHeader(syncHeader, this.repo || "");
 
-      if (response.status === 304) return { response, data: null };
+      // An Anubis challenge page instead of JSON (any status): the tab reloads and this never settles
+      if (challengeRecovery.isChallenge(response, url)) return await challengeRecovery.recover(response, url);
+      if (response.status === 304) {
+        if (answered) challengeRecovery.noteSuccess();
+        return { response, data: null };
+      }
       if (!response.ok) {
         const errText = await response.text();
+        if (challengeRecovery.isChallenge(response, url, errText)) return await challengeRecovery.recover(response, url, errText);
         let errMsg = `Request failed: ${response.status}`;
         try {
           const errObj = JSON.parse(errText);
@@ -321,7 +332,9 @@ class ApiClient {
         error.status = response.status;
         throw error;
       }
-      return { response, data: await response.json() };
+      const data = await response.json();
+      if (answered) challengeRecovery.noteSuccess();
+      return { response, data };
     } catch (err) {
       clearTimeout(timer);
       // Only a transport failure or the timeout means the server is unreachable; an HTTP error status
@@ -584,9 +597,10 @@ class ApiClient {
 
   /** Server change tokens {db, frontend, parsed, git, repo}; never cached. `fresh` makes the server recompute them. */
   async getSync({ fresh = false } = {}) {
+    const url = `${this.baseUrl}/webapi/sync${fresh ? "?fresh=true" : ""}`;
     let res;
     try {
-      res = await fetch(`${this.baseUrl}/webapi/sync${fresh ? "?fresh=true" : ""}`, {
+      res = await fetch(url, {
         headers: { Accept: "application/json", ...(this.repo ? { "X-KI-Repo": this.repo } : {}) },
         cache: "no-store",
       });
@@ -595,8 +609,11 @@ class ApiClient {
       throw err;
     }
     this._setServerUp(true);
+    if (challengeRecovery.isChallenge(res, url)) return challengeRecovery.recover(res, url);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json();
+    const data = await res.json();
+    challengeRecovery.noteSuccess();
+    return data;
   }
 
   _sanitizeVer(v) {

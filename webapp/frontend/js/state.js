@@ -7,6 +7,7 @@ import { localDB } from "./db.js";
 import { sessionManager } from "./session_manager.js";
 import { TAB_TYPES } from "./utils/session_transfer.js";
 import { isEmbedMode } from "./utils/embed_mode.js";
+import { challengeRecovery } from "./utils/challenge_recovery.js";
 import { emitUiScaleChanged } from "./utils/ui_scale.js";
 
 // A resolved configuration (defconfig loaded in the KConfig view) has far more than the default seeds
@@ -174,6 +175,8 @@ class GlobalState {
     this._saveTimer = null;
     sessionManager.beforeSessionChange = () => this.flushState();
     sessionManager.discardPendingSave = () => this.cancelPendingSave();
+    // ...and before a bot-check challenge reloads the tab (js/utils/challenge_recovery.js)
+    challengeRecovery.registerFlush(() => this.flushState());
     if (typeof window !== "undefined") {
       window.addEventListener("pagehide", () => this.flushState());
       document.addEventListener("visibilitychange", () => {

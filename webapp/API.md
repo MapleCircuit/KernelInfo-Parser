@@ -18,31 +18,31 @@ ES-Module IDE frontend.
   - 2.4. Sliding-Window Rate Limiting [L275-L286]
   - 2.5. Strict Read-Only Database & Parser-First Feature Invariant [L287-L329]
   - 2.6. Frontend & Service Architectural Invariants [L330-L382]
-- 2B. Backend Domain & Infrastructure Services [L383-L1073]
+- 2B. Backend Domain & Infrastructure Services [L383-L1076]
   - 2.7. Tri-Path Tree Resolution & Arch-Aware Definition Ranking (`webapp/backend/services/tree_resolver.py`) [L385-L467]
   - 2.8. 3-Level Semantic Cross-Version Diff Engine (`webapp/backend/services/diff_service.py`) [L468-L500]
   - 2.9. Git-Native Database Architecture & Commit Hash Formatting [L501-L530]
   - 2.10. Multi-Repository Request Scoping (`webapp/backend/config.py`, `webapp/backend/security/middleware.py`) [L531-L598]
-  - 2.11. Client Synchronization & Build-Bound Assets (`webapp/backend/services/sync_service.py`, `webapp/frontend/js/sync.js`) [L599-L680]
-  - 2.12. Startup Catalog Warm-Up (`webapp/backend/app.py:lifespan`, `webapp/backend/routers/versions.py`) [L681-L700]
-  - 2.13. Catalog Caching & Compact Version Catalog (`webapp/backend/services/catalog_cache.py`, `webapp/backend/routers/versions.py`, `webapp/frontend/js/utils/version_catalog.js`) [L701-L736]
-  - 2.14. Disk Cache of Derived Data (`webapp/backend/services/disk_cache.py`) [L737-L765]
-  - 2.15. Background Jobs and 202 Responses (`webapp/backend/services/jobs.py`, `webapp/frontend/js/utils/job_poll.js`) [L766-L796]
-  - 2.16. Commit Relations (`webapp/backend/services/commit_relations.py`) [L797-L849]
-  - 2.17. Release Index (`webapp/backend/services/release_service.py`) [L850-L904]
-  - 2.18. Running Repository Scripts (`webapp/backend/services/checkpatch_service.py`) [L905-L922]
-  - 2.19. Source Index (`webapp/backend/services/source_index.py`, `parser/source_facts.py`) [L923-L978]
-  - 2.20. Linux man-pages (`webapp/backend/services/man_service.py`, `webapp/backend/routers/man.py`) [L979-L1026]
-  - 2.21. Local Scope Resolution (`webapp/backend/services/scope_service.py`) [L1027-L1073]
-- 3. Database Schema & Underlying Tables [L1074-L1088]
-- 4. REST API Endpoint Catalog (`webapp/API_ENDPOINTS.md`) [L1089-L1094]
-- 5. Frontend Client Architecture & Module Specifications (`webapp/API_FRONTEND.md`) [L1095-L1100]
-- 6. Using the Services from Python [L1101-L1118]
-- 7. Configuration & Execution [L1119-L1209]
-  - 7.1. Configuration Precedence & Resolution [L1121-L1171]
-  - 7.2. Starting the Server [L1172-L1209]
-- 8. Error Handling, Status Codes & Resilience [L1210-L1246]
-  - 8.1. Client-Side Offline Storage & Fallbacks (`IndexedDB`) [L1228-L1246]
+  - 2.11. Client Synchronization & Build-Bound Assets (`webapp/backend/services/sync_service.py`, `webapp/frontend/js/sync.js`) [L599-L683]
+  - 2.12. Startup Catalog Warm-Up (`webapp/backend/app.py:lifespan`, `webapp/backend/routers/versions.py`) [L684-L703]
+  - 2.13. Catalog Caching & Compact Version Catalog (`webapp/backend/services/catalog_cache.py`, `webapp/backend/routers/versions.py`, `webapp/frontend/js/utils/version_catalog.js`) [L704-L739]
+  - 2.14. Disk Cache of Derived Data (`webapp/backend/services/disk_cache.py`) [L740-L768]
+  - 2.15. Background Jobs and 202 Responses (`webapp/backend/services/jobs.py`, `webapp/frontend/js/utils/job_poll.js`) [L769-L799]
+  - 2.16. Commit Relations (`webapp/backend/services/commit_relations.py`) [L800-L852]
+  - 2.17. Release Index (`webapp/backend/services/release_service.py`) [L853-L907]
+  - 2.18. Running Repository Scripts (`webapp/backend/services/checkpatch_service.py`) [L908-L925]
+  - 2.19. Source Index (`webapp/backend/services/source_index.py`, `parser/source_facts.py`) [L926-L981]
+  - 2.20. Linux man-pages (`webapp/backend/services/man_service.py`, `webapp/backend/routers/man.py`) [L982-L1029]
+  - 2.21. Local Scope Resolution (`webapp/backend/services/scope_service.py`) [L1030-L1076]
+- 3. Database Schema & Underlying Tables [L1077-L1091]
+- 4. REST API Endpoint Catalog (`webapp/API_ENDPOINTS.md`) [L1092-L1097]
+- 5. Frontend Client Architecture & Module Specifications (`webapp/API_FRONTEND.md`) [L1098-L1103]
+- 6. Using the Services from Python [L1104-L1121]
+- 7. Configuration & Execution [L1122-L1212]
+  - 7.1. Configuration Precedence & Resolution [L1124-L1174]
+  - 7.2. Starting the Server [L1175-L1212]
+- 8. Error Handling, Status Codes & Resilience [L1213-L1249]
+  - 8.1. Client-Side Offline Storage & Fallbacks (`IndexedDB`) [L1231-L1249]
 <!-- toc:end -->
 
 ---
@@ -671,7 +671,10 @@ Clients must follow server changes without the user knowing to reload. The serve
   `503`) and `cacheFirst()` (catching offline cache/network errors and synthesizing a plain-text `503`) attach
   `X-KIP-Offline: 1`, so the page does not mistake a cached or offline reply for a live one
   (§5.1 *Server reachability*). Caches not named `kip-*` (e.g. the former `kernel-ide-v10`) are deleted on
-  activation; there is no hand-maintained pre-cache list.
+  activation; there is no hand-maintained pre-cache list. A bot-check (Anubis) challenge page is passed through
+  and never stored: the shell entry is kept only when it is HTML without challenge markers, every other entry
+  only when it is not HTML, and the page drops `kip-shell` before a challenge reload (`webapp/API_FRONTEND.md`
+  §5.1.1) so the navigation reaches the proxy.
 - **New build announcement** (`syncManager.announceUpdate()`): a bottom banner *"KernelInfo was updated (build
   …). Reloading in 5 s…"* with **Reload now** and **Later**; the countdown waits while a dialog
   (`.ki-modal-backdrop`) is open. Reloading drops the cached shell first, so the next page is the new build;

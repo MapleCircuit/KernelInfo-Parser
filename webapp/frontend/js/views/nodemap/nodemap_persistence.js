@@ -65,18 +65,18 @@ export function scheduleSave(ctrl) {
   ctrl.saveTimer = setTimeout(() => flushSave(ctrl), SAVE_DELAY_MS);
 }
 
+/** Write a pending save now; resolves once an IndexedDB write settles (undefined when none is pending). */
 export function flushSave(ctrl) {
   if (!ctrl.saveTimer || !ctrl.canvas) return;
   clearTimeout(ctrl.saveTimer);
   ctrl.saveTimer = null;
   // A drilled-down nested NodeMap is a child record, never the tab's own canvas
   if (ctrl.nav?.stack?.length) {
-    saveChildLevel(ctrl);
-    return;
+    return saveChildLevel(ctrl);
   }
   const doc = ctrl.rootCanvas || ctrl.canvas;
   if (hasIndexedDbBackend(ctrl)) {
-    M.saveCanvasAsync(
+    return M.saveCanvasAsync(
       ctrl.userDb,
       ctrl.storageKey,
       doc,

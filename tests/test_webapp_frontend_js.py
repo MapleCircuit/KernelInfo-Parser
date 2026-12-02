@@ -72,6 +72,16 @@ class TestFrontendJs(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertRegex(res.stdout, r"# fail 0")
 
+    def test_challenge_recovery_js_suite(self) -> None:
+        """Anubis challenge recovery JS tests pass (detection on 200/403, one coalesced reload, flushes, iframe
+        delegation, sessionStorage loop guard, api.js transports, sw.js never caching challenge pages)."""
+        suite = JS_TESTS / "challenge_recovery.test.mjs"
+        self.assertTrue(suite.is_file(), f"Missing {suite}")
+        res = subprocess.run([self.node, "--test", "--test-timeout=60000", str(suite)], capture_output=True,
+                             text=True, check=False, timeout=120, cwd=str(ROOT))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertRegex(res.stdout, r"# fail 0")
+
     def test_bridge_reports_failures(self) -> None:
         """A failing assertion makes the bridge fail (the suite cannot pass vacuously)."""
         with tempfile.TemporaryDirectory() as tmp:

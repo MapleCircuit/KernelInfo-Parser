@@ -19,6 +19,7 @@ import { shortRef } from "../../components/ref_picker.js";
 import { registerSelectionVersionApplier } from "../../components/version_switch.js";
 import { resolveColor, resolveFont } from "../../utils/theme.js";
 import { onUiScaleChanged } from "../../utils/ui_scale.js";
+import { challengeRecovery } from "../../utils/challenge_recovery.js";
 import { isDocumentationPath } from "../docs/rst_renderer.js";
 import { DirectiveEvaluator, archMacros } from "../kconfig/directive_evaluator.js";
 import { mountManDocument } from "../man/man_view.js";
@@ -267,7 +268,7 @@ export class NodeMapController {
     return Promise.resolve(loadFromIndexedDB(this)).finally(done);
   }
   scheduleSave() { scheduleSave(this); }
-  flushSave() { flushSave(this); }
+  flushSave() { return flushSave(this); }
   nestedCard(node) { return Nested.nestedCard(this, node); }
   openNested(nodeId) { return Nested.openNested(this, nodeId); }
   goToCrumb(depth) { return Nested.goToCrumb(this, depth); }
@@ -408,6 +409,8 @@ export class NodeMapController {
     };
     window.addEventListener("kip:theme-changed", onTheme);
     this.unsubs.push(() => window.removeEventListener("kip:theme-changed", onTheme));
+    // A pending canvas save is written before a bot-check challenge reloads the tab
+    this.unsubs.push(challengeRecovery.registerFlush(() => this.flushSave()));
     for (const ev of ["kconfig:engine:changed", "kconfig:assignments:updated"]) {
       const off = state.subscribe(ev, () => this.onKconfigChanged());
       this.unsubs.push(typeof off === "function" ? off : () => { });
