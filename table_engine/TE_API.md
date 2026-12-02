@@ -9,20 +9,20 @@ Stateful caching, sequence coordination, relational view decomposition, and batc
 - 2. Internal State Architecture [L72-L118]
   - 2.1. Base TableEngine State (`TEDirectDB`) [L74-L99]
   - 2.2. Extended In-Memory Caching State (`TECachedDB`) [L100-L118]
-- 3. Helper Functions & Utilities [L119-L229]
+- 3. Helper Functions & Utilities [L119-L251]
   - 3.1. `compute_ast_hash(joins: JoinsType, filtered_columns: tuple[SafeDataType, ...]) -> bytes` [L121-L131]
   - 3.2. `get_hashing_table(table: Table | None) -> Table | None` [L132-L139]
   - 3.3. `get_table_engine(name: str | type | None) -> type[TEDirectDB | TECachedDB]` [L140-L153]
-  - 3.4. `TECachedDB` Internal Cache Management [L154-L188]
-  - 3.5. Structured Shared Memory with Huge Pages (`table_engine/shared_buffer.py`) [L189-L229]
-- 4. Exhaustive API Method Specifications [L230-L603]
-  - 4.1. Lifecycle & Connection Management [L232-L346]
-  - 4.2. Single-Table Operations (`get`, `set`, `update`) [L347-L449]
-  - 4.3. Multi-Table Relational Views (`view_get`, `view_get_multiple`, `view_set`) [L450-L524]
-  - 4.4. Transaction Commit Protocol (`commit`, `commit_all`) [L525-L603]
-- 5. Expected Database Driver Interface (`G.DB` / `BaseDBEngine`) [L604-L623]
-- 6. Critical Invariants for Custom Implementations [L624-L717]
-- 7. Subsystem Verification & Regression Suite (`unit_test/test_table_engine.py`) [L718-L745]
+  - 3.4. `TECachedDB` Internal Cache Management [L154-L197]
+  - 3.5. Structured Shared Memory with Huge Pages (`table_engine/shared_buffer.py`) [L198-L251]
+- 4. Exhaustive API Method Specifications [L252-L634]
+  - 4.1. Lifecycle & Connection Management [L254-L377]
+  - 4.2. Single-Table Operations (`get`, `set`, `update`) [L378-L480]
+  - 4.3. Multi-Table Relational Views (`view_get`, `view_get_multiple`, `view_set`) [L481-L555]
+  - 4.4. Transaction Commit Protocol (`commit`, `commit_all`) [L556-L634]
+- 5. Expected Database Driver Interface (`G.DB` / `BaseDBEngine`) [L635-L657]
+- 6. Critical Invariants for Custom Implementations [L658-L751]
+- 7. Subsystem Verification & Regression Suite (`unit_test/test_table_engine.py`) [L752-L779]
 <!-- toc:end -->
 
 ---
@@ -108,7 +108,7 @@ Stateful caching, sequence coordination, relational view decomposition, and batc
 | `_nodup_neg` | `dict[int, set[tuple]]` | Distributed mode: `no_duplicate` keys `prefetch_nodup()` found absent from the database, per table. `_committed_nodup_id()` answers them without a read. A table's set is dropped when this engine commits the table (`_take_staged()`), by `start_new_db()`, `clear_cache()` and `commit(table, update_in_mem_indexes=False)`; a key staged by `set()` leaves it. |
 | `_preload_failed` | `set[int]` | Cached tables whose preload read failed at the last start (other than hash-keyed and carried tables, whose failure fails the start). `_is_cached()` reports them as uncached, so their reads go to the database. |
 | `_col_indices` | `dict[int, dict[int, dict[SafeDataType, list[tuple]]]]` | Selective inverted column index: `table_id -> {col_idx: {column_val: [matching_row, ...]}}` (exempts primary key columns). |
-| `_shared_buffer` | `SharedTableSegments \| None` | The shared memory segments backed by huge pages (1GB/2MB/THP) holding the preloaded baseline tables, presented as one reader (each table lives wholly in one segment). `None` when nothing was packed (`hugepages="off"`, no preloaded rows, or every allocation failed). |
+| `_shared_buffer` | `SharedTableSegments \| None` | The shared memory segments backed by huge pages (1GB/2MB/THP) holding the preloaded baseline tables, presented as one reader (tables may span one or multiple ordered segments). `None` when nothing was packed (`hugepages="off"`, no preloaded rows, or every allocation failed). |
 | `hugepages` | `str` | Active huge page allocation mode (`"auto"`, `"1g"`, `"2m"`, `"thp"`, `"off"`). |
 | `preload_flush_bytes` | `int` | Preloaded rows held on the heap before they are packed into a segment and dropped (`parser.preload_flush_mb`, the `preload_flush_mb` constructor argument, or `PRELOAD_FLUSH_MB` = 512MB). |
 | `cache_max_bytes` | `int` | Ceiling on the size of one cached table: a `te_cached` table the driver reports above it is not cached at all (`parser.cache_max_table_mb`, the `cache_max_table_mb` constructor argument, `--cache-max-table-mb`, `CACHE_MAX_TABLE_MB`, or `CACHE_MAX_TABLE_MB` = 0). `0` disables the ceiling. |
@@ -168,10 +168,19 @@ querying the database driver:
 - `_index_nodup_row(table: Table, row: tuple) -> None`: Indexes only the row's deduplication key (`columns[1:]
   -> id`), the one index a shared-memory backed table keeps on the heap.
 - `_attach_shared_views(reader: Any, table_id: int) -> None`: Points a packed table's `_cached_rows` /
-  `_pk_index` at its segment and empties its heap positions, column index and committed-key sets.
-- `_flush_preload_batch(pending: dict[int, list[tuple]], segments: SharedTableSegments) -> None`: Packs the
-  batch into a new segment, attaches its views and releases the heap rows; on an allocation failure caches the
-  batch on the heap instead (see §4.1).
+  `_pk_index` at its single- or multi-segment reader and empties its heap positions, column index and
+  committed-key sets.
+- `_flush_preload_batch(pending: dict[int, list[tuple]], segments: SharedTableSegments, heap_fallback: set[int] | None = None) -> None`:
+  Packs the buffered batch into a new segment, attaches (or re-binds for multi-segment tables) its views and
+  releases the heap rows; on an allocation failure marks the affected table(s) in `heap_fallback` and caches
+  their rows on the heap without corrupting earlier segments (see §4.1).
+- `_iter_preload_chunks(table: Table, min_active_vid: int, chunk_size: int) -> Iterator[list[tuple]]`: Streams
+  a table's preload window in bounded chunks via `db.select_preload_chunks()` (falling back to chunking
+  `db.select_preload()` for drivers that omit it), draining raw chunks row-by-row during projection.
+- `_rollback_failed_preload(table, pending, segments, heap_fallback) -> int`: Discards partial segments
+  (`segments.drop_table(table_id, close=True)`), pending chunks, `_nodup_index`, `_nodup_complete`, and
+  `_preload_window` for a non-hash/non-carried table whose preload fails mid-stream, marks `_preload_failed`,
+  and returns the recomputed pending byte count.
 - `_unindex_row(table: Table, row: tuple) -> None`: Removes a row from all internal indices prior to updating.
 - `_ensure_table(table_id: int) -> None`: Initializes cache lists and index dictionaries for a table upon
   first access.
@@ -192,17 +201,30 @@ querying the database driver:
   $\to$ `2MB Transparent Huge Pages` (`madvise(MADV_HUGEPAGE)`) $\to$ standard `4KB anonymous mmap`.
 - **`SharedTableBuilder`**: Packs preloaded relational tables and builds $O(1)$ open-addressing hash indices
   directly inside raw memory bytes during the parent process preloading phase using 64-bit SplitMix64 / FxHash
-  composite key tuple mixing. `add_table()` references the caller's row list instead of copying it, and
-  `build()` releases it once packed, so the heap copy can be freed immediately. A segment below `MIN_1G_BYTES`
-  (512MB) is allocated without 1GB HugeTLB pages, which it would mostly waste.
+  composite key tuple mixing. While packing each table, it also records per-table `(min_pk, max_pk)` bounds
+  (for comparable non-None PKs) on the returned `SharedTableReader` to enable range-routed multi-segment PK
+  lookups. `add_table()` references the caller's row list instead of copying it, and `build()` releases it once
+  packed, so the heap copy can be freed immediately. A segment below `MIN_1G_BYTES` (512MB) is allocated without
+  1GB HugeTLB pages, which it would mostly waste.
 - **`SharedTableReader`**: Zero-deserialization reader providing lock-free $O(1)$ Primary Key probes
-  (`get_row_by_pk`) and scan matching (`scan_matching`) against raw `mmap` memoryviews: a scan decodes only
-  the filtered cells of each record (`_unpack_cell()`) and unpacks a row once they all match.
-- **`SharedTableSegments`**: Several `SharedTableReader` segments presented as one reader, each table living
-  wholly in one of them: `add_segment()`, `reader_for(table_id)` (the segment a table's zero-copy views bind
-  to), `contains_table()`, `get_row_by_pk()` and `scan_matching()` route by `table_id`, while `tables` merges
-  their metadata and `total_size` / `page_size` report the sum and the weakest page size of all segments. This
-  is what lets preloading pack and release one batch at a time (§4.1).
+  (`get_row_by_pk`), scan matching (`scan_matching`), indexed access (`row_at`), row/PK iteration
+  (`iter_rows`, `iter_pks`), and explicit unmapping (`close`) against raw `mmap` memoryviews: a scan decodes
+  only the filtered cells of each record (`_unpack_cell()`) and unpacks a row once they all match.
+- **`SharedTableMultiReader`**: Ordered multi-segment reader presenting a single `table_id` split across
+  multiple `SharedTableReader` segments with the same read interface (`contains_table`, `get_row_by_pk`,
+  `scan_matching`, `row_at`, `iter_rows`, `iter_pks`). When all non-empty segments carry strictly ascending
+  disjoint `(min_pk, max_pk)` bounds, `get_row_by_pk()` routes via binary search (`bisect_right`) to at most
+  one segment (zero hash probes for out-of-range or inter-segment misses); otherwise it skips non-overlapping
+  bounded segments or falls back to ordered segment probing. `row_at()` locates the target segment in $O(\log K)$.
+- **`SharedTableSegments`**: Several `SharedTableReader` segments presented as one reader; a single `table_id`
+  may span one or many ordered segments: `add_segment()`, `segments_for(table_id)`, `reader_for(table_id)`
+  (returning a `SharedTableReader` for a single-segment table or a `SharedTableMultiReader` for a multi-segment
+  table), `drop_table(table_id, close=True)` (removing a table and reclaiming orphaned segments), `close()`,
+  `contains_table()`, `get_row_by_pk()`, `scan_matching()`, `row_at()`, `iter_rows()`, and `iter_pks()`.
+  `tables[table_id]` aggregates `row_count` and `segment_count` across all segments of the table, while
+  `total_size` and `page_size` report the sum and weakest page size of all live segments. `SharedTablePKView`
+  and `SharedTableRowSequenceView` operate transparently over single- and multi-segment readers. This lets
+  preloading stream and split large tables across segments bounded by `preload_flush_bytes` (§4.1).
 - **`estimate_packed_bytes(col_count, rows)`**: The shared-memory bytes rows will take, measuring the
   variable-length share of at most 64 rows spread across the table. Used to decide when a preload batch is
   large enough to pack; the exact size is computed by `build()` when it allocates.
@@ -277,34 +299,41 @@ querying the database driver:
          The window is dropped by `clear_cache()`, by `commit(update_in_mem_indexes=False)` for its table, and
          when a row is staged while `update_in_mem_indexes` is off.
        - For standard cached tables: Preloads all records.
-       - **Row Handover (`_load_preload_rows()`)**: The driver's row list is drained row by row, in order, as
-         the projected rows are built, so a table is never held twice over (raw plus projected). Returns `[]`
-         when the window is empty; a table with no rows falls back to its `initial_insert` seed rows. A failed
-         read raises for hash-keyed and carried tables (`_is_hash_keyed()`, `CARRIED_TABLES`): cached as empty,
-         every hash lookup would miss and mint duplicate trees, so the start fails. Any other table is logged
-         (warning) and goes into `_preload_failed`: it is not cached for that version and its reads go to the
-         database.
-       - **Batched Shared Huge-Page Packing**: If `hugepages != "off"`, tables are packed as preloading goes:
-         each table read joins the pending batch, and once the batch's estimated size reaches
-         `preload_flush_bytes` it becomes its own segment of `_shared_buffer` (`_flush_preload_batch()` $\to$
-         `SharedTableBuilder.build()`, `SharedTableSegments.add_segment()`), its tables are re-pointed at that
-         segment (`_attach_shared_views()`) and their heap rows are released (`reclaim_system_memory()`)
-         before the next table is read. The remainder is packed after the loop. Peak memory is therefore one
-         batch plus the segments, not every cached table plus a packed copy of all of them. A table larger
-         than the budget is packed on its own.
-       - **Indexing**: A table that goes into a segment is only indexed into `_nodup_index`
+       - **Chunked Streaming Preload & Row Handover (`_iter_preload_chunks()`, `_load_preload_rows()`)**: Each
+         cached table is streamed in bounded chunks via `db.select_preload_chunks(table, cached_columns=...,
+         min_vid=..., chunk_size=...)` (with chunk size capped by `PRELOAD_CHUNK_ROWS` and `preload_flush_bytes`
+         via `_preload_chunk_rows()`, and automatic fallback to chunking `db.select_preload()` for custom drivers
+         that do not define `select_preload_chunks()`). Each raw chunk is drained row by row, in order, as
+         projected rows are built so a full table is never materialized twice on the heap. A table with no rows
+         falls back to its `initial_insert` seed rows. A failed read raises for hash-keyed and carried tables
+         (`_is_hash_keyed()`, `CARRIED_TABLES`), cleaning up any partial segments: cached as empty, every hash
+         lookup would miss and mint duplicate trees, so the start fails. Any other table is logged (warning),
+         rolled back cleanly (`_rollback_failed_preload()` drops any partial segments, pending chunks,
+         `_nodup_index`, `_nodup_complete`, and `_preload_window` for that table without affecting other tables),
+         and added to `_preload_failed` so its reads go directly to the database.
+       - **Chunked Shared Huge-Page Packing & Multi-Segment Splitting**: If `hugepages != "off"`, projected
+         chunks are sub-split if needed (`_split_chunk_by_budget()`) and accumulated into `pending`. Whenever
+         adding a chunk would exceed `preload_flush_bytes` or `pending_bytes >= preload_flush_bytes`, the pending
+         batch is packed into a new segment of `_shared_buffer` (`_flush_preload_batch()` $\to$
+         `SharedTableBuilder.build()`, `SharedTableSegments.add_segment()`), affected tables' views are bound to
+         their single- or multi-segment reader (`_attach_shared_views()`), and heap rows are released
+         (`reclaim_system_memory()`) before reading the next chunk. A single large table therefore splits cleanly
+         across multiple ordered segments while peak heap stays bounded to roughly `preload_flush_bytes`. If
+         `SharedTableBuilder.build()` fails on a chunk, earlier packed segments remain intact and the failed
+         chunk plus any remaining chunks of that table fall back to the heap / view overlay cleanly.
+       - **Indexing**: A table that goes into segment(s) is only indexed into `_nodup_index`
          (`_index_nodup_row()`, the one index a segment cannot answer, being keyed by `columns[1:]`); its
          `_cached_rows`, `_pk_index`, `_cached_rows_pos`, `_col_indices`, `_committed_pks` and
-         `_committed_nodup_keys` are the segment's views and empty overlays, so the heap structures that
+         `_committed_nodup_keys` are the segment reader's views and empty overlays, so the heap structures that
          packing discards are never built. Tables that stay on the heap (`hugepages="off"`, or a segment that
          could not be allocated) are indexed in full into `_pk_index`, `_nodup_index` and selectively into
          `_col_indices` (`_cache_row()`), and their committed keys are copied from those indices.
        - **Carried Hash Tables (`CARRIED_TABLES`: `m_ast_hash`)**: These deduplication tables are only written
-         through the parent's TableEngine and are needed in full, so they are not reloaded every version. The
-         first load from a non-empty database (a reset database holds their seed rows) packs them into their
-         own long-lived buffer (`_carried_reader`, a `SharedTableSegments` holding one segment per carried
-         table, without per-row heap indexing; each table's rows are released as soon as its segment holds
-         them, so they are never all on the heap at once; on a completely empty database they stay in the heap
+         through the parent's TableEngine and are needed in full, so they are not reloaded every version. Initial
+         preload from a non-empty database streams them directly in bounded chunks (`_pack_carried_table()`) into
+         their own long-lived multi-segment buffer (`_carried_reader`, a `SharedTableSegments` with one or more
+         segments per carried table bounded by `preload_flush_bytes`, releasing each chunk and calling
+         `reclaim_system_memory()` as segments are built; on a completely empty database they stay in the heap
          for that version). Their rows since the snapshot live in a per-table overlay (`_carried_overlays`, the
          local layer of the table's `SharedTablePKView`): `set()` puts a row there when it is staged, and only
          there (no row list, positions or column index: carried tables are only looked up by primary key). A
@@ -312,14 +341,16 @@ querying the database driver:
          while `update_in_mem_indexes` was off are recorded by the commit that takes them
          (`_carried_unindexed`). `close()` and the next `start_new_db()` drop rows that were staged but never
          committed. A later start reuses snapshot + overlay without a database query (`[TECachedDB]
-         Reused carried tables` log line) until an overlay exceeds `CARRY_RELOAD_RATIO` (0.5) of its snapshot;
-         then snapshot and overlay are repacked into a new buffer from memory (`_carried_rows_in_memory()`,
-         `Rebuilt from memory` log line), since together they hold exactly what the database has. The database
-         is only read again after the carried state was discarded: a commit that failed on a carried table
-         discards it, since the database may hold part of its rows. Carried tables find committed keys through
-         their overlay, so they skip the `_committed_pks` copy (`_tracks_committed_pks()`). `clear_cache()`
-         keeps them attached. A table whose segment could not be allocated is cached on the heap instead and
-         has no snapshot, which makes the next start reload all of them.
+         Reused carried tables` log line) until an overlay exceeds `CARRY_RELOAD_RATIO` (0.5) of its aggregated
+         snapshot row count; then snapshot and overlay are repacked chunk-by-chunk from memory into new segments
+         (`_rebuild_carried_from_memory()` / `_iter_carried_rebuild_chunks()`, `Rebuilt from memory` log line),
+         closing each consumed old segment and draining the overlay incrementally so the whole table is never
+         materialized on the heap. The database is only read again after the carried state was discarded: a
+         commit that failed on a carried table discards it, since the database may hold part of its rows.
+         Carried tables find committed keys through their overlay, so they skip the `_committed_pks` copy
+         (`_tracks_committed_pks()`). `clear_cache()` keeps them attached. If `SharedTableBuilder.build()` fails
+         mid-table, already-packed chunks transfer to `_shared_buffer` and remaining chunks fall back to the heap
+         for that run while omitting the table from `_carried_overlays` so the next start reloads cleanly.
 - **`start(tables: Sequence[Table] | Table, db: Callable[[], Any] | type[Any]) -> None`**
   1. Normalizes `tables` into a tuple/list.
   2. Registers all tables in `self.tables`.
@@ -609,6 +640,9 @@ Any backend passed to `TableEngine` must implement:
 - `view_select(tables: dict, joins: JoinsType, columns: tuple) -> tuple | None`: Joined single-row select.
 - `view_select_multiple(tables: dict, joins: JoinsType, columns: tuple) -> list[tuple]`: Joined multi-row
   select.
+- `select_preload(table: Table, cached_columns=None, min_vid=None) -> list[tuple]`: Startup preload read.
+- `select_preload_chunks(table: Table, cached_columns=None, min_vid=None, chunk_size=100_000) -> Iterator[list[tuple]]`
+  *(optional; `TECachedDB` falls back to chunking `select_preload()`)*: Bounded-memory keyset-paginated preload stream.
 - `insert(table: Table, data: tuple[tuple, ...]) -> None`: Batch insert (e.g. 1000 rows/batch).
 - `update(table: Table, data: tuple[tuple, ...]) -> None`: Batch upsert (`ON DUPLICATE KEY UPDATE`).
 - `commit_tables_parallel(tables_data, max_workers=None, dedicated=False) -> list[TableCommitStat]`: Parallel

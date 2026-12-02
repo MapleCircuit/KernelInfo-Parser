@@ -1501,6 +1501,153 @@ class TestTECachedDBIntegrity(unittest.TestCase):
         finally:
             te.close()
 
+    def test_single_table_splits_across_multiple_segments_with_views_and_eviction(self) -> None:
+        """Verify a single large table exceeding preload_flush_bytes splits into multiple segments transparently."""
+        rows_cached = tuple((i, f"cached_row_{i:03d}_payload", i * 10) for i in range(1, 25))
+        rows_nodup = tuple((i, f"nodup_sym_{i:03d}_name") for i in range(1, 17))
+        self.db.insert(fake_tbl_cached, rows_cached)
+        self.db.insert(fake_tbl_cached_nodup, rows_nodup)
+
+        te = TECachedDB(hugepages="auto")
+        # Small byte budget forces each table to split into multiple segments
+        te.preload_flush_bytes = 512
+        te.start(ALL_FAKE_TABLES, lambda: self.db)
+        try:
+            self.assertIsNotNone(te._shared_buffer)
+            cached_segs = te._shared_buffer.segments_for(fake_tbl_cached.table_id)
+            nodup_segs = te._shared_buffer.segments_for(fake_tbl_cached_nodup.table_id)
+            self.assertGreater(len(cached_segs), 1, "Single table exceeding budget must split across segments")
+            self.assertGreater(len(nodup_segs), 1)
+            self.assertEqual(te._shared_buffer.tables[fake_tbl_cached.table_id]["row_count"], len(rows_cached))
+            self.assertEqual(te._shared_buffer.tables[fake_tbl_cached.table_id]["segment_count"], len(cached_segs))
+
+            # PK hits across all segments and misses
+            for row in rows_cached:
+                self.assertEqual(te.get(fake_tbl_cached.table_id, (row[0], None, None)), row)
+            self.assertIsNone(te.get(fake_tbl_cached.table_id, (0, None, None)))
+            self.assertIsNone(te.get(fake_tbl_cached.table_id, (999, None, None)))
+
+            # Non-PK scan_matching across segments and no_duplicate lookup
+            self.assertEqual(
+                te.get(fake_tbl_cached.table_id, (None, "cached_row_024_payload", None)),
+                (24, "cached_row_024_payload", 240),
+            )
+            self.assertEqual(
+                te.get(fake_tbl_cached_nodup.table_id, (None, "nodup_sym_016_name")),
+                (16, "nodup_sym_016_name"),
+            )
+
+            # Row sequence view indexing, slicing, iteration across segment boundaries
+            seq = te._cached_rows[fake_tbl_cached.table_id]
+            self.assertEqual(len(seq), len(rows_cached))
+            self.assertEqual(seq[0], rows_cached[0])
+            self.assertEqual(seq[-1], rows_cached[-1])
+            self.assertEqual(seq[5:12], list(rows_cached[5:12]))
+            self.assertEqual(list(seq), list(rows_cached))
+
+            # Stage new row + update existing row, then exercise write-heavy eviction
+            te.set(fake_tbl_cached.table_id, (25, "staged_new", 250))
+            te.update(fake_tbl_cached.table_id, (1, "cached_row_001_updated", 999))
+            self.assertEqual(te.get(fake_tbl_cached.table_id, (25, None, None)), (25, "staged_new", 250))
+            self.assertEqual(te.get(fake_tbl_cached.table_id, (1, None, None)), (1, "cached_row_001_updated", 999))
+
+            te.commit(fake_tbl_cached.table_id)
+            te._evict_committed_rows(fake_tbl_cached.table_id)
+            # Multi-segment snapshot stays reachable after eviction while committed new PK is recorded
+            self.assertIn(25, te._committed_pks[fake_tbl_cached.table_id])
+            self.assertEqual(te.get(fake_tbl_cached.table_id, (24, None, None)), rows_cached[-1])
+        finally:
+            te.close()
+
+    def test_carried_table_multi_segment_preload_reuse_rebuild_and_worker_fork(self) -> None:
+        """Verify CARRIED_TABLES multi-segment preload, reuse, chunked overlay rebuild, and worker inheritance."""
+        from core.DBLayout import m_ast_hash
+
+        class CountingMockDB(MockDB):
+            preload_log: list[str] = []
+
+            def select_preload_chunks(self, table, cached_columns=None, min_vid=None, chunk_size=100_000):
+                CountingMockDB.preload_log.append(table.table_name)
+                return super().select_preload_chunks(
+                    table, cached_columns=cached_columns, min_vid=min_vid, chunk_size=chunk_size
+                )
+
+        CountingMockDB.reset()
+        CountingMockDB.preload_log = []
+        db = CountingMockDB()
+        db.create_table((m_ast_hash, fake_tbl_cached))
+
+        initial_hashes = tuple((bytes([i]) * 16, 1000 + i) for i in range(1, 13))
+        db.insert(m_ast_hash, initial_hashes)
+        db.insert(fake_tbl_cached, tuple((i, f"w_row_{i}", i) for i in range(1, 13)))
+        base_hash_count = len(db.select_preload(m_ast_hash))
+
+        te = TECachedDB(hugepages="auto")
+        te.preload_flush_bytes = 256  # split both m_ast_hash and fake_tbl_cached across multiple segments
+        te.start((m_ast_hash, fake_tbl_cached), lambda: db)
+        try:
+            self.assertIsNotNone(te._carried_reader)
+            self.assertIsNotNone(te._shared_buffer)
+            self.assertGreater(len(te._carried_reader.segments_for(m_ast_hash.table_id)), 1)
+            self.assertGreater(len(te._shared_buffer.segments_for(fake_tbl_cached.table_id)), 1)
+            self.assertEqual(te._carried_reader.tables[m_ast_hash.table_id]["row_count"], base_hash_count)
+            for h, aid in initial_hashes:
+                self.assertEqual(te.get(m_ast_hash.table_id, (h, None)), (h, aid))
+
+            # Forked worker retains BOTH multi-segment _shared_buffer and _carried_reader by identity
+            shared_buf = te._shared_buffer
+            carried_buf = te._carried_reader
+            te.start_new_db(lambda: db, is_worker=True)
+            self.assertIs(te._shared_buffer, shared_buf)
+            self.assertIs(te._carried_reader, carried_buf)
+            self.assertEqual(te.get(m_ast_hash.table_id, (initial_hashes[-1][0], None)), initial_hashes[-1])
+            self.assertEqual(te.get(fake_tbl_cached.table_id, (12, None, None)), (12, "w_row_12", 12))
+
+            # Stage 2 committed rows + 1 uncommitted row (<= 0.5 * base_hash_count) -> next start REUSES snapshot
+            h_new1 = bytes([20]) * 16
+            h_new2 = bytes([21]) * 16
+            h_uncomm = bytes([99]) * 16
+            te.set(m_ast_hash.table_id, (h_new1, 2020))
+            te.set(m_ast_hash.table_id, (h_new2, 2021))
+            te.commit_all()
+            te.set(m_ast_hash.table_id, (h_uncomm, 9999))
+            te.close()
+
+            CountingMockDB.preload_log.clear()
+            te.start_new_db(lambda: db)
+            self.assertNotIn("m_ast_hash", CountingMockDB.preload_log)
+            self.assertEqual(te.get(m_ast_hash.table_id, (h_new1, None)), (h_new1, 2020))
+            self.assertEqual(te.get(m_ast_hash.table_id, (h_new2, None)), (h_new2, 2021))
+            self.assertIsNone(te.get(m_ast_hash.table_id, (h_uncomm, None)))
+
+            # Grow overlay beyond CARRY_RELOAD_RATIO (0.5 * base_hash_count), including a replaced existing key
+            old_segs = te._carried_reader.segments_for(m_ast_hash.table_id)
+            replaced_h = initial_hashes[0][0]
+            te._carried_overlays[m_ast_hash.table_id][replaced_h] = (replaced_h, 7777)
+            for idx in range(22, 28):
+                te.set(m_ast_hash.table_id, (bytes([idx]) * 16, 2000 + idx))
+            te.commit_all()
+            te.set(m_ast_hash.table_id, (bytes([98]) * 16, 9998))  # uncommitted, must not survive rebuild
+            te.close()
+
+            CountingMockDB.preload_log.clear()
+            te.start_new_db(lambda: db)
+            # Rebuilt chunk-by-chunk from memory without reading m_ast_hash from DB
+            self.assertNotIn("m_ast_hash", CountingMockDB.preload_log)
+            # Old segments were closed during chunked rebuild
+            self.assertTrue(all(seg.mm is None for seg in old_segs))
+            # base_hash_count + 2 earlier + 6 new (replaced key did not duplicate)
+            self.assertEqual(te._carried_reader.tables[m_ast_hash.table_id]["row_count"], base_hash_count + 8)
+            self.assertGreater(len(te._carried_reader.segments_for(m_ast_hash.table_id)), 1)
+            self.assertEqual(len(te._carried_overlays[m_ast_hash.table_id]), 0)
+            self.assertEqual(te.get(m_ast_hash.table_id, (replaced_h, None)), (replaced_h, 7777))
+            self.assertEqual(te.get(m_ast_hash.table_id, (bytes([27]) * 16, None)), (bytes([27]) * 16, 2027))
+            self.assertEqual(te.get(m_ast_hash.table_id, (initial_hashes[-1][0], None)), initial_hashes[-1])
+            self.assertIsNone(te.get(m_ast_hash.table_id, (bytes([98]) * 16, None)))
+        finally:
+            te.close()
+            CountingMockDB.reset()
+
     def test_preload_row_handover_preserves_order(self) -> None:
         """Verify draining the driver's row list while projecting keeps the preloaded rows in order."""
         self.db.insert(fake_tbl_cached, tuple((i, f"row_{i}", i * 10) for i in range(1, 6)))

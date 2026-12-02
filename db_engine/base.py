@@ -618,6 +618,33 @@ class BaseDBEngine(ABC):
             list[tuple[SafeDataType, ...]]: List of row tuples containing the selected columns in requested order.
         """
 
+    def select_preload_chunks(
+        self,
+        table: Table,
+        cached_columns: tuple[int, ...] | None = None,
+        min_vid: int | None = None,
+        chunk_size: int = 100_000,
+    ) -> Iterator[list[tuple[SafeDataType, ...]]]:
+        """Yield records for TableEngine startup preloading in bounded-memory chunks.
+
+        Args:
+            table (Table): Target Table schema instance.
+            cached_columns (tuple[int, ...] | None): Optional tuple of 0-indexed column positions to select.
+                If None or covering all columns, selects all columns.
+            min_vid (int | None): Optional minimum active version ID for version-scoped tables.
+            chunk_size (int): Maximum number of rows per yielded chunk (must be >= 1).
+
+        Yields:
+            list[tuple[SafeDataType, ...]]: Non-empty chunks of row tuples in requested column order.
+                Drivers implementing keyset pagination (`MariaDB`, `SQLiteDB`, `MockDB`) fetch discrete
+                primary-key-ordered pages without holding an unbuffered cursor open across pauses.
+        """
+        if chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+        rows = self.select_preload(table, cached_columns=cached_columns, min_vid=min_vid)
+        for i in range(0, len(rows), chunk_size):
+            yield rows[i : i + chunk_size]
+
 
     def table_size(
         self,

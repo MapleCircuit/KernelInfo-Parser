@@ -11,24 +11,24 @@ inserts/upserts, parallel table commits, declarative query specifications, and D
   - Neutral Errors (`db_engine/errors.py`) [L83-L110]
   - Capability Flags [L111-L126]
   - Core Drivers & Subsystem Components [L127-L149]
-- 2. Core Method Specifications [L150-L653]
+- 2. Core Method Specifications [L150-L666]
   - 2.1. Lifecycle, Session & Health [L152-L260]
-  - 2.2. Sequence Tracking & Single-Row CRUD [L261-L308]
-  - 2.3. Multi-Table Relational Views [L309-L318]
-  - 2.4. Batch Insert, Upsert & Parallel Commits [L319-L357]
-  - 2.5. DDL & Index Management [L358-L399]
-  - 2.6. Declarative Query Specification Primitives (`db_engine/spec.py`) [L400-L450]
-  - 2.7. Spec Read Primitives [L451-L478]
-  - 2.8. Spec Write Primitives [L479-L495]
-  - 2.9. Catalog & Server Introspection [L496-L511]
-  - 2.10. Schema Maintenance & View Registry (`db_engine/views.py`) [L512-L528]
-  - 2.11. Pipeline Intent Methods [L529-L546]
-  - 2.12. Webapp Read Session & Query Primitives (`db_engine/pool.py`) [L547-L572]
-  - 2.13. Embedded SQLite Store (`db_engine/sqlite_store.py`) [L573-L584]
-  - 2.14. Foreign SQLite Reader (`db_engine/foreign.py`) [L585-L592]
-  - 2.15. SQLiteDB (`db_engine/sqlite_db.py`) [L593-L653]
-- 3. Factory Resolver (`get_db_engine`) [L654-L675]
-- 4. Subsystem Verification & Regression Suite (`unit_test/test_db_engine.py`) [L676-L702]
+  - 2.2. Sequence Tracking & Single-Row CRUD [L261-L321]
+  - 2.3. Multi-Table Relational Views [L322-L331]
+  - 2.4. Batch Insert, Upsert & Parallel Commits [L332-L370]
+  - 2.5. DDL & Index Management [L371-L412]
+  - 2.6. Declarative Query Specification Primitives (`db_engine/spec.py`) [L413-L463]
+  - 2.7. Spec Read Primitives [L464-L491]
+  - 2.8. Spec Write Primitives [L492-L508]
+  - 2.9. Catalog & Server Introspection [L509-L524]
+  - 2.10. Schema Maintenance & View Registry (`db_engine/views.py`) [L525-L541]
+  - 2.11. Pipeline Intent Methods [L542-L559]
+  - 2.12. Webapp Read Session & Query Primitives (`db_engine/pool.py`) [L560-L585]
+  - 2.13. Embedded SQLite Store (`db_engine/sqlite_store.py`) [L586-L597]
+  - 2.14. Foreign SQLite Reader (`db_engine/foreign.py`) [L598-L605]
+  - 2.15. SQLiteDB (`db_engine/sqlite_db.py`) [L606-L666]
+- 3. Factory Resolver (`get_db_engine`) [L667-L688]
+- 4. Subsystem Verification & Regression Suite (`unit_test/test_db_engine.py`) [L689-L715]
 <!-- toc:end -->
 
 ---
@@ -282,6 +282,19 @@ Other class attributes: `dialect` (`"mariadb"` / `"sqlite"`, the `sql_render` di
     0 OR vid_e >= min_vid)`, or `WHERE commit_id >= min_vid` for `m_bridge_checkpoint`). `min_vid` is a commit
     id (`gp.Old_VID`), so tables without a version column are never filtered (blob ids are a different id
     space).
+- **`select_preload_chunks(table: Table, cached_columns: tuple[int, ...] | None = None, min_vid: int | None =
+  None, chunk_size: int = 100_000) -> Iterator[list[tuple[SafeDataType, ...]]]`**
+  - Streams `select_preload()` records in bounded-memory chunks of at most `chunk_size` rows with identical
+    column projection, binary-to-`bytes` normalization, and `min_vid` filtering semantics.
+  - `MariaDB`, `SQLiteDB`, and `MockDB` paginate via discrete primary-key keyset queries (`ORDER BY <pk> ASC
+    LIMIT ?` with `(<pk>) > (<last_pk>)`, appending omitted PK columns internally when `cached_columns`
+    excludes them and slicing back to `cached_columns` before yielding; tables without a primary key fall back
+    to `LIMIT/OFFSET`). Discrete keyset pages keep the connection idle during `TECachedDB` huge-page packing
+    and GC pauses (avoiding unbuffered cursor `read_timeout` / `net_write_timeout` drops and unread-result
+    conflicts over SSH tunnels), retry individual pages via `_read()` on transient connection drops, and yield
+    strictly ascending disjoint PK ranges for $O(\log K)$ multi-segment routing.
+  - The base default slices `select_preload()` into `chunk_size` batches (and `MockDB` subclasses that
+    override `select_preload()` route through it so test doubles keep working).
 
 - **`select_in(table: Table, col_idx: int, values: Sequence[SafeDataType]) -> list[tuple[SafeDataType,
   ...]]`**

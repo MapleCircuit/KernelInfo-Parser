@@ -8,6 +8,8 @@ Provides:
 """
 from __future__ import annotations
 
+from bisect import bisect_right
+from collections.abc import Iterator
 import ctypes
 import hashlib
 import logging
@@ -177,6 +179,8 @@ class SharedTableReader:
         self.mm = mm
         self.mv = memoryview(mm)
         self.tables: dict[int, dict[str, Any]] = {}
+        # Optional per-table (min_pk, max_pk) bounds computed while packing comparable PKs
+        self._pk_bounds: dict[int, tuple[Any, Any]] = {}
         self._load_header()
 
     def _load_header(self) -> None:
@@ -298,6 +302,61 @@ class SharedTableReader:
                 return self._unpack_row(t_meta, rec_off)
         return None
 
+    def row_at(self, table_id: int, idx: int) -> tuple:
+        """Unpack the 0-indexed row `idx` of `table_id` directly from shared memory."""
+        t_meta = self.tables[table_id]
+        if idx < 0 or idx >= t_meta["row_count"]:
+            raise IndexError("SharedTableReader index out of range")
+        rec_off = t_meta["data_offset"] + idx * (t_meta["col_count"] * 9)
+        return self._unpack_row(t_meta, rec_off)
+
+    def iter_rows(self, table_id: int) -> Iterator[tuple]:
+        """Yield every row of `table_id` stored in this segment in packing order."""
+        t_meta = self.tables.get(table_id)
+        if not t_meta or t_meta["row_count"] == 0:
+            return
+        rec_size = t_meta["col_count"] * 9
+        data_base = t_meta["data_offset"]
+        for i in range(t_meta["row_count"]):
+            yield self._unpack_row(t_meta, data_base + i * rec_size)
+
+    def iter_pks(self, table_id: int) -> Iterator[Any]:
+        """Yield primary keys of `table_id` in this segment, decoding only PK columns."""
+        t_meta = self.tables.get(table_id)
+        if not t_meta or t_meta["row_count"] == 0:
+            return
+        pk_cols = t_meta.get("primary", ())
+        if not pk_cols:
+            return
+        rec_size = t_meta["col_count"] * 9
+        data_base = t_meta["data_offset"]
+        str_base = t_meta["str_offset"]
+        cell = self._unpack_cell
+        if len(pk_cols) == 1:
+            off = pk_cols[0] * 9
+            for i in range(t_meta["row_count"]):
+                yield cell(str_base, data_base + i * rec_size + off)
+        else:
+            offs = tuple(c * 9 for c in pk_cols)
+            for i in range(t_meta["row_count"]):
+                rec_off = data_base + i * rec_size
+                yield tuple(cell(str_base, rec_off + off) for off in offs)
+
+    def close(self) -> None:
+        """Release memoryview and close underlying shared memory mapping."""
+        try:
+            if getattr(self, "mv", None) is not None:
+                self.mv.release()
+                self.mv = None
+        except Exception:
+            pass
+        try:
+            if getattr(self, "mm", None) is not None:
+                self.mm.close()
+                self.mm = None
+        except Exception:
+            pass
+
 
 class SharedTableBuilder:
     """Packs preloaded relational tables and builds open-addressing hash indices into a shared mmap."""
@@ -382,6 +441,7 @@ class SharedTableBuilder:
         current_offset = HEADER_SIZE + dir_size
 
         table_dir_records = []
+        pk_bounds: dict[int, tuple[Any, Any]] = {}
         for t_id, plan in table_plans.items():
             col_count = plan["col_count"]
             rows = plan["rows"]
@@ -405,6 +465,9 @@ class SharedTableBuilder:
             pool_cur = str_offset
             rec_size = col_count * 9
             mask = cap - 1
+            bounds_valid = bool(primary)
+            min_pk: Any = None
+            max_pk: Any = None
 
             for r_idx, row in enumerate(rows):
                 rec_off = data_offset + r_idx * rec_size
@@ -445,6 +508,20 @@ class SharedTableBuilder:
                     else:
                         pk_val = tuple(row[c] for c in primary)
                     if pk_val is not None:
+                        if bounds_valid:
+                            cmp_pk = _sanitize_pk(pk_val)
+                            if isinstance(cmp_pk, tuple) and any(x is None for x in cmp_pk):
+                                bounds_valid = False
+                            elif min_pk is None:
+                                min_pk = max_pk = cmp_pk
+                            else:
+                                try:
+                                    if cmp_pk < min_pk:
+                                        min_pk = cmp_pk
+                                    elif cmp_pk > max_pk:
+                                        max_pk = cmp_pk
+                                except TypeError:
+                                    bounds_valid = False
                         h64 = _hash64(pk_val)
                         slot = h64 & mask
                         step = 1
@@ -456,6 +533,11 @@ class SharedTableBuilder:
                                 break
                             slot = (slot + step) & mask
                             step += 1
+                    else:
+                        bounds_valid = False
+
+            if bounds_valid and min_pk is not None and row_count > 0:
+                pk_bounds[t_id] = (min_pk, max_pk)
 
             actual_str_size = pool_cur - str_offset
             current_offset = pool_cur
@@ -500,7 +582,9 @@ class SharedTableBuilder:
         self.table_data.clear()
         table_plans.clear()
 
-        return SharedTableReader(mm)
+        reader = SharedTableReader(mm)
+        reader._pk_bounds = pk_bounds
+        return reader
 
 
 # Rows measured per table when estimating a batch's packed size (`estimate_packed_bytes`)
@@ -531,49 +615,278 @@ def estimate_packed_bytes(col_count: int, rows: Sequence[tuple]) -> int:
     return row_count * (col_count * 9 + 32 + var_bytes // sampled)
 
 
-class SharedTableSegments:
-    """Several shared-memory segments presented as one reader, each table living wholly in one of them.
+def _sanitize_pk(key: Any) -> Any:
+    """Coerce mutable binary buffers inside a primary key to immutable `bytes`."""
+    if type(key) in (int, str, bytes):
+        return key
+    if isinstance(key, (bytearray, memoryview)):
+        return bytes(key)
+    if isinstance(key, tuple) and any(isinstance(x, (bytearray, memoryview)) for x in key):
+        return tuple(bytes(x) if isinstance(x, (bytearray, memoryview)) else x for x in key)
+    return key
 
-    Preloading packs a segment as soon as the tables it has read reach a byte budget and then drops their
-    heap rows, so the heap holds one batch at a time instead of every table at once while the packed copy
-    of all of them is built (`TECachedDB.start_new_db()`).
+
+class SharedTableMultiReader:
+    """Ordered multi-segment reader presenting one table split across multiple `SharedTableReader` segments.
+
+    When every non-empty segment carries strictly ascending, disjoint `(min_pk, max_pk)` bounds (the common
+    case when chunks arrive from keyset-paginated preload), `get_row_by_pk()` routes via `bisect_right`
+    to at most one segment (zero hash probes for out-of-range or inter-segment misses). Otherwise, it skips
+    any segment whose bounds exclude the key or falls back to ordered segment probing.
+    """
+
+    def __init__(self, table_id: int, segments: Sequence[SharedTableReader]) -> None:
+        self.table_id = table_id
+        self.segments: list[SharedTableReader] = [seg for seg in segments if table_id in seg.tables]
+        self._counts: list[int] = []
+        self._prefix_ends: list[int] = []
+        self._nonempty_segments: list[SharedTableReader] = []
+        total_rows = 0
+        col_count = 0
+        primary: tuple[int, ...] = ()
+        for seg in self.segments:
+            meta = seg.tables[table_id]
+            rc = meta.get("row_count", 0)
+            col_count = meta.get("col_count", col_count)
+            primary = meta.get("primary", primary)
+            self._counts.append(rc)
+            total_rows += rc
+            self._prefix_ends.append(total_rows)
+            if rc > 0:
+                self._nonempty_segments.append(seg)
+        self.row_count = total_rows
+        self.tables: dict[int, dict[str, Any]] = {
+            table_id: {
+                "row_count": total_rows,
+                "col_count": col_count,
+                "primary": primary,
+                "segment_count": len(self.segments),
+            }
+        }
+        self._ordered_disjoint: bool = False
+        self._ordered_mins: list[Any] = []
+        self._ordered_maxs: list[Any] = []
+        self._seg_bounds: list[tuple[Any, Any]] | None = None
+        self._init_bounds()
+
+    def _init_bounds(self) -> None:
+        if not self._nonempty_segments:
+            return
+        bounds: list[tuple[Any, Any]] = []
+        for seg in self._nonempty_segments:
+            b = getattr(seg, "_pk_bounds", None)
+            if not b or self.table_id not in b:
+                return
+            bounds.append(b[self.table_id])
+        ordered = True
+        try:
+            for i in range(1, len(bounds)):
+                if not (bounds[i - 1][1] < bounds[i][0]):
+                    ordered = False
+                    break
+        except TypeError:
+            return
+        if ordered:
+            self._ordered_disjoint = True
+            self._ordered_mins = [lo for lo, _ in bounds]
+            self._ordered_maxs = [hi for _, hi in bounds]
+        else:
+            self._seg_bounds = bounds
+
+    def contains_table(self, table_id: int) -> bool:
+        return table_id == self.table_id and bool(self.segments)
+
+    def get_row_by_pk(self, table_id: int, pk_val: Any) -> tuple | None:
+        """Primary Key lookup across all segments holding `table_id`, using PK-range routing when available."""
+        if table_id != self.table_id or not self._nonempty_segments:
+            return None
+        key = _sanitize_pk(pk_val)
+        if self._ordered_disjoint:
+            try:
+                mins = self._ordered_mins
+                if key < mins[0] or key > self._ordered_maxs[-1]:
+                    return None
+                idx = bisect_right(mins, key) - 1
+                if idx < 0 or key > self._ordered_maxs[idx]:
+                    return None
+            except TypeError:
+                pass
+            else:
+                return self._nonempty_segments[idx].get_row_by_pk(table_id, key)
+        elif self._seg_bounds is not None:
+            try:
+                for seg, (lo, hi) in zip(self._nonempty_segments, self._seg_bounds):
+                    if lo <= key <= hi:
+                        row = seg.get_row_by_pk(table_id, key)
+                        if row is not None:
+                            return row
+                return None
+            except TypeError:
+                pass
+        for seg in self._nonempty_segments:
+            row = seg.get_row_by_pk(table_id, key)
+            if row is not None:
+                return row
+        return None
+
+    def scan_matching(self, table_id: int, filter_cols: tuple) -> tuple | None:
+        """Linear scan across segments holding `table_id`, returning the first matching row."""
+        if table_id != self.table_id:
+            return None
+        for seg in self._nonempty_segments:
+            row = seg.scan_matching(table_id, filter_cols)
+            if row is not None:
+                return row
+        return None
+
+    def row_at(self, table_id: int, idx: int) -> tuple:
+        """Unpack 0-indexed row `idx` across segments in O(log K) segment lookup time."""
+        if table_id != self.table_id:
+            raise KeyError(table_id)
+        if idx < 0 or idx >= self.row_count:
+            raise IndexError("SharedTableMultiReader index out of range")
+        seg_idx = bisect_right(self._prefix_ends, idx)
+        if seg_idx >= len(self.segments):
+            raise IndexError("SharedTableMultiReader index out of range")
+        prev_end = self._prefix_ends[seg_idx - 1] if seg_idx > 0 else 0
+        return self.segments[seg_idx].row_at(table_id, idx - prev_end)
+
+    def iter_rows(self, table_id: int) -> Iterator[tuple]:
+        """Yield all rows of `table_id` across segments in order."""
+        if table_id != self.table_id:
+            return
+        for seg in self.segments:
+            yield from seg.iter_rows(table_id)
+
+    def iter_pks(self, table_id: int) -> Iterator[Any]:
+        """Yield all primary keys of `table_id` across segments in order."""
+        if table_id != self.table_id:
+            return
+        for seg in self.segments:
+            yield from seg.iter_pks(table_id)
+
+    def __len__(self) -> int:
+        return len(self.segments)
+
+
+class SharedTableSegments:
+    """Several shared-memory segments presented as one reader; a table may live in one or many segments.
+
+    Preloading packs a segment as soon as buffered chunks reach `preload_flush_bytes` and drops their heap
+    rows, splitting large tables across multiple ordered segments so peak heap stays bounded to one chunk.
     """
 
     def __init__(self) -> None:
         self.segments: list[SharedTableReader] = []
-        # Which segment holds a table, and the merged table metadata of all of them
-        self._owner: dict[int, SharedTableReader] = {}
+        # Ordered segments holding each table, cached per-table readers, and aggregated table metadata
+        self._table_segments: dict[int, list[SharedTableReader]] = {}
+        self._table_readers: dict[int, SharedTableReader | SharedTableMultiReader] = {}
         self.tables: dict[int, dict[str, Any]] = {}
         self.total_size = 0
         # The weakest page size any segment got (they are allocated one by one)
         self.page_size = 0
 
     def add_segment(self, reader: SharedTableReader) -> None:
-        """Adopt a freshly packed segment and route its tables to it."""
+        """Adopt a freshly packed segment and register its tables (appending for multi-segment tables)."""
         self.segments.append(reader)
         for t_id, meta in reader.tables.items():
-            self._owner[t_id] = reader
-            self.tables[t_id] = meta
+            segs = self._table_segments.setdefault(t_id, [])
+            segs.append(reader)
+            if len(segs) == 1:
+                self._table_readers[t_id] = reader
+                entry = dict(meta)
+                entry["segment_count"] = 1
+                self.tables[t_id] = entry
+            else:
+                multi = SharedTableMultiReader(t_id, segs)
+                self._table_readers[t_id] = multi
+                self.tables[t_id] = dict(multi.tables[t_id])
         self.total_size += getattr(reader, "total_size", 0) or 0
         page_sz = getattr(reader, "page_size", 0) or 0
         self.page_size = min(self.page_size, page_sz) if self.page_size else page_sz
 
-    def reader_for(self, table_id: int) -> SharedTableReader | None:
-        """The segment holding this table, which its zero-copy views are bound to."""
-        return self._owner.get(table_id)
+    def segments_for(self, table_id: int) -> tuple[SharedTableReader, ...]:
+        """Ordered tuple of `SharedTableReader` segments holding rows of `table_id`."""
+        return tuple(self._table_segments.get(table_id, ()))
+
+    def reader_for(self, table_id: int) -> SharedTableReader | SharedTableMultiReader | None:
+        """The single- or multi-segment reader for `table_id`, which its zero-copy views bind to."""
+        return self._table_readers.get(table_id)
+
+    def drop_table(self, table_id: int, *, close: bool = True) -> list[SharedTableReader]:
+        """Remove `table_id` from routing and reclaim any segments that now belong to no remaining table.
+
+        Args:
+            table_id: Table to drop (e.g. rolling back a mid-table preload failure, or transferring segments).
+            close: If True, unmap and close orphaned segments before returning them.
+
+        Returns:
+            List of orphaned `SharedTableReader` segments removed from `self.segments`.
+        """
+        old_segs = self._table_segments.pop(table_id, [])
+        self._table_readers.pop(table_id, None)
+        self.tables.pop(table_id, None)
+        if not old_segs:
+            return []
+        referenced = {id(seg) for segs in self._table_segments.values() for seg in segs}
+        orphans: list[SharedTableReader] = []
+        kept: list[SharedTableReader] = []
+        for seg in self.segments:
+            if id(seg) not in referenced:
+                orphans.append(seg)
+            else:
+                kept.append(seg)
+        if orphans:
+            self.segments = kept
+            self.total_size = sum(getattr(seg, "total_size", 0) or 0 for seg in self.segments)
+            page_sizes = [getattr(seg, "page_size", 0) or 0 for seg in self.segments]
+            page_sizes = [p for p in page_sizes if p > 0]
+            self.page_size = min(page_sizes) if page_sizes else 0
+            if close:
+                for seg in orphans:
+                    seg.close()
+        return orphans
+
+    def close(self) -> None:
+        """Close all underlying shared-memory mappings and clear routing state."""
+        for seg in self.segments:
+            seg.close()
+        self.segments.clear()
+        self._table_segments.clear()
+        self._table_readers.clear()
+        self.tables.clear()
+        self.total_size = 0
+        self.page_size = 0
 
     def contains_table(self, table_id: int) -> bool:
-        return table_id in self._owner
+        return table_id in self._table_readers
 
     def get_row_by_pk(self, table_id: int, pk_val: Any) -> tuple | None:
-        """O(1) Primary Key lookup in the segment holding the table."""
-        reader = self._owner.get(table_id)
+        """Primary Key lookup in the segment(s) holding `table_id`."""
+        reader = self._table_readers.get(table_id)
         return reader.get_row_by_pk(table_id, pk_val) if reader is not None else None
 
     def scan_matching(self, table_id: int, filter_cols: tuple) -> tuple | None:
-        """Linear scan of the segment holding the table."""
-        reader = self._owner.get(table_id)
+        """Linear scan across the segment(s) holding `table_id`."""
+        reader = self._table_readers.get(table_id)
         return reader.scan_matching(table_id, filter_cols) if reader is not None else None
+
+    def row_at(self, table_id: int, idx: int) -> tuple:
+        """Unpack 0-indexed row `idx` from the segment(s) holding `table_id`."""
+        reader = self._table_readers[table_id]
+        return reader.row_at(table_id, idx)
+
+    def iter_rows(self, table_id: int) -> Iterator[tuple]:
+        """Yield all rows of `table_id` across its segments in order."""
+        reader = self._table_readers.get(table_id)
+        if reader is not None:
+            yield from reader.iter_rows(table_id)
+
+    def iter_pks(self, table_id: int) -> Iterator[Any]:
+        """Yield all primary keys of `table_id` across its segments in order."""
+        reader = self._table_readers.get(table_id)
+        if reader is not None:
+            yield from reader.iter_pks(table_id)
 
     def __len__(self) -> int:
         return len(self.segments)
@@ -1026,18 +1339,17 @@ _MISSING = object()
 
 
 class SharedTableRowSequenceView:
-    """Zero-copy sequence view over a table in SharedTableReader with dynamic mutation support.
+    """Zero-copy sequence view over a single- or multi-segment table reader with dynamic mutation support.
+
     Evicts preloaded row heap collections while transparently fulfilling list-like operations."""
 
-    def __init__(self, reader: SharedTableReader, table_id: int) -> None:
+    def __init__(self, reader: SharedTableReader | SharedTableMultiReader | SharedTableSegments, table_id: int) -> None:
         self._reader = reader
         self._table_id = table_id
         self._meta = reader.tables.get(table_id, {})
         self._shared_count = self._meta.get("row_count", 0)
-        self._rec_size = self._meta.get("col_count", 0) * 9
-        self._data_offset = self._meta.get("data_offset", 0)
         self._appended: list[tuple] = []
-        self._overwritten: dict[int, tuple] = {}
+        self._overwritten: dict[int, tuple | None] = {}
 
     def __len__(self) -> int:
         return self._shared_count + len(self._appended)
@@ -1056,8 +1368,7 @@ class SharedTableRowSequenceView:
         if idx in self._overwritten:
             return self._overwritten[idx]
         if idx < self._shared_count:
-            rec_off = self._data_offset + idx * self._rec_size
-            return self._reader._unpack_row(self._meta, rec_off)
+            return self._reader.row_at(self._table_id, idx)
         return self._appended[idx - self._shared_count]
 
     def __setitem__(self, idx: int, value: tuple) -> None:
@@ -1081,23 +1392,34 @@ class SharedTableRowSequenceView:
         if row in self._appended:
             self._appended.remove(row)
             return
-        for i in range(self._shared_count):
-            if self[i] == row:
-                self._overwritten[i] = None
-                return
+        if self._shared_count > 0:
+            for i, cur in enumerate(self._reader.iter_rows(self._table_id)):
+                if i >= self._shared_count:
+                    break
+                actual = self._overwritten[i] if i in self._overwritten else cur
+                if actual == row:
+                    self._overwritten[i] = None
+                    return
         raise ValueError("row not found in SharedTableRowSequenceView")
 
     def __iter__(self):
-        for i in range(self._shared_count):
-            if i in self._overwritten:
-                val = self._overwritten[i]
-                if val is not None:
-                    yield val
+        if self._shared_count > 0:
+            if not self._overwritten:
+                for i, row in enumerate(self._reader.iter_rows(self._table_id)):
+                    if i >= self._shared_count:
+                        break
+                    yield row
             else:
-                rec_off = self._data_offset + i * self._rec_size
-                yield self._reader._unpack_row(self._meta, rec_off)
-        for row in self._appended:
-            yield row
+                for i, row in enumerate(self._reader.iter_rows(self._table_id)):
+                    if i >= self._shared_count:
+                        break
+                    if i in self._overwritten:
+                        val = self._overwritten[i]
+                        if val is not None:
+                            yield val
+                    else:
+                        yield row
+        yield from self._appended
 
     def clear(self) -> None:
         self._shared_count = 0
@@ -1110,15 +1432,21 @@ class SharedTableRowSequenceView:
 
 
 class SharedTablePKView:
-    """Zero-copy mapping view over primary keys in SharedTableReader with dynamic mutation support."""
+    """Zero-copy mapping view over primary keys in a single- or multi-segment table reader with mutation support."""
 
-    def __init__(self, reader: SharedTableReader, table_id: int, local: dict[Any, tuple] | None = None) -> None:
+    def __init__(
+        self,
+        reader: SharedTableReader | SharedTableMultiReader | SharedTableSegments,
+        table_id: int,
+        local: dict[Any, tuple] | None = None,
+    ) -> None:
         self._reader = reader
         self._table_id = table_id
         self._meta = reader.tables.get(table_id, {})
         # Rows added on top of the snapshot (may be a dict shared with the owner, e.g. a carried overlay)
         self._local: dict[Any, tuple] = local if local is not None else {}
         self._deleted: set[Any] = set()
+        self._cleared: bool = False
 
     def drain_local(self) -> list[Any]:
         """Remove and return the keys of rows added on top of the shared snapshot."""
@@ -1127,26 +1455,22 @@ class SharedTablePKView:
         return keys
 
     def _sanitize(self, key: Any) -> Any:
-        if isinstance(key, (bytearray, memoryview)):
-            return bytes(key)
-        if isinstance(key, tuple):
-            return tuple(bytes(x) if isinstance(x, (bytearray, memoryview)) else x for x in key)
-        return key
+        return _sanitize_pk(key)
 
     def __contains__(self, key: Any) -> bool:
         k = self._sanitize(key)
-        if k in self._deleted:
-            return False
         if k in self._local:
             return True
+        if self._cleared or k in self._deleted:
+            return False
         return self._reader.get_row_by_pk(self._table_id, k) is not None
 
     def get(self, key: Any, default: Any = None) -> Any:
         k = self._sanitize(key)
-        if k in self._deleted:
-            return default
         if k in self._local:
             return self._local[k]
+        if self._cleared or k in self._deleted:
+            return default
         row = self._reader.get_row_by_pk(self._table_id, k)
         return row if row is not None else default
 
@@ -1164,38 +1488,36 @@ class SharedTablePKView:
     def pop(self, key: Any, default: Any = _MISSING) -> Any:
         k = self._sanitize(key)
         if k in self._local:
-            return self._local.pop(k)
-        row = self._reader.get_row_by_pk(self._table_id, k)
-        if row is not None and k not in self._deleted:
-            self._deleted.add(k)
-            return row
+            val = self._local.pop(k)
+            if not self._cleared and self._reader.get_row_by_pk(self._table_id, k) is not None:
+                self._deleted.add(k)
+            return val
+        if not self._cleared and k not in self._deleted:
+            row = self._reader.get_row_by_pk(self._table_id, k)
+            if row is not None:
+                self._deleted.add(k)
+                return row
         if default is not _MISSING:
             return default
         raise KeyError(key)
 
     def keys(self) -> set[Any]:
         res = set(self._local.keys())
-        if self._reader.contains_table(self._table_id):
-            t_meta = self._meta
-            pk_cols = t_meta.get("primary", ())
-            if pk_cols:
-                rec_size = t_meta.get("col_count", 0) * 9
-                data_offset = t_meta.get("data_offset", 0)
-                for i in range(t_meta.get("row_count", 0)):
-                    rec_off = data_offset + i * rec_size
-                    row = self._reader._unpack_row(t_meta, rec_off)
-                    if len(pk_cols) == 1:
-                        pk = row[pk_cols[0]]
-                    else:
-                        pk = tuple(row[c] for c in pk_cols)
-                    pk = self._sanitize(pk)
-                    if pk not in self._deleted:
-                        res.add(pk)
+        if not self._cleared and self._reader.contains_table(self._table_id):
+            for pk in self._reader.iter_pks(self._table_id):
+                pk = self._sanitize(pk)
+                if pk not in self._deleted:
+                    res.add(pk)
         return res
 
     def __len__(self) -> int:
-        base_cnt = self._meta.get("row_count", 0) if self._reader.contains_table(self._table_id) else 0
-        return max(0, base_cnt + len(self._local) - len(self._deleted))
+        if self._cleared or not self._reader.contains_table(self._table_id) or not self._meta.get("primary"):
+            return len(self._local)
+        base_cnt = self._meta.get("row_count", 0)
+        if not self._local:
+            return max(0, base_cnt - len(self._deleted))
+        added_local = sum(1 for k in self._local if self._reader.get_row_by_pk(self._table_id, k) is None)
+        return max(0, base_cnt - len(self._deleted) + added_local)
 
     def __bool__(self) -> bool:
         return len(self) > 0
@@ -1213,19 +1535,7 @@ class SharedTablePKView:
 
     def clear(self) -> None:
         self._local.clear()
-        if self._reader.contains_table(self._table_id):
-            t_meta = self._meta
-            pk_cols = t_meta.get("primary", ())
-            if pk_cols:
-                rec_size = t_meta.get("col_count", 0) * 9
-                data_offset = t_meta.get("data_offset", 0)
-                for i in range(t_meta.get("row_count", 0)):
-                    rec_off = data_offset + i * rec_size
-                    row = self._reader._unpack_row(t_meta, rec_off)
-                    if len(pk_cols) == 1:
-                        pk = row[pk_cols[0]]
-                    else:
-                        pk = tuple(row[c] for c in pk_cols)
-                    self._deleted.add(self._sanitize(pk))
+        self._deleted.clear()
+        self._cleared = True
 
 

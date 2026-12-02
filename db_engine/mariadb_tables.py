@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Sequence
 import mysql.connector
 from core.globalstuff import (
@@ -699,18 +700,24 @@ class MariaDBTables:
                 sql += " WHERE " + " AND ".join(where_clauses)
             self._preload_sql_cache[cache_key] = sql
 
-        params = (min_vid,) if has_min_vid else ()
+        params = (min_vid,) if has_min_vid and self._version_predicate(table) is not None else ()
         rows = self._fetch_all(sql, params)
         if not rows:
             return []
 
-        # Identify binary columns in projected output
         target_cols = [table.init_columns[i] for i in cached_columns] if cached_columns is not None else table.init_columns
+        return self._normalize_preload_rows(rows, target_cols)
+
+    @staticmethod
+    def _normalize_preload_rows(
+        rows: Sequence[Any],
+        target_cols: Sequence[Any],
+    ) -> list[tuple[SafeDataType, ...]]:
+        """Coerce BINARY/VARBINARY/BLOB columns and mutable buffers in preload rows to immutable `bytes`."""
         binary_indices = {
             i for i, col in enumerate(target_cols)
             if _is_binary_type(col[1])
         }
-
         _normalize_binary_val = _coerce_bytes
 
         # Optimized fast-path for single-column binary projection (e.g. m_tag_code)
@@ -721,7 +728,11 @@ class MariaDBTables:
                 for row in rows
             ]
 
-        if binary_indices or any(isinstance(val, (bytearray, memoryview)) for r in rows[:min(len(rows), 10)] for val in r):
+        if binary_indices or any(
+            isinstance(val, (bytearray, memoryview))
+            for r in rows[:min(len(rows), 10)]
+            for val in r
+        ):
             return [
                 tuple(
                     _normalize_binary_val(val)
@@ -732,3 +743,113 @@ class MariaDBTables:
                 for row in rows
             ]
         return [tuple(row) for row in rows]
+
+    def select_preload_chunks(
+        self,
+        table: Table,
+        cached_columns: tuple[int, ...] | None = None,
+        min_vid: int | None = None,
+        chunk_size: int = 100_000,
+    ) -> Iterator[list[tuple[SafeDataType, ...]]]:
+        """Yield preload records in bounded-memory chunks via discrete primary-key keyset pagination.
+
+        Strategy rationale (SSH-tunneled MariaDB):
+        Holding an unbuffered server-side cursor (`SSCursor` / `buffered=False`) open while `TECachedDB`
+        packs huge-page segments and calls `reclaim_system_memory()` risks hitting `read_timeout` (600s)
+        or `net_write_timeout` (3600s) with no transparent mid-stream resume, blocks other queries on the
+        shared connection (`Commands out of sync`), and pins InnoDB MVCC read views across the whole
+        preload. Discrete `ORDER BY <pk> LIMIT %s` keyset pages (`(<pk>) > (<last_pk>)`) instead perform
+        clustered primary-key B-tree range seeks, finish cleanly before yielding so the connection is idle
+        during packing, automatically reconnect and retry a single page via `_fetch_all()` -> `_read()`,
+        and produce strictly ascending disjoint PK ranges for O(log K) multi-segment routing.
+        """
+        if chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+
+        out_cols = (
+            tuple(cached_columns)
+            if cached_columns is not None and len(cached_columns) < table.length
+            else tuple(range(table.length))
+        )
+        out_len = len(out_cols)
+        pk_cols = tuple(table.primary) if table.primary else ()
+
+        # Fetch PK columns alongside cached_columns so keyset continuation works even when PKs are omitted.
+        fetch_cols = list(out_cols)
+        for p in pk_cols:
+            if p not in fetch_cols:
+                fetch_cols.append(p)
+        need_slice = len(fetch_cols) > out_len
+        pk_pos = tuple(fetch_cols.index(p) for p in pk_cols)
+
+        if len(fetch_cols) == table.length and tuple(fetch_cols) == tuple(range(table.length)):
+            cols_clause = "*"
+        else:
+            cols_clause = ", ".join(f"`{table.init_columns[i][0]}`" for i in fetch_cols)
+        fetch_col_specs = [table.init_columns[i] for i in fetch_cols]
+
+        has_min_vid = min_vid is not None and min_vid > 0
+        ver_predicate = self._version_predicate(table) if has_min_vid else None
+        ver_params: tuple[Any, ...] = (min_vid,) if ver_predicate is not None else ()
+
+        if not pk_cols:
+            base_sql = f"SELECT {cols_clause} FROM `{table.table_name}`"  # noqa: S608
+            if ver_predicate is not None:
+                base_sql += f" WHERE {ver_predicate}"
+            page_sql = f"{base_sql} LIMIT %s OFFSET %s"
+            offset = 0
+            while True:
+                raw_rows = self._fetch_all(page_sql, (*ver_params, chunk_size, offset))
+                if not raw_rows:
+                    break
+                fetched_count = len(raw_rows)
+                chunk = self._normalize_preload_rows(raw_rows, fetch_col_specs)
+                del raw_rows
+                holder = [chunk]
+                del chunk
+                yield holder.pop()
+                if fetched_count < chunk_size:
+                    break
+                offset += fetched_count
+            return
+
+        pk_names = [f"`{table.init_columns[p][0]}`" for p in pk_cols]
+        order_clause = ", ".join(f"{name} ASC" for name in pk_names)
+        if len(pk_names) == 1:
+            keyset_pred = f"{pk_names[0]} > %s"
+        else:
+            lhs = ", ".join(pk_names)
+            rhs = ", ".join(["%s"] * len(pk_names))
+            keyset_pred = f"({lhs}) > ({rhs})"
+
+        first_where = f" WHERE {ver_predicate}" if ver_predicate is not None else ""
+        next_where = (
+            f" WHERE {ver_predicate} AND {keyset_pred}"
+            if ver_predicate is not None
+            else f" WHERE {keyset_pred}"
+        )
+        first_sql = f"SELECT {cols_clause} FROM `{table.table_name}`{first_where} ORDER BY {order_clause} LIMIT %s"  # noqa: S608
+        next_sql = f"SELECT {cols_clause} FROM `{table.table_name}`{next_where} ORDER BY {order_clause} LIMIT %s"  # noqa: S608
+
+        last_pk: tuple[Any, ...] | None = None
+        while True:
+            if last_pk is None:
+                raw_rows = self._fetch_all(first_sql, (*ver_params, chunk_size))
+            else:
+                raw_rows = self._fetch_all(next_sql, (*ver_params, *last_pk, chunk_size))
+            if not raw_rows:
+                break
+            fetched_count = len(raw_rows)
+            chunk = self._normalize_preload_rows(raw_rows, fetch_col_specs)
+            del raw_rows
+            last_row = chunk[-1]
+            last_pk = tuple(last_row[pos] for pos in pk_pos)
+            del last_row
+            if need_slice:
+                chunk = [row[:out_len] for row in chunk]
+            # Pop through a 1-slot holder so the suspended generator retains no reference to the chunk
+            holder = [chunk]
+            del chunk
+            yield holder.pop()
+            if fetched_count < chunk_size:
+                break

@@ -19,7 +19,7 @@ import re
 from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from db_engine.base import ColumnInfo, ProbeResult, _hybridmethod
+from db_engine.base import BaseDBEngine, ColumnInfo, ProbeResult, _hybridmethod
 from db_engine.errors import MissingTableError, UnsupportedOperation
 from db_engine.sqlite_db import MEMORY, SHARED_MEMORY, SQLiteDB, SQLiteReadSession
 from db_engine.spec import NO_DEFAULT, ColumnSpec, ColumnType
@@ -37,7 +37,8 @@ _CANONICAL: dict[str, Any] | None = None
 
 # Public methods whose listed positional arguments name tables (a `Table` the mock may need to create on first use).
 _NOTING_ARGS: dict[str, tuple[int, ...]] = {
-    "select": (0,), "insert": (0,), "update": (0,), "select_in": (0,), "select_preload": (0,), "get_next_id": (0,),
+    "select": (0,), "insert": (0,), "update": (0,), "select_in": (0,), "select_preload": (0,),
+    "select_preload_chunks": (0,), "get_next_id": (0,),
     "reserve_id_block": (0,), "table_size": (0,), "view_select": (0,), "view_select_multiple": (0,),
     "select_rows": (0,), "insert_rows": (0,), "update_rows": (0,), "delete_rows": (0,), "copy_rows": (0, 2),
     "index_exists": (1,), "create_index": (1,), "remove_index": (1,), "column_exists": (0,), "column_info": (0,),
@@ -419,6 +420,23 @@ class MockDB(SQLiteDB):
     ) -> list[str]:
         return []
 
+    def select_preload_chunks(
+        self,
+        table: Table,
+        cached_columns: tuple[int, ...] | None = None,
+        min_vid: int | None = None,
+        chunk_size: int = 100_000,
+    ) -> Iterator[list[tuple[Any, ...]]]:
+        """Yield preload chunks via SQLite keyset pagination, or via `select_preload` if a subclass overrides it."""
+        self._note(table)
+        if type(self).select_preload is not MockDB.select_preload or "select_preload" in self.__dict__:
+            return BaseDBEngine.select_preload_chunks(
+                self, table, cached_columns=cached_columns, min_vid=min_vid, chunk_size=chunk_size
+            )
+        return super().select_preload_chunks(
+            table, cached_columns=cached_columns, min_vid=min_vid, chunk_size=chunk_size
+        )
+
 
 def _wrap_noting(name: str, positions: tuple[int, ...]) -> Any:
     base = getattr(MockDB, name)
@@ -439,7 +457,7 @@ def _wrap_noting(name: str, positions: tuple[int, ...]) -> Any:
 
 
 for _name, _positions in _NOTING_ARGS.items():
-    if _name not in ("column_exists", "column_info", "index_names"):  # these notice their table themselves
+    if _name not in ("column_exists", "column_info", "index_names", "select_preload_chunks"):  # these notice their table themselves
         setattr(MockDB, _name, _wrap_noting(_name, _positions))
 
 

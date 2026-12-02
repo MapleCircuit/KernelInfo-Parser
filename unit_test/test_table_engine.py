@@ -949,6 +949,377 @@ class TestResyncNextId(unittest.TestCase):
         te.close()
 
 
+class TestMultiSegmentSharedBuffer(unittest.TestCase):
+    """Verify multi-segment SharedTableSegments, PK-range routing, and view operations."""
+
+    @staticmethod
+    def _build_segment(table_id: int, col_count: int, primary: tuple[int, ...], rows: list[tuple]) -> Any:
+        from table_engine.shared_buffer import SharedTableBuilder
+
+        b = SharedTableBuilder(mode="off")
+        b.add_table(table_id, col_count, primary, rows)
+        reader = b.build()
+        assert reader is not None
+        return reader
+
+    def test_multi_segment_pk_range_routing_and_views(self) -> None:
+        from table_engine.shared_buffer import (
+            SharedTableMultiReader,
+            SharedTablePKView,
+            SharedTableRowSequenceView,
+            SharedTableSegments,
+        )
+
+        t_id = 42
+        # Three disjoint ordered segments with gaps between them: [10..12], [20..22], [30..32]
+        seg1 = self._build_segment(t_id, 3, (0,), [(10, "a", 1), (11, "b", 2), (12, "c", 3)])
+        seg2 = self._build_segment(t_id, 3, (0,), [(20, "d", 4), (21, "e", 5), (22, "f", 6)])
+        seg3 = self._build_segment(t_id, 3, (0,), [(30, "g", 7), (31, "h", 8), (32, "i", 9)])
+
+        segs = SharedTableSegments()
+        self.addCleanup(segs.close)
+        segs.add_segment(seg1)
+        segs.add_segment(seg2)
+        segs.add_segment(seg3)
+
+        self.assertEqual(len(segs), 3)
+        self.assertEqual(len(segs.segments_for(t_id)), 3)
+        self.assertEqual(segs.tables[t_id]["row_count"], 9)
+        self.assertEqual(segs.tables[t_id]["segment_count"], 3)
+        self.assertEqual(segs.total_size, seg1.total_size + seg2.total_size + seg3.total_size)
+        self.assertGreaterEqual(segs.page_size, 4096)
+
+        multi = segs.reader_for(t_id)
+        self.assertIsInstance(multi, SharedTableMultiReader)
+        self.assertTrue(multi._ordered_disjoint)
+
+        # Wrap get_row_by_pk on each segment to verify PK-range routing probe counts
+        probe_counts = [0, 0, 0]
+        for idx, seg in enumerate((seg1, seg2, seg3)):
+            orig = seg.get_row_by_pk
+
+            def _make_probe(i: int, fn: Any) -> Any:
+                def _wrapped(tid: int, pk: Any) -> Any:
+                    probe_counts[i] += 1
+                    return fn(tid, pk)
+
+                return _wrapped
+
+            seg.get_row_by_pk = _make_probe(idx, orig)
+
+        # Out-of-range and inter-segment gap misses perform ZERO segment probes
+        self.assertIsNone(segs.get_row_by_pk(t_id, 5))
+        self.assertIsNone(segs.get_row_by_pk(t_id, 15))
+        self.assertIsNone(segs.get_row_by_pk(t_id, 25))
+        self.assertIsNone(segs.get_row_by_pk(t_id, 99))
+        self.assertEqual(probe_counts, [0, 0, 0])
+
+        # Hits route directly to their single owning segment
+        self.assertEqual(segs.get_row_by_pk(t_id, 11), (11, "b", 2))
+        self.assertEqual(probe_counts, [1, 0, 0])
+        self.assertEqual(segs.get_row_by_pk(t_id, 22), (22, "f", 6))
+        self.assertEqual(probe_counts, [1, 1, 0])
+        self.assertEqual(segs.get_row_by_pk(t_id, 30), (30, "g", 7))
+        self.assertEqual(probe_counts, [1, 1, 1])
+
+        # scan_matching spans all segments
+        self.assertEqual(segs.scan_matching(t_id, (None, "i", None)), (32, "i", 9))
+        self.assertIsNone(segs.scan_matching(t_id, (None, "missing", None)))
+
+        # SharedTableRowSequenceView across segments
+        row_view = SharedTableRowSequenceView(multi, t_id)
+        self.assertEqual(len(row_view), 9)
+        self.assertEqual(row_view[0], (10, "a", 1))
+        self.assertEqual(row_view[3], (20, "d", 4))
+        self.assertEqual(row_view[-1], (32, "i", 9))
+        self.assertEqual(row_view[2:5], [(12, "c", 3), (20, "d", 4), (21, "e", 5)])
+        with self.assertRaises(IndexError):
+            _ = row_view[9]
+        row_view[4] = (21, "e_mod", 55)
+        self.assertEqual(row_view[4], (21, "e_mod", 55))
+        row_view.append((40, "j", 10))
+        self.assertEqual(len(row_view), 10)
+        row_view.remove((31, "h", 8))
+        iterated = list(row_view)
+        self.assertNotIn((31, "h", 8), iterated)
+        self.assertIn((21, "e_mod", 55), iterated)
+        self.assertIn((40, "j", 10), iterated)
+        row_view.drop_appended()
+        self.assertEqual(len(row_view), 9)
+        row_view.clear()
+        self.assertEqual(len(row_view), 0)
+        self.assertEqual(list(row_view), [])
+
+        # SharedTablePKView across segments
+        pk_view = SharedTablePKView(multi, t_id)
+        self.assertEqual(len(pk_view), 9)
+        self.assertIn(10, pk_view)
+        self.assertIn(32, pk_view)
+        self.assertNotIn(15, pk_view)
+        self.assertEqual(pk_view[21], (21, "e", 5))
+        # Override an existing snapshot key and add a new key
+        pk_view[21] = (21, "e_new", 500)
+        pk_view[40] = (40, "j", 10)
+        self.assertEqual(len(pk_view), 10)
+        self.assertEqual(pk_view[21], (21, "e_new", 500))
+        self.assertEqual(dict(pk_view.items())[21], (21, "e_new", 500))
+        self.assertIn((40, "j", 10), list(pk_view.values()))
+        # Popping an overridden key must NOT resurrect the old snapshot row
+        self.assertEqual(pk_view.pop(21), (21, "e_new", 500))
+        self.assertNotIn(21, pk_view)
+        self.assertIsNone(pk_view.get(21))
+        self.assertEqual(len(pk_view), 9)
+        # Popping a snapshot-only key and draining local
+        self.assertEqual(pk_view.pop(10), (10, "a", 1))
+        self.assertNotIn(10, pk_view)
+        self.assertEqual(pk_view.drain_local(), [40])
+        self.assertNotIn(40, pk_view)
+        # O(1) clear + post-clear insertion
+        pk_view.clear()
+        self.assertEqual(len(pk_view), 0)
+        self.assertNotIn(32, pk_view)
+        pk_view[99] = (99, "z", 0)
+        self.assertEqual(len(pk_view), 1)
+        self.assertEqual(pk_view.keys(), {99})
+
+    def test_overlapping_and_unbounded_segments_fallback_without_false_negatives(self) -> None:
+        from table_engine.shared_buffer import SharedTableMultiReader, SharedTableSegments
+
+        t_id = 43
+        # Overlapping PK ranges: [1, 10] and [5, 15]
+        seg1 = self._build_segment(t_id, 2, (0,), [(1, "a"), (10, "b")])
+        seg2 = self._build_segment(t_id, 2, (0,), [(5, "c"), (15, "d")])
+        segs = SharedTableSegments()
+        self.addCleanup(segs.close)
+        segs.add_segment(seg1)
+        segs.add_segment(seg2)
+
+        multi = segs.reader_for(t_id)
+        self.assertIsInstance(multi, SharedTableMultiReader)
+        self.assertFalse(multi._ordered_disjoint)
+        self.assertEqual(segs.get_row_by_pk(t_id, 5), (5, "c"))
+        self.assertEqual(segs.get_row_by_pk(t_id, 10), (10, "b"))
+        self.assertIsNone(segs.get_row_by_pk(t_id, 7))
+
+        # Unbounded fallback (clear _pk_bounds on one segment)
+        seg1._pk_bounds.clear()
+        multi_unbounded = SharedTableMultiReader(t_id, [seg1, seg2])
+        self.assertIsNone(multi_unbounded._seg_bounds)
+        self.assertEqual(multi_unbounded.get_row_by_pk(t_id, 10), (10, "b"))
+        self.assertEqual(multi_unbounded.get_row_by_pk(t_id, 5), (5, "c"))
+        self.assertIsNone(multi_unbounded.get_row_by_pk(t_id, 999))
+
+    def test_empty_segments_negative_oob_row_at_and_pkless_pk_view(self) -> None:
+        from table_engine.shared_buffer import (
+            SharedTableMultiReader,
+            SharedTablePKView,
+            SharedTableSegments,
+        )
+
+        t_id = 44
+        seg_empty = self._build_segment(t_id, 2, (0,), [])
+        seg_data = self._build_segment(t_id, 2, (0,), [(b"\x01" * 16, 10), (b"\x02" * 16, 20)])
+        segs = SharedTableSegments()
+        self.addCleanup(segs.close)
+        segs.add_segment(seg_empty)
+        segs.add_segment(seg_data)
+
+        multi = segs.reader_for(t_id)
+        self.assertIsInstance(multi, SharedTableMultiReader)
+        self.assertEqual(multi.row_at(t_id, 0), (b"\x01" * 16, 10))
+        self.assertEqual(multi.row_at(t_id, 1), (b"\x02" * 16, 20))
+        # Negative and OOB indices must raise IndexError on both reader types
+        for idx in (-1, 2, 99):
+            with self.assertRaises(IndexError):
+                multi.row_at(t_id, idx)
+            with self.assertRaises(IndexError):
+                seg_data.row_at(t_id, idx)
+        # Binary PK lookup accepts bytearray / memoryview, and incomparable key type returns None safely
+        self.assertEqual(segs.get_row_by_pk(t_id, bytearray(b"\x02" * 16)), (b"\x02" * 16, 20))
+        self.assertEqual(segs.get_row_by_pk(t_id, memoryview(b"\x01" * 16)), (b"\x01" * 16, 10))
+        self.assertIsNone(segs.get_row_by_pk(t_id, 12345))
+
+        # PK-less table: SharedTablePKView.__len__ reports 0 snapshot keys
+        seg_nopk = self._build_segment(45, 2, (), [(1, "x"), (2, "y")])
+        self.addCleanup(seg_nopk.close)
+        pk_view_nopk = SharedTablePKView(seg_nopk, 45)
+        self.assertEqual(len(pk_view_nopk), 0)
+        self.assertEqual(pk_view_nopk.keys(), set())
+
+    def test_drop_table_preserves_shared_segments_and_closes_orphans(self) -> None:
+        from table_engine.shared_buffer import SharedTableBuilder, SharedTableSegments
+
+        b_shared = SharedTableBuilder(mode="off")
+        b_shared.add_table(1, 2, (0,), [(1, "keep")])
+        b_shared.add_table(2, 2, (0,), [(1, "drop_1")])
+        seg_shared = b_shared.build()
+        seg_orphan = self._build_segment(2, 2, (0,), [(2, "drop_2")])
+        assert seg_shared is not None
+
+        segs = SharedTableSegments()
+        self.addCleanup(segs.close)
+        segs.add_segment(seg_shared)
+        segs.add_segment(seg_orphan)
+        self.assertEqual(len(segs), 2)
+
+        removed = segs.drop_table(2, close=True)
+        self.assertEqual(len(removed), 1)
+        self.assertIs(removed[0], seg_orphan)
+        self.assertIsNone(seg_orphan.mm)
+        self.assertIsNotNone(seg_shared.mm)
+        self.assertEqual(len(segs), 1)
+        self.assertFalse(segs.contains_table(2))
+        self.assertTrue(segs.contains_table(1))
+        self.assertEqual(segs.get_row_by_pk(1, 1), (1, "keep"))
+        self.assertEqual(segs.total_size, seg_shared.total_size)
+
+
+class TestMidTablePreloadFailureAndFallback(unittest.TestCase):
+    """Verify mid-stream preload rollback and SharedTableBuilder.build() mid-table fallback."""
+
+    def test_mid_table_stream_failure_rolls_back_partial_segments_and_indices(self) -> None:
+        tt = TestTableCollection(prefix="t_")
+        fn = tt.t_file_name
+        cp = tt.t_bridge_checkpoint
+
+        class StreamingFailDriver(RecordingDriver):
+            def select_preload_chunks(self, table, cached_columns=None, min_vid=None, chunk_size=100_000):
+                if table.table_name == cp.table_name:
+                    yield [(1, 1, 10), (1, 2, 11)]
+                    return
+                if table.table_name == fn.table_name:
+                    yield [(1, "ok_chunk_1.c")]
+                    yield [(2, "ok_chunk_2.c")]
+                    raise RuntimeError("mid-stream SSH drop")
+                return
+
+        driver = StreamingFailDriver()
+        te = TECachedDB(hugepages="auto")
+        te.preload_flush_bytes = 1  # flush every single chunk into its own segment
+        with self.assertLogs("table_engine.te_cached_db", "WARNING"):
+            te.start(tt.tables_list, lambda: driver)
+        try:
+            self.assertFalse(te._is_cached(fn))
+            self.assertIn(fn.table_id, te._preload_failed)
+            # Partial segments, nodup_index, nodup_complete, and preload_window must be rolled back
+            self.assertEqual(te._nodup_index.get(fn.table_id, {}), {})
+            self.assertNotIn(fn.table_id, te._nodup_complete)
+            self.assertNotIn(fn.table_id, te._preload_window)
+            if te._shared_buffer is not None:
+                self.assertFalse(te._shared_buffer.contains_table(fn.table_id))
+                # Earlier table (cp) remains packed and readable
+                self.assertTrue(te._shared_buffer.contains_table(cp.table_id))
+            self.assertEqual(te.get(cp.table_id, (1, 2, None)), (1, 2, 11))
+            # Failed table is served directly from DB
+            driver.select_returns[(fn.table_name, (1, None))] = (1, "from_db.c")
+            self.assertEqual(te.get(fn.table_id, (1, None)), (1, "from_db.c"))
+        finally:
+            te.close()
+
+    def test_mid_table_stream_failure_on_hash_keyed_table_raises(self) -> None:
+        tt = TestTableCollection(prefix="t_")
+        t_hash = tt.t_ast_hash
+
+        class HashFailDriver(RecordingDriver):
+            def select_preload_chunks(self, table, cached_columns=None, min_vid=None, chunk_size=100_000):
+                if table.table_name == t_hash.table_name:
+                    yield [(b"\x01" * 32, 1)]
+                    raise RuntimeError("hash stream failed")
+
+        te = TECachedDB(hugepages="auto")
+        te.preload_flush_bytes = 1
+        with self.assertRaises(RuntimeError):
+            te.start(tt.tables_list, lambda: HashFailDriver())
+
+    def test_builder_failure_mid_table_falls_back_cleanly(self) -> None:
+        from unittest.mock import patch
+
+        from table_engine.shared_buffer import SharedTableBuilder
+
+        tt = TestTableCollection(prefix="t_")
+        fn = tt.t_file_name
+
+        class MultiChunkDriver(RecordingDriver):
+            def select_preload_chunks(self, table, cached_columns=None, min_vid=None, chunk_size=100_000):
+                if table.table_name == fn.table_name:
+                    yield [(1, "chunk1.c")]
+                    yield [(2, "chunk2.c")]
+                    yield [(3, "chunk3.c")]
+
+        orig_build = SharedTableBuilder.build
+        build_calls = 0
+
+        def flaky_build(self_builder: SharedTableBuilder) -> Any:
+            nonlocal build_calls
+            build_calls += 1
+            if build_calls == 2:
+                raise OSError("simulated mmap exhaustion")
+            return orig_build(self_builder)
+
+        te = TECachedDB(hugepages="auto")
+        te.preload_flush_bytes = 1
+        with patch.object(SharedTableBuilder, "build", flaky_build), \
+                self.assertLogs("table_engine.te_cached_db", "WARNING"):
+            te.start(tt.tables_list, lambda: MultiChunkDriver())
+        try:
+            # Chunk 1 is in segment; chunks 2 and 3 fell back to view overlay/heap — all 3 must be intact
+            self.assertEqual(te.get(fn.table_id, (1, None)), (1, "chunk1.c"))
+            self.assertEqual(te.get(fn.table_id, (2, None)), (2, "chunk2.c"))
+            self.assertEqual(te.get(fn.table_id, (3, None)), (3, "chunk3.c"))
+            self.assertEqual(te.get(fn.table_id, (None, "chunk2.c")), (2, "chunk2.c"))
+            self.assertEqual(len(te._cached_rows[fn.table_id]), 3)
+        finally:
+            te.close()
+
+    def test_builder_failure_mid_carried_table_transfers_segments_and_falls_back(self) -> None:
+        from unittest.mock import patch
+
+        from core.DBLayout import m_ast_hash
+        from table_engine.shared_buffer import SharedTableBuilder
+
+        h1, h2, h3 = b"\x01" * 16, b"\x02" * 16, b"\x03" * 16
+        preload_calls: list[str] = []
+
+        class CarriedChunkDriver(RecordingDriver):
+            def select_preload_chunks(self, table, cached_columns=None, min_vid=None, chunk_size=100_000):
+                preload_calls.append(table.table_name)
+                if table.table_name == m_ast_hash.table_name:
+                    yield [(h1, 101)]
+                    yield [(h2, 102)]
+                    yield [(h3, 103)]
+
+        orig_build = SharedTableBuilder.build
+        build_calls = 0
+
+        def flaky_build(self_builder: SharedTableBuilder) -> Any:
+            nonlocal build_calls
+            build_calls += 1
+            if build_calls == 2:
+                raise OSError("simulated carried mmap failure")
+            return orig_build(self_builder)
+
+        driver = CarriedChunkDriver()
+        te = TECachedDB(hugepages="auto")
+        te.preload_flush_bytes = 1
+        with patch.object(SharedTableBuilder, "build", flaky_build), \
+                self.assertLogs("table_engine.te_cached_db", "WARNING"):
+            te.start((m_ast_hash,), lambda: driver)
+        try:
+            # All 3 rows are readable (chunk 1 transferred to _shared_buffer; chunks 2-3 in overlay)
+            self.assertEqual(te.get(m_ast_hash.table_id, (h1, None)), (h1, 101))
+            self.assertEqual(te.get(m_ast_hash.table_id, (h2, None)), (h2, 102))
+            self.assertEqual(te.get(m_ast_hash.table_id, (h3, None)), (h3, 103))
+            # Carried snapshot was NOT registered, so the next start reloads cleanly from DB
+            self.assertNotIn(m_ast_hash.table_id, te._carried_overlays)
+            self.assertIsNone(te._carried_reader)
+            preload_calls.clear()
+            te.start_new_db(lambda: driver)
+            self.assertIn(m_ast_hash.table_name, preload_calls)
+            self.assertIn(m_ast_hash.table_id, te._carried_overlays)
+        finally:
+            te.close()
+
+
 # =============================================================================
 # Dynamic Test Class Generation for all Detected TableEngine Backends
 # =============================================================================

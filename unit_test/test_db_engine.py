@@ -2104,6 +2104,105 @@ class TestMariaDBClientTimeouts(unittest.TestCase):
         self.assertEqual(db.cnx.read_timeout, 600)
 
 
+class TestMariaDBSelectPreloadChunks(unittest.TestCase):
+    """Verify MariaDB keyset pagination SQL generation, binary normalization, projection, and fallback paths."""
+
+    @staticmethod
+    def _make_db(pages: list[list[tuple]]) -> tuple[MariaDB, list[tuple[str, tuple]]]:
+        db = MariaDB.__new__(MariaDB)
+        calls: list[tuple[str, tuple]] = []
+        page_iter = iter(pages)
+
+        def fake_fetch_all(sql: str, params: Any = ()) -> list[Any]:
+            calls.append((sql, tuple(params)))
+            return next(page_iter, [])
+
+        db._fetch_all = fake_fetch_all
+        return db, calls
+
+    def test_single_pk_exact_boundary_and_omitted_pk_projection(self) -> None:
+        from core.DBLayout import m_file_name
+
+        # Exact multiple of chunk_size (4 rows, chunk_size=2) -> third query returns [] and terminates cleanly
+        db, calls = self._make_db([
+            [("a.c", 1), ("b.c", 2)],
+            [("c.c", 3), ("d.c", 4)],
+            [],
+        ])
+        chunks = list(db.select_preload_chunks(m_file_name, cached_columns=(1,), chunk_size=2))
+        self.assertEqual(chunks, [[("a.c",), ("b.c",)], [("c.c",), ("d.c",)]])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(
+            calls[0],
+            ("SELECT `fname`, `fnid` FROM `m_file_name` ORDER BY `fnid` ASC LIMIT %s", (2,)),
+        )
+        self.assertEqual(
+            calls[1],
+            ("SELECT `fname`, `fnid` FROM `m_file_name` WHERE `fnid` > %s ORDER BY `fnid` ASC LIMIT %s", (2, 2)),
+        )
+        self.assertEqual(
+            calls[2],
+            ("SELECT `fname`, `fnid` FROM `m_file_name` WHERE `fnid` > %s ORDER BY `fnid` ASC LIMIT %s", (4, 2)),
+        )
+
+    def test_composite_pk_with_min_vid_keyset_sql(self) -> None:
+        from core.DBLayout import m_bridge_checkpoint
+
+        db, calls = self._make_db([
+            [(5, 1, 10), (5, 2, 11)],
+            [(6, 1, 12)],
+        ])
+        chunks = list(db.select_preload_chunks(m_bridge_checkpoint, min_vid=5, chunk_size=2))
+        self.assertEqual(chunks, [[(5, 1, 10), (5, 2, 11)], [(6, 1, 12)]])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[0],
+            (
+                "SELECT * FROM `m_bridge_checkpoint` WHERE `commit_id` >= %s "
+                "ORDER BY `commit_id` ASC, `fnid` ASC LIMIT %s",
+                (5, 2),
+            ),
+        )
+        self.assertEqual(
+            calls[1],
+            (
+                "SELECT * FROM `m_bridge_checkpoint` WHERE `commit_id` >= %s AND (`commit_id`, `fnid`) > (%s, %s) "
+                "ORDER BY `commit_id` ASC, `fnid` ASC LIMIT %s",
+                (5, 5, 2, 2),
+            ),
+        )
+
+    def test_binary_pk_coerces_to_bytes_before_keyset_continuation(self) -> None:
+        from core.DBLayout import m_ast_hash
+
+        # Simulate mysql-connector returning bytearray / UTF-8-decoded str for BINARY(16)
+        db, calls = self._make_db([
+            [(bytearray(b"\x00" * 16), 1), ("0123456789abcdef", 2)],
+            [(b"\xff" * 16, 3)],
+        ])
+        chunks = list(db.select_preload_chunks(m_ast_hash, chunk_size=2))
+        self.assertEqual(
+            chunks,
+            [[(b"\x00" * 16, 1), (b"0123456789abcdef", 2)], [(b"\xff" * 16, 3)]],
+        )
+        # Page 2's keyset parameter must be normalized bytes, not str/bytearray
+        self.assertEqual(calls[1][1], (b"0123456789abcdef", 2))
+        self.assertIs(type(calls[1][1][0]), bytes)
+
+    def test_no_pk_falls_back_to_limit_offset_and_validates_chunk_size(self) -> None:
+        t_nopk = Table(table_id=9991, table_name="t_nopk_test", columns=(("a", "INT"), ("b", "VARCHAR(32)")), primary=())
+        db, calls = self._make_db([[(1, "x"), (2, "y")], [(3, "z")]])
+        chunks = list(db.select_preload_chunks(t_nopk, chunk_size=2))
+        self.assertEqual(chunks, [[(1, "x"), (2, "y")], [(3, "z")]])
+        self.assertEqual(calls[0], ("SELECT * FROM `t_nopk_test` LIMIT %s OFFSET %s", (2, 0)))
+        self.assertEqual(calls[1], ("SELECT * FROM `t_nopk_test` LIMIT %s OFFSET %s", (2, 2)))
+
+        db_empty, _ = self._make_db([[]])
+        self.assertEqual(list(db_empty.select_preload_chunks(t_nopk, chunk_size=2)), [])
+        with self.assertRaises(ValueError):
+            list(db_empty.select_preload_chunks(t_nopk, chunk_size=0))
+
+
 _generate_engine_test_classes()
 
 

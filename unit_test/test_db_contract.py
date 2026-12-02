@@ -315,6 +315,97 @@ class ContractMixin(_BackendCase):
         self.assertEqual(self.db.get_next_id(D.m_file_name), 8)
         self.assertEqual(sorted(self.db.select_preload(D.m_file_name, (1,))), [("",), ("FIVE",), ("seven",), ("six",)])
 
+    def test_select_preload_chunks_boundaries_projection_and_keys(self) -> None:
+        needed = (D.m_ast, D.m_ast_hash, D.m_maintainer_section, D.m_maintainer_pattern)
+        existing = self.db.existing_tables([t.table_name for t in needed])
+        missing = tuple(t for t in needed if t.table_name not in existing)
+        if missing:
+            self.db.create_table(missing)
+        # Empty table (after clearing any seed row) yields zero chunks
+        self.db.delete_rows(D.m_ast_hash, None, all_rows=True)
+        self.assertEqual(list(self.db.select_preload_chunks(D.m_ast_hash, chunk_size=2)), [])
+
+        # Invalid chunk_size raises ValueError
+        with self.assertRaises(ValueError):
+            list(self.db.select_preload_chunks(D.m_file_name, chunk_size=0))
+
+        # Single INT PK across boundary chunk sizes (N-1, N, N+1, 1, 2) and projection omitting PK
+        fn_rows = tuple((i, f"path/file_{i:02d}.c") for i in range(1, 8))
+        self.db.insert(D.m_file_name, fn_rows)
+        expected_full = sorted(self.db.select_preload(D.m_file_name))
+        expected_proj = sorted(self.db.select_preload(D.m_file_name, (1,)))
+        n = len(expected_full)
+        for cs in (1, 2, n - 1, n, n + 1):
+            chunks = list(self.db.select_preload_chunks(D.m_file_name, chunk_size=cs))
+            self.assertTrue(all(1 <= len(c) <= cs for c in chunks))
+            flat = [row for chunk in chunks for row in chunk]
+            self.assertEqual(flat, expected_full)
+
+            proj_chunks = list(self.db.select_preload_chunks(D.m_file_name, cached_columns=(1,), chunk_size=cs))
+            proj_flat = [row for chunk in proj_chunks for row in chunk]
+            self.assertEqual(sorted(proj_flat), expected_proj)
+            # Keyset order matches ascending PK order even when PK is omitted from output
+            self.assertEqual(proj_flat, [(r[1],) for r in expected_full])
+
+        # Composite INT PK with min_vid filtering (m_bridge_checkpoint: (commit_id, fnid, blob_id))
+        self.db.insert(D.m_file_blob, tuple((b, bytes([b]) * 20, 1) for b in range(100, 107)))
+        cp_rows = (
+            (1, 1, 100), (1, 2, 101),
+            (5, 1, 102), (5, 3, 103), (5, 4, 104),
+            (7, 2, 105), (7, 5, 106),
+        )
+        self.db.insert(D.m_bridge_checkpoint, cp_rows)
+        cp_chunks = list(self.db.select_preload_chunks(D.m_bridge_checkpoint, min_vid=5, chunk_size=2))
+        self.assertEqual([len(c) for c in cp_chunks], [2, 2, 1])
+        self.assertEqual(
+            [r for c in cp_chunks for r in c],
+            [(5, 1, 102), (5, 3, 103), (5, 4, 104), (7, 2, 105), (7, 5, 106)],
+        )
+        # Composite PK with partial projection omitting one PK column
+        cp_proj = [
+            r for c in self.db.select_preload_chunks(D.m_bridge_checkpoint, cached_columns=(0, 2), min_vid=5, chunk_size=2)
+            for r in c
+        ]
+        self.assertEqual(cp_proj, [(5, 102), (5, 103), (5, 104), (7, 105), (7, 106)])
+
+        # Seed parent AST & maintainer sections for FK-enforced backends (SQLiteDB)
+        self.db.insert(D.m_ast, tuple((i, f"node_{i}", 1) for i in range(1, 6)))
+        self.db.insert(
+            D.m_maintainer_section,
+            (
+                (1, 100, "SEC1", "Supported", "", "", "", 1, None, None, None, None),
+                (2, 100, "SEC2", "Supported", "", "", "", 2, None, None, None, None),
+            ),
+        )
+
+        # Composite PK containing VARCHAR (m_maintainer_pattern: sec_id, pat_type, pattern, priority)
+        pat_rows = (
+            (1, 1, "drivers/net/", 0),
+            (1, 1, "drivers/usb/", 1),
+            (1, 2, "fs/ext4/", 0),
+            (2, 1, "arch/x86/", 0),
+            (2, 1, "arch/x86/", 1),
+        )
+        self.db.insert(D.m_maintainer_pattern, pat_rows)
+        pat_chunks = list(self.db.select_preload_chunks(D.m_maintainer_pattern, chunk_size=2))
+        self.assertEqual([len(c) for c in pat_chunks], [2, 2, 1])
+        self.assertEqual([r for c in pat_chunks for r in c], sorted(pat_rows))
+
+        # Binary/hash PK (m_ast_hash: BINARY(16) including non-UTF8 bytes and trailing NULs)
+        hash_rows = (
+            (b"\x00" * 16, 1),
+            (b"\x01\xff\xfe" + b"\x00" * 13, 2),
+            (b"\x7f\x80\x81" + b"\xaa" * 13, 3),
+            (b"\xff" * 15 + b"\x00", 4),
+            (b"\xff" * 16, 5),
+        )
+        self.db.insert(D.m_ast_hash, hash_rows)
+        h_chunks = list(self.db.select_preload_chunks(D.m_ast_hash, chunk_size=2))
+        self.assertEqual([len(c) for c in h_chunks], [2, 2, 1])
+        h_flat = [r for c in h_chunks for r in c]
+        self.assertEqual(h_flat, sorted(hash_rows))
+        self.assertTrue(all(isinstance(r[0], bytes) for r in h_flat))
+
     def test_table_api_view_select_multiple(self) -> None:
         self.db.insert(D.m_file_name, ((1, "f"),))
         self.db.insert(D.m_file_blob, ((1, b"\x02" * 20, 1),))

@@ -32,6 +32,7 @@ KEY RESPONSIBILITIES:
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
 import logging
 import time
 from operator import itemgetter
@@ -39,6 +40,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
 from core.globalstuff import SafeDataType
 from db_engine import subprocess_quiet
+from db_engine.base import estimate_column_bytes
 from table_engine.shared_buffer import (
     estimate_packed_bytes,
     SharedTableBuilder,
@@ -67,6 +69,8 @@ class TECachedDB(TEDirectDB):
     # segment and dropped; overridden by `parser.preload_flush_mb`. Preloading every cached table first and
     # packing afterwards needed the rows twice over (heap plus segment) at its peak.
     PRELOAD_FLUSH_MB = 512
+    # Maximum number of rows requested per preload DB page (further bounded by `preload_flush_bytes`)
+    PRELOAD_CHUNK_ROWS = 100_000
     # Default ceiling (MB) on the size of one cached table; a table the database reports above it is not
     # preloaded and not cached at all, however `te_cached` configures it. 0 disables the ceiling.
     # Overridden by `parser.cache_max_table_mb`.
@@ -409,18 +413,60 @@ class TECachedDB(TEDirectDB):
                 return False
         return True
 
-    def _carried_rows_in_memory(self) -> dict[int, list[tuple[SafeDataType, ...]]]:
-        """Every row the carried tables hold: snapshot rows (minus any the overlay replaced), then the overlay rows.
+    def _preload_chunk_rows(self, table: Table) -> int:
+        """Bounded rows fetched per preload DB page so a single chunk fits comfortably inside `preload_flush_bytes`."""
+        cached_cols = getattr(table, "cached_columns", None)
+        if cached_cols is not None and len(cached_cols) < table.length:
+            cols = [table.init_columns[i] for i in cached_cols]
+        else:
+            cols = table.init_columns
+        est_var = sum(estimate_column_bytes(c) for c in cols)
+        est_row_bytes = max(table.length * 9 + 32, table.length * 9 + 32 + est_var // 2)
+        by_budget = max(1, self.preload_flush_bytes // max(1, est_row_bytes))
+        return min(self.PRELOAD_CHUNK_ROWS, by_budget)
 
-        Only committed rows are left in the overlays at this point, so this is what the database has, without
-        reading it back.
+    def _split_chunk_by_budget(
+        self,
+        col_count: int,
+        chunk: list[tuple[SafeDataType, ...]],
+    ) -> Iterator[list[tuple[SafeDataType, ...]]]:
+        """Yield `chunk` whole when it fits `preload_flush_bytes`, or drain it into smaller sub-chunks."""
+        if not chunk:
+            return
+        chunk_bytes = estimate_packed_bytes(col_count, chunk)
+        if chunk_bytes <= self.preload_flush_bytes or len(chunk) <= 1:
+            holder = [chunk]
+            del chunk
+            yield holder.pop()
+            return
+        avg_row_bytes = max(1, chunk_bytes // len(chunk))
+        sub_size = max(1, self.preload_flush_bytes // avg_row_bytes)
+        # Drain in order from the back so the original list shrinks as sub-chunks are emitted
+        chunk.reverse()
+        while chunk:
+            sub: list[tuple[SafeDataType, ...]] = []
+            for _ in range(sub_size):
+                if not chunk:
+                    break
+                sub.append(chunk.pop())
+            holder = [sub]
+            del sub
+            yield holder.pop()
+
+    def _carried_rows_in_memory(self) -> dict[int, list[tuple[SafeDataType, ...]]]:
+        """Every row the carried tables currently hold: snapshot rows (minus overlay replacements), then overlay rows.
+
+        Retained as a non-destructive inspection helper; `start_new_db()` streams rebuilds chunk-by-chunk via
+        `_rebuild_carried_from_memory()` / `_iter_carried_rebuild_chunks()` instead of materializing all rows.
         """
         rows_by_table: dict[int, list[tuple[SafeDataType, ...]]] = {}
+        if self._carried_reader is None:
+            return rows_by_table
         for table_id, overlay in self._carried_overlays.items():
             table = self.tables[table_id]
             pk_fn = self._pk_getters.get(table_id) or itemgetter(*table.primary)
             rows: list[tuple[SafeDataType, ...]] = []
-            for row in SharedTableRowSequenceView(self._carried_reader.reader_for(table_id), table_id):
+            for row in self._carried_reader.iter_rows(table_id):
                 if overlay and self._sanitize_key(pk_fn(row)) in overlay:
                     continue
                 rows.append(row)
@@ -428,43 +474,238 @@ class TECachedDB(TEDirectDB):
             rows_by_table[table_id] = rows
         return rows_by_table
 
-    def _tracks_committed_pks(self, table_id: int) -> bool:
-        """Carried tables find committed rows through their overlay, so they skip the `_committed_pks` copy."""
-        return table_id not in self._carried_overlays
+    def _iter_carried_rebuild_chunks(
+        self,
+        table_id: int,
+        old_reader: SharedTableSegments,
+        overlay: dict[Any, tuple[SafeDataType, ...]],
+        chunk_rows: int,
+    ) -> Iterator[list[tuple[SafeDataType, ...]]]:
+        """Stream a carried table's snapshot rows (minus overlay replacements) then overlay rows in bounded chunks.
 
-    def _build_carried(self, carried_rows: dict[int, list[tuple[SafeDataType, ...]]]) -> None:
-        """Pack the freshly loaded carried tables into their own long-lived buffer and attach their views.
+        Each old segment is unmapped as soon as its rows are consumed so peak memory stays bounded during
+        overlay-triggered rebuilds instead of materializing the whole table on the Python heap.
+        """
+        table = self.tables[table_id]
+        pk_fn = self._pk_getters.get(table_id) or itemgetter(*table.primary)
+        buf: list[tuple[SafeDataType, ...]] = []
 
-        Each table becomes its own segment and its rows are released as soon as that segment holds them, so
-        the carried tables are never all on the heap while a packed copy of all of them is built. The rows of
-        a table that could not be packed stay in `carried_rows` for the caller to cache on the heap; its
-        snapshot is then missing, which makes the next start reload all of them (`_carry_rebuildable()`).
+        for old_seg in old_reader.segments_for(table_id):
+            for row in old_seg.iter_rows(table_id):
+                if overlay and self._sanitize_key(pk_fn(row)) in overlay:
+                    continue
+                buf.append(row)
+                if len(buf) >= chunk_rows:
+                    holder = [buf]
+                    buf = []
+                    yield holder.pop()
+            if len(old_seg.tables) == 1:
+                # Carried segments hold a single table: release the consumed mapping immediately
+                old_seg.close()
+
+        while overlay:
+            _, row = overlay.popitem()
+            buf.append(row)
+            if len(buf) >= chunk_rows:
+                holder = [buf]
+                buf = []
+                yield holder.pop()
+
+        if buf:
+            holder = [buf]
+            buf = []
+            yield holder.pop()
+
+    def _pack_carried_table(
+        self,
+        table: Table,
+        chunk_iter: Iterable[list[tuple[SafeDataType, ...]]],
+        carried_segments: SharedTableSegments,
+        fallback_segments: SharedTableSegments,
+        heap_fallback: set[int],
+    ) -> bool | None:
+        """Pack one carried table incrementally from `chunk_iter` into `carried_segments`.
+
+        Returns:
+            True if at least one row was packed into `carried_segments`, None if `chunk_iter` yielded no rows,
+            or False if `SharedTableBuilder.build()` failed (in which case any earlier chunks of `table` are
+            transferred into `fallback_segments` and remaining rows are cached on the heap without losing state).
         """
         from core.globalstuff import reclaim_system_memory
-        segments = SharedTableSegments()
-        overlays: dict[int, dict[Any, tuple[SafeDataType, ...]]] = {}
-        for table_id in list(carried_rows):
-            table = self.tables[table_id]
+
+        table_id = table.table_id
+        buf: list[tuple[SafeDataType, ...]] = []
+        buf_bytes = 0
+        packed_any = False
+
+        def _flush_buf() -> bool:
+            nonlocal buf, buf_bytes, packed_any
+            if not buf:
+                return True
             builder = SharedTableBuilder(mode=self.hugepages)
-            builder.add_table(table_id, table.length, table.primary, carried_rows[table_id])
+            builder.add_table(table_id, table.length, table.primary, buf)
             try:
                 reader = builder.build()
             except Exception as e:
                 logger.warning(
                     f"[TECachedDB] Failed to build the carried table {table.table_name}'s shared buffer: {e}. Using the heap."
                 )
-                break
+                reader = None
             if reader is None:
-                break
-            segments.add_segment(reader)
-            overlays[table_id] = {}
-            # Packed: release the heap rows before the next carried table is packed
-            del carried_rows[table_id]
+                return False
+            carried_segments.add_segment(reader)
+            packed_any = True
+            buf = []
+            buf_bytes = 0
             reclaim_system_memory()
+            return True
+
+        def _fallback_to_heap() -> None:
+            nonlocal buf, buf_bytes
+            prior_segs = carried_segments.drop_table(table_id, close=False)
+            if prior_segs:
+                for seg in prior_segs:
+                    fallback_segments.add_segment(seg)
+                self._attach_shared_views(fallback_segments.reader_for(table_id), table_id)
+            heap_fallback.add(table_id)
+            for proj_row in buf:
+                self._cache_row(table, proj_row)
+            buf = []
+            buf_bytes = 0
+
+        build_failed = False
+        for raw_chunk in chunk_iter:
+            if not raw_chunk:
+                continue
+            if build_failed:
+                for proj_row in raw_chunk:
+                    self._cache_row(table, proj_row)
+                del raw_chunk
+                continue
+            for chunk in self._split_chunk_by_budget(table.length, raw_chunk):
+                if build_failed:
+                    for proj_row in chunk:
+                        self._cache_row(table, proj_row)
+                    del chunk
+                    continue
+                chunk_bytes = estimate_packed_bytes(table.length, chunk)
+                if buf and buf_bytes + chunk_bytes > self.preload_flush_bytes:
+                    if not _flush_buf():
+                        _fallback_to_heap()
+                        build_failed = True
+                        for proj_row in chunk:
+                            self._cache_row(table, proj_row)
+                        del chunk
+                        continue
+                if not buf:
+                    buf = chunk
+                else:
+                    buf.extend(chunk)
+                del chunk
+                buf_bytes += chunk_bytes
+                if buf_bytes >= self.preload_flush_bytes:
+                    if not _flush_buf():
+                        _fallback_to_heap()
+                        build_failed = True
+            del raw_chunk
+
+        if build_failed:
+            return False
+        if buf:
+            if not _flush_buf():
+                _fallback_to_heap()
+                return False
+        return True if packed_any else None
+
+    def _pack_empty_carried_table(self, table: Table, carried_segments: SharedTableSegments) -> bool:
+        """Pack an empty 0-row carried segment so all carried tables have a snapshot when at least one is non-empty."""
+        builder = SharedTableBuilder(mode=self.hugepages)
+        builder.add_table(table.table_id, table.length, table.primary, [])
+        try:
+            reader = builder.build()
+        except Exception as e:
+            logger.warning(
+                f"[TECachedDB] Failed to build the carried table {table.table_name}'s shared buffer: {e}. Using the heap."
+            )
+            return False
+        if reader is None:
+            return False
+        carried_segments.add_segment(reader)
+        return True
+
+    def _rebuild_carried_from_memory(
+        self,
+        old_reader: SharedTableSegments,
+        old_overlays: dict[int, dict[Any, tuple[SafeDataType, ...]]],
+        fallback_segments: SharedTableSegments,
+        heap_fallback: set[int],
+    ) -> None:
+        """Repack carried tables from their old segments + overlays in chunks, releasing old segments as they drain."""
+        new_segments = SharedTableSegments()
+        packed_ids: list[int] = []
+        empty_ids: list[int] = []
+        try:
+            for table_id in list(old_overlays):
+                overlay = old_overlays.pop(table_id)
+                table = self.tables[table_id]
+                self._ensure_table(table_id)
+                chunk_rows = self._preload_chunk_rows(table)
+                chunk_iter = self._iter_carried_rebuild_chunks(table_id, old_reader, overlay, chunk_rows)
+                status = self._pack_carried_table(table, chunk_iter, new_segments, fallback_segments, heap_fallback)
+                if status is True:
+                    packed_ids.append(table_id)
+                elif status is None:
+                    empty_ids.append(table_id)
+        finally:
+            old_reader.close()
+
+        if packed_ids:
+            for table_id in empty_ids:
+                if self._pack_empty_carried_table(self.tables[table_id], new_segments):
+                    packed_ids.append(table_id)
+            self._carried_reader = new_segments
+            self._carried_overlays = {t_id: {} for t_id in packed_ids}
+            self._attach_carried_views()
+
+    def _tracks_committed_pks(self, table_id: int) -> bool:
+        """Carried tables find committed rows through their overlay, so they skip the `_committed_pks` copy."""
+        return table_id not in self._carried_overlays
+
+    def _build_carried(self, carried_rows: dict[int, list[tuple[SafeDataType, ...]]]) -> None:
+        """Pack preloaded carried tables into their own long-lived multi-segment buffer and attach their views.
+
+        Each table is packed in chunks bounded by `preload_flush_bytes`, releasing heap rows as segments are
+        built. Any table that fails to pack falls back to the heap (with earlier segments transferred if needed)
+        and is omitted from `_carried_overlays`, making the next start reload all carried tables.
+        """
+        segments = SharedTableSegments()
+        fallback_segments = SharedTableSegments()
+        heap_fallback: set[int] = set()
+        packed_ids: list[int] = []
+        empty_ids: list[int] = []
+        for table_id in list(carried_rows):
+            table = self.tables[table_id]
+            self._ensure_table(table_id)
+            rows = carried_rows.pop(table_id)
+            if not rows:
+                empty_ids.append(table_id)
+                continue
+            status = self._pack_carried_table(table, [rows], segments, fallback_segments, heap_fallback)
+            del rows
+            if status is True:
+                packed_ids.append(table_id)
+            elif status is None:
+                empty_ids.append(table_id)
+            else:
+                break
+        if packed_ids:
+            for table_id in empty_ids:
+                if self._pack_empty_carried_table(self.tables[table_id], segments):
+                    packed_ids.append(table_id)
         if not segments:
             return
         self._carried_reader = segments
-        self._carried_overlays = overlays
+        self._carried_overlays = {t_id: {} for t_id in packed_ids}
         self._attach_carried_views()
 
     def start_new_db(self, db: Callable[[], Any] | type[Any], is_worker: bool = False) -> None:
@@ -523,26 +764,36 @@ class TECachedDB(TEDirectDB):
             t.table_id for t in self.tables.values() if t.table_name in self.CARRIED_TABLES and self._is_cached(t)
         } if self.hugepages != "off" else set()
         reuse_carried = self._carry_reusable(carried_ids)
-        # An overlay that outgrew its snapshot is repacked with it from memory instead of reloading the table
-        rebuilt_rows = None
+        rebuilt_carried = False
+        t_rebuild = 0.0
+        segments = SharedTableSegments()
+        heap_fallback_tables: set[int] = set()
+
+        # An overlay that outgrew its snapshot is repacked with it chunk-by-chunk from memory instead of reloading
         if not reuse_carried and self._carry_rebuildable(carried_ids):
             t_rebuild = time.perf_counter()
-            rebuilt_rows = self._carried_rows_in_memory()
-        if not reuse_carried:
+            old_reader = self._carried_reader
+            old_overlays = self._carried_overlays
+            for table_id in old_overlays:
+                for cache in (self._cached_rows, self._cached_rows_pos, self._pk_index, self._nodup_index, self._col_indices):
+                    cache.pop(table_id, None)
+            self._carried_reader = None
+            self._carried_overlays = {}
+            self._carried_unindexed.clear()
+            self._rebuild_carried_from_memory(old_reader, old_overlays, segments, heap_fallback_tables)
+            rebuilt_carried = True
+        elif not reuse_carried:
             self._detach_carried()
-        # Every carried table gets a snapshot, even an empty one, so all of them can be reused next time
-        if reuse_carried:
-            carried_rows: dict[int, list[tuple[SafeDataType, ...]]] = {}
-        elif rebuilt_rows is not None:
-            carried_rows = rebuilt_rows
-        else:
-            carried_rows = {t_id: [] for t_id in carried_ids}
-        skip_carried_load = reuse_carried or rebuilt_rows is not None
+
+        skip_carried_load = reuse_carried or rebuilt_carried
+        carried_segments = SharedTableSegments()
+        carried_packed_ids: list[int] = []
+        carried_empty_ids: list[int] = []
 
         min_active_vid = self._get_min_active_vid()
-        # Tables read but not packed yet, and the shared-memory bytes they are estimated to take. A batch is
-        # packed and dropped from the heap once it reaches `preload_flush_bytes`, before the next table is read.
-        segments = SharedTableSegments()
+        # Rows read but not packed yet, and the shared-memory bytes they are estimated to take. A batch is
+        # packed and dropped from the heap as soon as it reaches `preload_flush_bytes`, splitting large tables
+        # across multiple segments so peak heap stays bounded to one chunk.
         pending: dict[int, list[tuple[SafeDataType, ...]]] = {}
         pending_bytes = 0
         pack_shared = self.hugepages != "off"
@@ -555,46 +806,120 @@ class TECachedDB(TEDirectDB):
             if not (self._is_cached(table) and self.db is not None):
                 continue
 
-            rows = self._load_preload_rows(table, min_active_vid)
-            if table_id in self._preload_failed:
-                continue
-            if rows and table_id in carried_rows:
-                # Packed into the carried buffer below: no heap indexing for rows about to be replaced
-                carried_rows[table_id] = rows
-                continue
-            if not rows and table.initial_insert:
-                # The table holds no rows (or could not be read): its seed rows are the baseline
-                rows = [self._project_row(table, row) for row in table.initial_insert]
-            if not rows:
+            chunk_rows = self._preload_chunk_rows(table) if pack_shared else self.PRELOAD_CHUNK_ROWS
+
+            # Carried tables stream straight into dedicated carried segments in bounded chunks
+            if table_id in carried_ids:
+                try:
+                    chunk_iter = self._iter_preload_chunks(table, min_active_vid, chunk_rows)
+                    status = self._pack_carried_table(
+                        table, chunk_iter, carried_segments, segments, heap_fallback_tables
+                    )
+                except Exception:
+                    carried_segments.close()
+                    segments.close()
+                    raise
+                self._record_preload_metadata(table, min_active_vid)
+                if status is True:
+                    carried_packed_ids.append(table_id)
+                elif status is None:
+                    carried_empty_ids.append(table_id)
+                    if table.initial_insert:
+                        # Empty database: seed rows stay available on heap/segment for this run
+                        seed_rows = [self._project_row(table, row) for row in table.initial_insert]
+                        for proj_row in seed_rows:
+                            self._cache_row(table, proj_row)
                 continue
 
-            if not pack_shared:
-                for proj_row in rows:
-                    self._cache_row(table, proj_row)
+            saw_rows = False
+            failed = False
+            try:
+                for raw_chunk in self._iter_preload_chunks(table, min_active_vid, chunk_rows):
+                    if not raw_chunk:
+                        continue
+                    saw_rows = True
+                    if not pack_shared or table_id in heap_fallback_tables:
+                        for proj_row in raw_chunk:
+                            self._cache_row(table, proj_row)
+                        del raw_chunk
+                        continue
+
+                    for chunk in self._split_chunk_by_budget(table.length, raw_chunk):
+                        if table_id in heap_fallback_tables:
+                            for proj_row in chunk:
+                                self._cache_row(table, proj_row)
+                            del chunk
+                            continue
+                        if table.no_duplicate:
+                            for proj_row in chunk:
+                                self._index_nodup_row(table, proj_row)
+                        chunk_bytes = estimate_packed_bytes(table.length, chunk)
+                        if pending and pending_bytes + chunk_bytes > self.preload_flush_bytes:
+                            self._flush_preload_batch(pending, segments, heap_fallback_tables)
+                            pending_bytes = 0
+                        if table_id in heap_fallback_tables:
+                            for proj_row in chunk:
+                                self._cache_row(table, proj_row)
+                            del chunk
+                            continue
+                        existing = pending.get(table_id)
+                        if existing is None:
+                            pending[table_id] = chunk
+                        else:
+                            existing.extend(chunk)
+                        del chunk
+                        pending_bytes += chunk_bytes
+                        if pending_bytes >= self.preload_flush_bytes:
+                            self._flush_preload_batch(pending, segments, heap_fallback_tables)
+                            pending_bytes = 0
+                    del raw_chunk
+            except Exception as e:
+                if _is_hash_keyed(table) or table.table_name in self.CARRIED_TABLES:
+                    # Cached as empty, every hash lookup would miss and mint duplicates: the start must fail
+                    carried_segments.close()
+                    segments.close()
+                    raise
+                logger.warning(
+                    f"[TECachedDB] Could not preload {table.table_name}: {e}. Reading it straight from the database."
+                )
+                pending_bytes = self._rollback_failed_preload(table, pending, segments, heap_fallback_tables)
+                failed = True
+
+            if failed:
                 continue
 
-            # These rows are about to live in a segment: only the deduplication index survives packing,
-            # so the primary-key, position and column indices are never built for them.
-            if table.no_duplicate:
-                for proj_row in rows:
-                    self._index_nodup_row(table, proj_row)
-            pending[table_id] = rows
-            pending_bytes += estimate_packed_bytes(table.length, rows)
-            del rows
-            if pending_bytes >= self.preload_flush_bytes:
-                self._flush_preload_batch(pending, segments)
-                pending_bytes = 0
+            self._record_preload_metadata(table, min_active_vid)
+
+            if not saw_rows and table.initial_insert:
+                # The table holds no rows: its seed rows are the baseline
+                seed_rows = [self._project_row(table, row) for row in table.initial_insert]
+                if not pack_shared or table_id in heap_fallback_tables:
+                    for proj_row in seed_rows:
+                        self._cache_row(table, proj_row)
+                else:
+                    if table.no_duplicate:
+                        for proj_row in seed_rows:
+                            self._index_nodup_row(table, proj_row)
+                    chunk_bytes = estimate_packed_bytes(table.length, seed_rows)
+                    if pending and pending_bytes + chunk_bytes > self.preload_flush_bytes:
+                        self._flush_preload_batch(pending, segments, heap_fallback_tables)
+                        pending_bytes = 0
+                    pending[table_id] = seed_rows
+                    pending_bytes += chunk_bytes
+                    if pending_bytes >= self.preload_flush_bytes:
+                        self._flush_preload_batch(pending, segments, heap_fallback_tables)
+                        pending_bytes = 0
 
         # Nothing to carry on an empty database: the first version keeps the heap cache and its eviction
-        if any(carried_rows.values()):
-            self._build_carried(carried_rows)
-        # Whatever _build_carried could not pack (and the rows of an empty database) stays on the heap
-        for table_id, rows in carried_rows.items():
-            for proj_row in rows:
-                self._cache_row(self.tables[table_id], proj_row)
-        carried_rows = {}
+        if carried_packed_ids:
+            for table_id in carried_empty_ids:
+                if self._pack_empty_carried_table(self.tables[table_id], carried_segments):
+                    carried_packed_ids.append(table_id)
+            self._carried_reader = carried_segments
+            self._carried_overlays = {t_id: {} for t_id in carried_packed_ids}
+            self._attach_carried_views()
 
-        self._flush_preload_batch(pending, segments)
+        self._flush_preload_batch(pending, segments, heap_fallback_tables)
         self._shared_buffer = segments if segments else None
 
         for table in self.tables.values():
@@ -620,67 +945,128 @@ class TECachedDB(TEDirectDB):
             )
             if reuse_carried:
                 how = "Reused"
-            elif rebuilt_rows is not None:
+            elif rebuilt_carried:
                 how = f"Rebuilt from memory in {time.perf_counter() - t_rebuild:.1f}s"
             else:
                 how = "Loaded"
             logger.info(f"[TECachedDB] {how} carried tables (snapshot+since): {carried}")
 
-    def _load_preload_rows(self, table: Table, min_active_vid: int) -> list[tuple[SafeDataType, ...]]:
-        """Read a cached table's preload window from the database and project its rows.
-
-        The rows are taken over one at a time as the projected rows are built, so a table is never held
-        twice over (the driver's own list is left untouched).
-        Returns an empty list when the table has no rows in the window. A read that fails raises for a
-        hash-keyed or carried table (`_is_hash_keyed()`, `CARRIED_TABLES`); any other table is logged and put in
-        `_preload_failed`, which keeps it out of the cache so its reads go to the database.
-        """
+    def _record_preload_metadata(self, table: Table, min_active_vid: int) -> None:
+        """Record `_preload_window` and `_nodup_complete` after a table finishes preloading cleanly."""
         table_id = table.table_id
+        is_v_scoped = self._is_version_scoped(table)
+        min_vid = min_active_vid if (is_v_scoped and min_active_vid > 0) else None
+        vid_col = self._get_vid_col_idx(table) if getattr(table, "version_scoped", False) else None
+        if vid_col is not None:
+            self._preload_window[table_id] = (vid_col, min_vid or 0)
+        if table.no_duplicate and not is_v_scoped:
+            # The query returned every row, so the index answers every deduplication key
+            self._nodup_complete.add(table_id)
+
+    def _rollback_failed_preload(
+        self,
+        table: Table,
+        pending: dict[int, list[tuple[SafeDataType, ...]]],
+        segments: SharedTableSegments,
+        heap_fallback: set[int],
+    ) -> int:
+        """Discard partial state/segments for a table whose preload failed mid-stream and mark `_preload_failed`."""
+        table_id = table.table_id
+        self._preload_failed.add(table_id)
+        pending.pop(table_id, None)
+        segments.drop_table(table_id, close=True)
+        heap_fallback.discard(table_id)
+        pk_set = set(table.primary) if table.primary else set()
+        self._cached_rows[table_id] = []
+        self._cached_rows_pos[table_id] = {}
+        self._pk_index[table_id] = {}
+        self._nodup_index[table_id] = {}
+        self._nodup_complete.discard(table_id)
+        self._preload_window.pop(table_id, None)
+        self._col_indices[table_id] = {c: {} for c in range(table.length) if c not in pk_set}
+        return sum(estimate_packed_bytes(self.tables[tid].length, rows) for tid, rows in pending.items())
+
+    def _iter_preload_chunks(
+        self,
+        table: Table,
+        min_active_vid: int,
+        chunk_size: int,
+    ) -> Iterator[list[tuple[SafeDataType, ...]]]:
+        """Stream a cached table's preload window in projected chunks without holding the full table on heap."""
         is_v_scoped = self._is_version_scoped(table)
         cached_cols = getattr(table, "cached_columns", None)
         min_vid = min_active_vid if (is_v_scoped and min_active_vid > 0) else None
+        is_partial_query = cached_cols is not None and len(cached_cols) < table.length
 
+        if hasattr(self.db, "select_preload_chunks"):
+            raw_chunks: Iterable[list[tuple[SafeDataType, ...]]] = self.db.select_preload_chunks(
+                table, cached_columns=cached_cols, min_vid=min_vid, chunk_size=chunk_size
+            )
+            for raw_chunk in raw_chunks:
+                if not raw_chunk:
+                    continue
+                pending_raw = list(raw_chunk)
+                del raw_chunk
+                pending_raw.reverse()
+                projected: list[tuple[SafeDataType, ...]] = []
+                while pending_raw:
+                    row = pending_raw.pop()
+                    if is_partial_query:
+                        projected.append(self._reconstruct_partial_row(table, row, cached_cols))
+                    else:
+                        projected.append(self._project_row(table, row))
+                holder = [projected]
+                del projected
+                yield holder.pop()
+            return
+
+        # Fallback for drivers/test doubles implementing only `select_preload()`
+        raw_rows = self.db.select_preload(table, cached_columns=cached_cols, min_vid=min_vid)
+        if not raw_rows:
+            return
+        pending_raw = list(raw_rows)
+        del raw_rows
+        pending_raw.reverse()
+        step = max(1, int(chunk_size))
+        while pending_raw:
+            projected = []
+            for _ in range(step):
+                if not pending_raw:
+                    break
+                row = pending_raw.pop()
+                if is_partial_query:
+                    projected.append(self._reconstruct_partial_row(table, row, cached_cols))
+                else:
+                    projected.append(self._project_row(table, row))
+            holder = [projected]
+            del projected
+            yield holder.pop()
+
+    def _load_preload_rows(self, table: Table, min_active_vid: int) -> list[tuple[SafeDataType, ...]]:
+        """Read a cached table's preload window from the database and project its rows.
+
+        Retained for direct callers; `start_new_db()` streams via `_iter_preload_chunks()` to bound heap usage.
+        """
+        table_id = table.table_id
+        rows: list[tuple[SafeDataType, ...]] = []
         try:
-            raw_rows = self.db.select_preload(table, cached_columns=cached_cols, min_vid=min_vid)
+            for chunk in self._iter_preload_chunks(table, min_active_vid, self.PRELOAD_CHUNK_ROWS):
+                rows.extend(chunk)
         except Exception as e:
             if _is_hash_keyed(table) or table.table_name in self.CARRIED_TABLES:
-                # Cached as empty, every hash lookup would miss and mint duplicates: the start must fail
                 raise
             logger.warning(
                 f"[TECachedDB] Could not preload {table.table_name}: {e}. Reading it straight from the database."
             )
             self._preload_failed.add(table_id)
             return []
-
-        vid_col = self._get_vid_col_idx(table) if getattr(table, "version_scoped", False) else None
-        if vid_col is not None:
-            self._preload_window[table_id] = (vid_col, min_vid or 0)
-        if table.no_duplicate and not is_v_scoped:
-            # The query returned every row, so the index built below answers every deduplication key
-            self._nodup_complete.add(table_id)
-        if not raw_rows:
-            return []
-
-        is_partial_query = cached_cols is not None and len(cached_cols) < table.length
-        # Take the rows over one at a time, in order, so they are released as the projected ones are built
-        # instead of a table being held twice over. The drained list is this engine's own copy of the
-        # references (cheap: one pointer per row), never the list the driver returned, which it may still own.
-        pending_raw = list(raw_rows)
-        del raw_rows
-        pending_raw.reverse()
-        rows: list[tuple[SafeDataType, ...]] = []
-        while pending_raw:
-            row = pending_raw.pop()
-            if is_partial_query:
-                rows.append(self._reconstruct_partial_row(table, row, cached_cols))
-                continue
-            rows.append(self._project_row(table, row))
+        self._record_preload_metadata(table, min_active_vid)
         return rows
 
     def _attach_shared_views(self, reader: Any, table_id: int) -> None:
-        """Expose a packed table through zero-copy views over its segment, dropping its heap structures.
+        """Expose a packed table through zero-copy views over its segment(s), dropping its heap structures.
 
-        The segment answers primary-key probes and scans, so the heap keeps no rows, positions or column
+        The segment(s) answer primary-key probes and scans, so the heap keeps no rows, positions or column
         index for it; rows staged afterwards land in the views' local overlay.
         """
         self._cached_rows[table_id] = SharedTableRowSequenceView(reader, table_id)
@@ -690,12 +1076,18 @@ class TECachedDB(TEDirectDB):
         self._committed_pks[table_id] = set()
         self._committed_nodup_keys[table_id] = {}
 
-    def _flush_preload_batch(self, pending: dict[int, list[tuple[SafeDataType, ...]]], segments: SharedTableSegments) -> None:
-        """Pack the preloaded tables held on the heap into their own shared-memory segment and free them.
+    def _flush_preload_batch(
+        self,
+        pending: dict[int, list[tuple[SafeDataType, ...]]],
+        segments: SharedTableSegments,
+        heap_fallback: set[int] | None = None,
+    ) -> None:
+        """Pack the preloaded rows held on the heap into a shared-memory segment and free them.
 
-        Called while preloading, as soon as a batch reaches `preload_flush_bytes`, and once more for the
-        remainder: the heap then holds one batch at a time instead of every cached table at once. A segment
-        that cannot be allocated leaves its batch in the heap cache, fully indexed, as before.
+        Called while preloading as soon as buffered chunks reach `preload_flush_bytes`, and once more for
+        the remainder: a large table spans multiple segments while peak heap stays bounded to one chunk.
+        A segment that cannot be allocated falls back cleanly to the heap cache without corrupting earlier
+        packed segments of the same table.
         """
         if not pending:
             return
@@ -710,6 +1102,8 @@ class TECachedDB(TEDirectDB):
             reader = None
         if reader is None:
             for t_id, rows in pending.items():
+                if heap_fallback is not None:
+                    heap_fallback.add(t_id)
                 table = self.tables[t_id]
                 for proj_row in rows:
                     self._cache_row(table, proj_row)
@@ -717,8 +1111,8 @@ class TECachedDB(TEDirectDB):
             return
         segments.add_segment(reader)
         for t_id in pending:
-            self._attach_shared_views(reader, t_id)
-        # The rows now live in the segment: release the heap copy before the next tables are read
+            self._attach_shared_views(segments.reader_for(t_id), t_id)
+        # The rows now live in the segment: release the heap copy before the next chunks/tables are read
         pending.clear()
         from core.globalstuff import reclaim_system_memory
         reclaim_system_memory()

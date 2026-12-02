@@ -841,6 +841,107 @@ class SQLiteDB(BaseDBEngine):
                 params = (min_vid,)
         return self._run(sql, params)[0]
 
+    def select_preload_chunks(
+        self,
+        table: Table,
+        cached_columns: tuple[int, ...] | None = None,
+        min_vid: int | None = None,
+        chunk_size: int = 100_000,
+    ) -> Iterator[list[tuple[SafeDataType, ...]]]:
+        """Yield preload records in bounded-memory chunks using keyset pagination over `table.primary`."""
+        if chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+
+        out_cols = (
+            tuple(cached_columns)
+            if cached_columns is not None and len(cached_columns) < table.length
+            else tuple(range(table.length))
+        )
+        out_len = len(out_cols)
+        pk_cols = tuple(table.primary) if table.primary else ()
+
+        fetch_cols = list(out_cols)
+        for p in pk_cols:
+            if p not in fetch_cols:
+                fetch_cols.append(p)
+        need_slice = len(fetch_cols) > out_len
+        pk_pos = tuple(fetch_cols.index(p) for p in pk_cols)
+
+        if len(fetch_cols) == table.length and tuple(fetch_cols) == tuple(range(table.length)):
+            cols_clause = "*"
+        else:
+            cols_clause = ", ".join(table.init_columns[i][0] for i in fetch_cols)
+
+        ver_predicate = _version_predicate(table) if (min_vid is not None and min_vid > 0) else None
+        ver_params: tuple[Any, ...] = (min_vid,) if ver_predicate is not None else ()
+
+        if not pk_cols:
+            base_sql = f"SELECT {cols_clause} FROM {table.table_name}"
+            if ver_predicate is not None:
+                base_sql += f" WHERE {ver_predicate}"
+            page_sql = f"{base_sql} ORDER BY rowid ASC LIMIT ? OFFSET ?"
+            offset = 0
+            while True:
+                rows = self._run(page_sql, (*ver_params, chunk_size, offset))[0]
+                if not rows:
+                    break
+                fetched_count = len(rows)
+                holder = [rows]
+                del rows
+                yield holder.pop()
+                if fetched_count < chunk_size:
+                    break
+                offset += fetched_count
+            return
+
+        pk_names = [table.init_columns[p][0] for p in pk_cols]
+        order_clause = ", ".join(f"{name} ASC" for name in pk_names)
+        if len(pk_names) == 1:
+            keyset_pred = f"{pk_names[0]} > ?"
+        else:
+            lhs = ", ".join(pk_names)
+            rhs = ", ".join(["?"] * len(pk_names))
+            keyset_pred = f"({lhs}) > ({rhs})"
+
+        first_where = f" WHERE {ver_predicate}" if ver_predicate is not None else ""
+        next_where = (
+            f" WHERE {ver_predicate} AND {keyset_pred}"
+            if ver_predicate is not None
+            else f" WHERE {keyset_pred}"
+        )
+        first_sql = f"SELECT {cols_clause} FROM {table.table_name}{first_where} ORDER BY {order_clause} LIMIT ?"
+        next_sql = f"SELECT {cols_clause} FROM {table.table_name}{next_where} ORDER BY {order_clause} LIMIT ?"
+        offset_sql = f"SELECT {cols_clause} FROM {table.table_name}{first_where} ORDER BY {order_clause} LIMIT ? OFFSET ?"
+
+        last_pk: tuple[Any, ...] | None = None
+        use_offset = False
+        offset = 0
+        while True:
+            if use_offset:
+                rows = self._run(offset_sql, (*ver_params, chunk_size, offset))[0]
+            elif last_pk is None:
+                rows = self._run(first_sql, (*ver_params, chunk_size))[0]
+            else:
+                rows = self._run(next_sql, (*ver_params, *last_pk, chunk_size))[0]
+            if not rows:
+                break
+            fetched_count = len(rows)
+            offset += fetched_count
+            if not use_offset:
+                last_row = rows[-1]
+                last_pk = tuple(last_row[pos] for pos in pk_pos)
+                del last_row
+                if any(v is None for v in last_pk):
+                    # Lenient MockDB tables allow NULL in PK columns; NULL > NULL is falsy in SQL
+                    use_offset = True
+            if need_slice:
+                rows = [row[:out_len] for row in rows]
+            holder = [rows]
+            del rows
+            yield holder.pop()
+            if fetched_count < chunk_size:
+                break
+
     @staticmethod
     def _batches(data: Any) -> list[tuple[Any, ...]]:
         if not data:
