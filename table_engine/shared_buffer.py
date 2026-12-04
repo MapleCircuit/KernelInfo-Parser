@@ -14,6 +14,8 @@ import ctypes
 import hashlib
 import logging
 import mmap
+import os
+from pathlib import Path
 import struct
 import sys
 from typing import Any, Sequence
@@ -39,6 +41,9 @@ TAG_BYTES = 3
 # Hash index configuration
 EMPTY_SLOT_HASH = 0
 EMPTY_SLOT_OFFSET = 0xFFFFFFFFFFFFFFFF
+_EMPTY_TABLE_SLOT = struct.pack("<QQ", EMPTY_SLOT_HASH, EMPTY_SLOT_OFFSET)
+_EMPTY_SLOT_CHUNK_SLOTS = 1_048_576  # 16 MB bulk fill template
+_EMPTY_SLOT_CHUNK = _EMPTY_TABLE_SLOT * _EMPTY_SLOT_CHUNK_SLOTS
 
 
 class SharedBufferAllocator:
@@ -141,6 +146,38 @@ class SharedBufferAllocator:
         logger.info(f"[SharedBuffer] Allocated {aligned_size // (1024*1024)}MB backed by standard 4KB pages.")
         return mm, "4k", 4096
 
+    @classmethod
+    def allocate_memfd(cls, size: int, mode: str = "auto") -> tuple[mmap.mmap, int, str, int]:
+        """Allocate a `memfd_create` shared mapping whose file descriptor can be passed across processes."""
+        mode = mode.lower().strip()
+        min_align = 4096
+        aligned_size = max(min_align, ((size + min_align - 1) // min_align) * min_align)
+        fd = os.memfd_create("tehp")
+        try:
+            os.ftruncate(fd, aligned_size)
+            mm = mmap.mmap(fd, aligned_size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+        except Exception:
+            os.close(fd)
+            raise
+        if mode != "off" and sys.platform.startswith("linux") and cls._try_madvise_hugepage(mm, aligned_size):
+            return mm, fd, "thp", 2 * 1024 * 1024
+        return mm, fd, "4k", 4096
+
+    @classmethod
+    def allocate_file(cls, path: Path | str, size: int) -> tuple[mmap.mmap, str, int]:
+        """Allocate a file-backed shared mapping at `path` sized to 4KB page alignment."""
+        min_align = 4096
+        aligned_size = max(min_align, ((size + min_align - 1) // min_align) * min_align)
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            os.ftruncate(fd, aligned_size)
+            mm = mmap.mmap(fd, aligned_size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+        finally:
+            os.close(fd)
+        return mm, "file", 4096
+
 
 def _hash64(val: Any) -> int:
     """Compute a deterministic non-zero 64-bit hash for open-addressing slot indexing."""
@@ -181,7 +218,62 @@ class SharedTableReader:
         self.tables: dict[int, dict[str, Any]] = {}
         # Optional per-table (min_pk, max_pk) bounds computed while packing comparable PKs
         self._pk_bounds: dict[int, tuple[Any, Any]] = {}
+        self.version = 0
+        self.page_size = 0
+        self.total_size = 0
         self._load_header()
+
+    @classmethod
+    def from_file(
+        cls,
+        path: Path | str,
+        pk_bounds: dict[int, tuple[Any, Any]] | None = None,
+    ) -> SharedTableReader:
+        """Map a persisted segment file read-only into a `SharedTableReader`."""
+        with open(path, "rb") as f:
+            mm = mmap.mmap(f.fileno(), 0, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
+        reader = cls(mm)
+        if pk_bounds:
+            reader._pk_bounds = dict(pk_bounds)
+        return reader
+
+    @classmethod
+    def from_memfd(
+        cls,
+        fd: int,
+        pk_bounds: dict[int, tuple[Any, Any]] | None = None,
+    ) -> SharedTableReader:
+        """Map a received `memfd_create` descriptor read-only into a `SharedTableReader` and close `fd`."""
+        try:
+            mm = mmap.mmap(fd, 0, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
+        finally:
+            os.close(fd)
+        reader = cls(mm)
+        if pk_bounds:
+            reader._pk_bounds = dict(pk_bounds)
+        return reader
+
+    def write_to_file(self, path: Path | str) -> int:
+        """Atomically persist this segment's raw bytes to `path`, returning byte count written."""
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+        nbytes = len(self.mv)
+        try:
+            with open(tmp, "wb") as f:
+                mv = self.mv
+                chunk = 16 * 1024 * 1024
+                for off in range(0, nbytes, chunk):
+                    f.write(mv[off : off + chunk])
+            os.replace(tmp, p)
+        except Exception:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            raise
+        return nbytes
 
     def _load_header(self) -> None:
         """Parse directory header and initialize table descriptor metadata."""
@@ -380,41 +472,37 @@ class SharedTableBuilder:
             "rows": row_list,
         }
 
-    def build(self) -> SharedTableReader | None:
-        """Serialize registered tables and construct open-addressing indices into shared huge page mmap."""
-        if not self.table_data:
-            return None
-
-        # 1. Calculate required capacity
+    def _plan_tables(self) -> tuple[int, int, int, dict[int, dict[str, Any]]]:
+        """Compute total required buffer size and per-table packing plans."""
         HEADER_SIZE = 64
         DIR_ENTRY_SIZE = struct.calcsize("<IQQH4HHQQQQQQ")
         num_tables = len(self.table_data)
         dir_size = num_tables * DIR_ENTRY_SIZE
 
         total_needed = HEADER_SIZE + dir_size
-        table_plans = {}
+        table_plans: dict[int, dict[str, Any]] = {}
 
         for t_id, t_info in self.table_data.items():
             rows = t_info["rows"]
             col_count = t_info["col_count"]
             row_count = len(rows)
 
-            # Record size: 9 bytes per cell (1 tag + 8 data)
             rec_size = col_count * 9
             data_size = row_count * rec_size
 
-            # Index size: power-of-two capacity >= 2 * row_count
             cap = 16
             while cap < max(16, row_count * 2):
                 cap *= 2
-            idx_size = cap * 16  # 16 bytes per slot
+            idx_size = cap * 16
 
-            # Estimate string/bytes pool
             pool_bytes = 0
             for r in rows:
                 for c in r:
-                    if isinstance(c, str):
-                        pool_bytes += len(c.encode("utf-8"))
+                    tc = type(c)
+                    if tc is str:
+                        pool_bytes += len(c) if c.isascii() else len(c.encode("utf-8"))
+                    elif tc is bytes:
+                        pool_bytes += len(c)
                     elif isinstance(c, (bytes, bytearray, memoryview)):
                         pool_bytes += len(c)
 
@@ -428,163 +516,245 @@ class SharedTableBuilder:
                 "pool_bytes": pool_bytes,
                 "rows": rows,
             }
-            total_needed += data_size + idx_size + pool_bytes + 1024  # padding
+            total_needed += data_size + idx_size + pool_bytes + 1024
 
-        # 2. Allocate shared mmap (a segment far below a 1GB page is backed by 2MB pages instead)
-        mm, mode_used, page_sz = SharedBufferAllocator.allocate(
+        return total_needed, num_tables, dir_size, table_plans
+
+    def _pack_into_mmap(
+        self,
+        mm: mmap.mmap,
+        page_sz: int,
+        num_tables: int,
+        dir_size: int,
+        table_plans: dict[int, dict[str, Any]],
+    ) -> dict[int, tuple[Any, Any]]:
+        """Serialize `table_plans` into `mm` and return per-table `(min_pk, max_pk)` bounds."""
+        HEADER_SIZE = 64
+        DIR_ENTRY_SIZE = struct.calcsize("<IQQH4HHQQQQQQ")
+        mv = memoryview(mm)
+        try:
+            dir_offset = HEADER_SIZE
+            current_offset = HEADER_SIZE + dir_size
+
+            table_dir_records = []
+            pk_bounds: dict[int, tuple[Any, Any]] = {}
+            for t_id, plan in table_plans.items():
+                col_count = plan["col_count"]
+                rows = plan["rows"]
+                primary = plan["primary"]
+                cap = plan["idx_cap"]
+                row_count = plan["row_count"]
+
+                idx_offset = current_offset
+                current_offset += plan["idx_size"]
+
+                data_offset = current_offset
+                current_offset += plan["data_size"]
+
+                str_offset = current_offset
+                # Bulk-initialize empty hash slots in 16 MB chunks instead of per-slot struct calls
+                idx_end = idx_offset + plan["idx_size"]
+                fill_cur = idx_offset
+                fill_chunk_len = len(_EMPTY_SLOT_CHUNK)
+                while fill_cur + fill_chunk_len <= idx_end:
+                    mv[fill_cur : fill_cur + fill_chunk_len] = _EMPTY_SLOT_CHUNK
+                    fill_cur += fill_chunk_len
+                if fill_cur < idx_end:
+                    mv[fill_cur:idx_end] = _EMPTY_TABLE_SLOT * ((idx_end - fill_cur) // 16)
+
+                pool_cur = str_offset
+                rec_size = col_count * 9
+                mask = cap - 1
+                bounds_valid = bool(primary)
+                min_pk: Any = None
+                max_pk: Any = None
+                pk_is_single = len(primary) == 1
+                pk_col0 = primary[0] if pk_is_single else 0
+                pack_into = struct.pack_into
+                unpack_from = struct.unpack_from
+                hash64 = _hash64
+                sanitize = _sanitize_pk
+
+                for r_idx, row in enumerate(rows):
+                    rec_off = data_offset + r_idx * rec_size
+                    cell_cur = rec_off
+                    row_len = len(row)
+                    for col_i in range(col_count):
+                        val = row[col_i] if col_i < row_len else None
+                        if val is None:
+                            mv[cell_cur] = TAG_NONE
+                            pack_into("<q", mv, cell_cur + 1, 0)
+                        elif type(val) is int:
+                            mv[cell_cur] = TAG_INT
+                            pack_into("<q", mv, cell_cur + 1, val)
+                        elif type(val) is str:
+                            mv[cell_cur] = TAG_STR
+                            raw = val.encode("utf-8")
+                            s_len = len(raw)
+                            s_rel = pool_cur - str_offset
+                            mv[pool_cur : pool_cur + s_len] = raw
+                            pool_cur += s_len
+                            pack_into("<II", mv, cell_cur + 1, s_rel, s_len)
+                        elif type(val) is bytes:
+                            mv[cell_cur] = TAG_BYTES
+                            s_len = len(val)
+                            s_rel = pool_cur - str_offset
+                            mv[pool_cur : pool_cur + s_len] = val
+                            pool_cur += s_len
+                            pack_into("<II", mv, cell_cur + 1, s_rel, s_len)
+                        elif isinstance(val, int):
+                            mv[cell_cur] = TAG_INT
+                            pack_into("<q", mv, cell_cur + 1, val)
+                        elif isinstance(val, (bytes, bytearray, memoryview)):
+                            mv[cell_cur] = TAG_BYTES
+                            raw = bytes(val)
+                            s_len = len(raw)
+                            s_rel = pool_cur - str_offset
+                            mv[pool_cur : pool_cur + s_len] = raw
+                            pool_cur += s_len
+                            pack_into("<II", mv, cell_cur + 1, s_rel, s_len)
+                        else:
+                            mv[cell_cur] = TAG_NONE
+                            pack_into("<q", mv, cell_cur + 1, 0)
+                        cell_cur += 9
+
+                    if primary:
+                        if pk_is_single:
+                            pk_val = row[pk_col0]
+                        else:
+                            pk_val = tuple(row[c] for c in primary)
+                        if pk_val is not None:
+                            if bounds_valid:
+                                cmp_pk = sanitize(pk_val)
+                                if isinstance(cmp_pk, tuple) and any(x is None for x in cmp_pk):
+                                    bounds_valid = False
+                                elif min_pk is None:
+                                    min_pk = max_pk = cmp_pk
+                                else:
+                                    try:
+                                        if cmp_pk < min_pk:
+                                            min_pk = cmp_pk
+                                        elif cmp_pk > max_pk:
+                                            max_pk = cmp_pk
+                                    except TypeError:
+                                        bounds_valid = False
+                            h64 = hash64(pk_val)
+                            slot = h64 & mask
+                            step = 1
+                            while True:
+                                s_off = idx_offset + slot * 16
+                                if unpack_from("<Q", mv, s_off + 8)[0] == EMPTY_SLOT_OFFSET:
+                                    pack_into("<QQ", mv, s_off, h64, rec_off)
+                                    break
+                                slot = (slot + step) & mask
+                                step += 1
+                        else:
+                            bounds_valid = False
+
+                if bounds_valid and min_pk is not None and row_count > 0:
+                    pk_bounds[t_id] = (min_pk, max_pk)
+
+                actual_str_size = pool_cur - str_offset
+                current_offset = pool_cur
+
+                pk_cols = list(primary) + [0xFFFF] * 4
+                table_dir_records.append((
+                    t_id,
+                    row_count,
+                    col_count,
+                    len(primary),
+                    pk_cols[0], pk_cols[1], pk_cols[2], pk_cols[3],
+                    1,
+                    idx_offset,
+                    cap,
+                    data_offset,
+                    plan["data_size"],
+                    str_offset,
+                    actual_str_size,
+                ))
+
+            d_cur = dir_offset
+            for dir_rec in table_dir_records:
+                struct.pack_into("<IQQH4HHQQQQQQ", mv, d_cur, *dir_rec)
+                d_cur += DIR_ENTRY_SIZE
+
+            struct.pack_into(
+                "<4sIIQQQ",
+                mv,
+                0,
+                SHARED_BUFFER_MAGIC,
+                SHARED_BUFFER_VERSION,
+                page_sz,
+                len(mm),
+                num_tables,
+                dir_offset,
+            )
+
+            self.table_data.clear()
+            table_plans.clear()
+            return pk_bounds
+        finally:
+            mv.release()
+
+    def build(self) -> SharedTableReader | None:
+        """Serialize registered tables and construct open-addressing indices into shared huge page mmap."""
+        if not self.table_data:
+            return None
+        total_needed, num_tables, dir_size, table_plans = self._plan_tables()
+        mm, _mode_used, page_sz = SharedBufferAllocator.allocate(
             total_needed, mode=self.mode, allow_1g=total_needed >= self.MIN_1G_BYTES
         )
-        mv = memoryview(mm)
-
-        # 3. Layout planning and writing
-        dir_offset = HEADER_SIZE
-        current_offset = HEADER_SIZE + dir_size
-
-        table_dir_records = []
-        pk_bounds: dict[int, tuple[Any, Any]] = {}
-        for t_id, plan in table_plans.items():
-            col_count = plan["col_count"]
-            rows = plan["rows"]
-            primary = plan["primary"]
-            cap = plan["idx_cap"]
-            row_count = plan["row_count"]
-
-            # Layout regions for this table
-            idx_offset = current_offset
-            current_offset += plan["idx_size"]
-
-            data_offset = current_offset
-            current_offset += plan["data_size"]
-
-            str_offset = current_offset
-            # Populate index with empty sentinels
-            for slot_i in range(cap):
-                struct.pack_into("<QQ", mv, idx_offset + slot_i * 16, EMPTY_SLOT_HASH, EMPTY_SLOT_OFFSET)
-
-            # Pack rows and strings
-            pool_cur = str_offset
-            rec_size = col_count * 9
-            mask = cap - 1
-            bounds_valid = bool(primary)
-            min_pk: Any = None
-            max_pk: Any = None
-
-            for r_idx, row in enumerate(rows):
-                rec_off = data_offset + r_idx * rec_size
-                cell_cur = rec_off
-                for col_i in range(col_count):
-                    val = row[col_i] if col_i < len(row) else None
-                    if val is None:
-                        mv[cell_cur] = TAG_NONE
-                        struct.pack_into("<q", mv, cell_cur + 1, 0)
-                    elif isinstance(val, int):
-                        mv[cell_cur] = TAG_INT
-                        struct.pack_into("<q", mv, cell_cur + 1, val)
-                    elif isinstance(val, str):
-                        mv[cell_cur] = TAG_STR
-                        raw = val.encode("utf-8")
-                        s_len = len(raw)
-                        s_rel = pool_cur - str_offset
-                        mv[pool_cur : pool_cur + s_len] = raw
-                        pool_cur += s_len
-                        struct.pack_into("<II", mv, cell_cur + 1, s_rel, s_len)
-                    elif isinstance(val, (bytes, bytearray, memoryview)):
-                        mv[cell_cur] = TAG_BYTES
-                        raw = bytes(val)
-                        s_len = len(raw)
-                        s_rel = pool_cur - str_offset
-                        mv[pool_cur : pool_cur + s_len] = raw
-                        pool_cur += s_len
-                        struct.pack_into("<II", mv, cell_cur + 1, s_rel, s_len)
-                    else:
-                        mv[cell_cur] = TAG_NONE
-                        struct.pack_into("<q", mv, cell_cur + 1, 0)
-                    cell_cur += 9
-
-                # Index row by Primary Key
-                if primary:
-                    if len(primary) == 1:
-                        pk_val = row[primary[0]]
-                    else:
-                        pk_val = tuple(row[c] for c in primary)
-                    if pk_val is not None:
-                        if bounds_valid:
-                            cmp_pk = _sanitize_pk(pk_val)
-                            if isinstance(cmp_pk, tuple) and any(x is None for x in cmp_pk):
-                                bounds_valid = False
-                            elif min_pk is None:
-                                min_pk = max_pk = cmp_pk
-                            else:
-                                try:
-                                    if cmp_pk < min_pk:
-                                        min_pk = cmp_pk
-                                    elif cmp_pk > max_pk:
-                                        max_pk = cmp_pk
-                                except TypeError:
-                                    bounds_valid = False
-                        h64 = _hash64(pk_val)
-                        slot = h64 & mask
-                        step = 1
-                        while True:
-                            s_off = idx_offset + slot * 16
-                            k_hash, k_rec = struct.unpack_from("<QQ", mv, s_off)
-                            if k_rec == EMPTY_SLOT_OFFSET:
-                                struct.pack_into("<QQ", mv, s_off, h64, rec_off)
-                                break
-                            slot = (slot + step) & mask
-                            step += 1
-                    else:
-                        bounds_valid = False
-
-            if bounds_valid and min_pk is not None and row_count > 0:
-                pk_bounds[t_id] = (min_pk, max_pk)
-
-            actual_str_size = pool_cur - str_offset
-            current_offset = pool_cur
-
-            # Build directory entry
-            pk_cols = list(primary) + [0xFFFF] * 4
-            table_dir_records.append((
-                t_id,
-                row_count,
-                col_count,
-                len(primary),
-                pk_cols[0], pk_cols[1], pk_cols[2], pk_cols[3],
-                1,  # idx_type: PK hash index
-                idx_offset,
-                cap,
-                data_offset,
-                plan["data_size"],
-                str_offset,
-                actual_str_size,
-            ))
-
-        # 4. Write table directory
-        d_cur = dir_offset
-        for dir_rec in table_dir_records:
-            struct.pack_into("<IQQH4HHQQQQQQ", mv, d_cur, *dir_rec)
-            d_cur += DIR_ENTRY_SIZE
-
-        # 5. Write header
-        struct.pack_into(
-            "<4sIIQQQ",
-            mv,
-            0,
-            SHARED_BUFFER_MAGIC,
-            SHARED_BUFFER_VERSION,
-            page_sz,
-            len(mm),
-            num_tables,
-            dir_offset,
-        )
-
-        # The rows are packed: drop the builder's hold on them so the heap copy can be freed at once
-        self.table_data.clear()
-        table_plans.clear()
-
+        try:
+            pk_bounds = self._pack_into_mmap(mm, page_sz, num_tables, dir_size, table_plans)
+        except Exception:
+            mm.close()
+            raise
         reader = SharedTableReader(mm)
         reader._pk_bounds = pk_bounds
         return reader
+
+    def build_to_memfd(self) -> tuple[int, dict[int, tuple[Any, Any]], int] | None:
+        """Pack registered tables into a `memfd_create` descriptor and return `(fd, pk_bounds, aligned_size)`."""
+        if not self.table_data:
+            return None
+        total_needed, num_tables, dir_size, table_plans = self._plan_tables()
+        mm, fd, _mode_used, page_sz = SharedBufferAllocator.allocate_memfd(total_needed, mode=self.mode)
+        aligned_size = len(mm)
+        try:
+            pk_bounds = self._pack_into_mmap(mm, page_sz, num_tables, dir_size, table_plans)
+        except Exception:
+            mm.close()
+            os.close(fd)
+            raise
+        mm.close()
+        return fd, pk_bounds, aligned_size
+
+    def build_to_file(self, path: Path | str) -> tuple[dict[int, tuple[Any, Any]], int] | None:
+        """Atomically pack registered tables into a persisted segment file `path` and return `(pk_bounds, bytes)`."""
+        if not self.table_data:
+            return None
+        total_needed, num_tables, dir_size, table_plans = self._plan_tables()
+        p = Path(path)
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+        mm, _mode_used, page_sz = SharedBufferAllocator.allocate_file(tmp, total_needed)
+        aligned_size = len(mm)
+        try:
+            pk_bounds = self._pack_into_mmap(mm, page_sz, num_tables, dir_size, table_plans)
+            mm.flush()
+            mm.close()
+            os.replace(tmp, p)
+        except Exception:
+            try:
+                mm.close()
+            except Exception:
+                pass
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            raise
+        return pk_bounds, aligned_size
 
 
 # Rows measured per table when estimating a batch's packed size (`estimate_packed_bytes`)

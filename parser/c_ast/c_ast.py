@@ -116,11 +116,22 @@ _WORKER_CLANG_INDEX: cc.Index | None = None
 # CXTranslationUnit flags (clang-c/Index.h) without a cindex constant
 _CXTU_IGNORE_NON_ERRORS_FROM_INCLUDED_FILES = 0x4000
 _CXTU_RETAIN_EXCLUDED_CONDITIONAL_BLOCKS = 0x8000
+_SLOW_PARSE_THRESHOLD_S = 4.0
+_SLOW_PARSE_PP_THRESHOLD = 100_000
+_PP_DENSITY_HARD_CAP = 250_000
+
 _CLANG_PARSE_OPTIONS = (
     cc.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD
     | _CXTU_IGNORE_NON_ERRORS_FROM_INCLUDED_FILES
     | _CXTU_RETAIN_EXCLUDED_CONDITIONAL_BLOCKS
 )
+_CLANG_PARSE_OPTIONS_NO_PP = (
+    _CLANG_PARSE_OPTIONS & ~cc.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD
+)
+
+
+class _PreprocessingBlowupError(Exception):
+    """Raised when top-level PreprocessingRecord cursor volume exceeds the adaptive limit."""
 
 def c_ast_parse(CS: Any) -> None:
     """Entry point dispatching C file parsing into ChangeSet operations."""
@@ -171,13 +182,11 @@ def process_c_ast(CS: Any) -> None:
 
 
 def map_direct_includes(parsed_tu: cc.TranslationUnit, fullfilename: str, CS: Any,
-                        include_tu: cc.TranslationUnit | None = None) -> list[cc.Cursor]:
+                        include_tu: cc.TranslationUnit | None = None,
+                        pp_limit: int | None = None) -> list[cc.Cursor]:
     """Record the repository path libclang opened for each direct `#include` line of the file
     (`CS.resolved_includes_by_line`, read from `include_tu` when given: the parse without the header prelude) and
     return the file's pre-filtered top-level declaration cursors of `parsed_tu` for TokenList processing."""
-    CS.resolved_includes_by_line = {}
-    _record_direct_includes(include_tu if include_tu is not None else parsed_tu, fullfilename, CS)
-
     target_file = cc.File.from_name(parsed_tu, fullfilename)
     target_ptr = ctypes.cast(target_file._as_parameter_, ctypes.c_void_p).value if target_file else None
     target_real = os.path.realpath(fullfilename)
@@ -194,6 +203,7 @@ def map_direct_includes(parsed_tu: cc.TranslationUnit, fullfilename: str, CS: An
     # and cindex's get_children() spends two extra C calls per child on a null-cursor assertion
     top_decl_cursors: list[cc.Cursor] = []
     walk_errors: list[Exception] = []
+    pp_state = [0, False]  # [pp_cursor_count, exceeded_limit]
     f_ptr = ctypes.c_void_p()
     f_ref = ctypes.byref(f_ptr)
     get_loc = _CLANG_GET_CURSOR_LOC
@@ -201,6 +211,15 @@ def map_direct_includes(parsed_tu: cc.TranslationUnit, fullfilename: str, CS: An
 
     def top_level_visitor(c: Any, parent: Any, client_data: Any) -> int:
         try:
+            k_id = c._kind_id
+            if 500 <= k_id <= 503:
+                if pp_limit is not None:
+                    cnt = pp_state[0] + 1
+                    pp_state[0] = cnt
+                    if cnt > pp_limit:
+                        pp_state[1] = True
+                        return 0  # CXChildVisit_Break
+                return 1  # CXChildVisit_Continue
             get_file_loc(get_loc(c), f_ref, None, None, None)
             if f_ptr.value == target_ptr or (target_ptr is None and c.location.file and (c.location.file.name == fullfilename or get_real(c.location.file.name) == target_real)):
                 if c.kind in _VALID_TOP_KINDS:
@@ -212,8 +231,13 @@ def map_direct_includes(parsed_tu: cc.TranslationUnit, fullfilename: str, CS: An
         return 1  # CXChildVisit_Continue
 
     _CLANG_VISIT_CHILDREN(parsed_tu.cursor, cc.cursor_visit_callback(top_level_visitor), None)
+    if pp_state[1]:
+        raise _PreprocessingBlowupError(f"{pp_state[0]} preprocessing cursors exceeded limit {pp_limit}")
     if walk_errors:
         logger.debug(f"Error walking file-bounded top-level cursors: {walk_errors[0]}")
+
+    CS.resolved_includes_by_line = {}
+    _record_direct_includes(include_tu if include_tu is not None else parsed_tu, fullfilename, CS)
 
     return filter_enclosing_cursors(top_decl_cursors)
 
@@ -435,7 +459,7 @@ class Ast_Manager:
         index = _WORKER_CLANG_INDEX
 
         prof = getattr(CS, "profiler", None)
-        t_parse_0 = time.perf_counter() if prof is not None else 0.0
+        t_parse_0 = time.perf_counter()
 
         # The compilation `make ARCH=<arch>` runs for this file (parser/compile_env.py): layout include
         # directories and build directory, forced headers, defconfig, no host header (-nostdinc)
@@ -446,7 +470,8 @@ class Ast_Manager:
         env_args, extra_options, arch_env = env.args_for(self.filename, asm=False)
         CS.compile_arch = arch_env
         clang_args = ["-ferror-limit=0", "-w", *env_args, *_CLANG_KERNEL_MACRO_DEFINES]
-        translation_unit = index.parse(self.fullfilename, args=clang_args, options=_CLANG_PARSE_OPTIONS | extra_options)
+        active_args = clang_args
+        translation_unit = index.parse(self.fullfilename, args=active_args, options=_CLANG_PARSE_OPTIONS | extra_options)
         CS.parse_diagnostics = compile_env.diagnostics_fact(translation_unit, arch_env)
         # A header that is not self-contained (an unknown type name in its own lines) is parsed again after the
         # header prelude (compile_env.header_prelude()); the retry stands when it has fewer errors. Its
@@ -455,22 +480,52 @@ class Ast_Manager:
         if self.filename.endswith(".h") and compile_env.has_unknown_type(translation_unit, self.fullfilename):
             prelude = env.header_prelude(self.filename, arch_env)
             if prelude:
-                retry = index.parse(self.fullfilename, args=[*clang_args, *prelude],
+                prelude_args = [*clang_args, *prelude]
+                retry = index.parse(self.fullfilename, args=prelude_args,
                                     options=_CLANG_PARSE_OPTIONS | extra_options)
                 retry_fact = compile_env.diagnostics_fact(retry, arch_env)
                 if retry_fact["errors"] < CS.parse_diagnostics["errors"]:
                     retry_fact["prelude"] = compile_env.HEADER_PRELUDE
                     CS.parse_diagnostics = retry_fact
                     include_tu, translation_unit = translation_unit, retry
+                    active_args = prelude_args
                 else:
                     del retry
-        t_includes_0 = time.perf_counter() if prof is not None else 0.0
+        t_includes_0 = time.perf_counter()
+        parse_elapsed = t_includes_0 - t_parse_0
+        pp_limit = _SLOW_PARSE_PP_THRESHOLD if parse_elapsed >= _SLOW_PARSE_THRESHOLD_S else _PP_DENSITY_HARD_CAP
 
-        top_cursors = map_direct_includes(translation_unit, self.fullfilename, CS, include_tu=include_tu)
+        try:
+            top_cursors = map_direct_includes(
+                translation_unit, self.fullfilename, CS, include_tu=include_tu, pp_limit=pp_limit
+            )
+        except _PreprocessingBlowupError as err:
+            logger.warning(
+                "Adaptive C parse fallback triggered for %s (parse=%.2fs, %s); "
+                "re-parsing without PARSE_DETAILED_PROCESSING_RECORD",
+                self.filename,
+                parse_elapsed,
+                err,
+            )
+            del translation_unit
+            t_reparse_0 = time.perf_counter()
+            translation_unit = index.parse(
+                self.fullfilename, args=active_args, options=_CLANG_PARSE_OPTIONS_NO_PP | extra_options
+            )
+            reparse_fact = compile_env.diagnostics_fact(translation_unit, arch_env)
+            if include_tu is not None:
+                reparse_fact["prelude"] = compile_env.HEADER_PRELUDE
+            CS.parse_diagnostics = reparse_fact
+            t_includes_0 = time.perf_counter()
+            if prof is not None:
+                parse_elapsed += t_includes_0 - t_reparse_0
+            top_cursors = map_direct_includes(
+                translation_unit, self.fullfilename, CS, include_tu=include_tu, pp_limit=None
+            )
         include_tu = None
 
         if prof is not None:
-            prof.clang_parse_tu_s = t_includes_0 - t_parse_0
+            prof.clang_parse_tu_s = parse_elapsed
             prof.include_map_s = time.perf_counter() - t_includes_0
             t_tok_0 = time.perf_counter()
 

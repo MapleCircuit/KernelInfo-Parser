@@ -1,12 +1,19 @@
 """tests/test_linux_branches_distributed.py - Unit tests for Linux history, mainline, and linux-next branch sequencing and distributed parsing."""
 from __future__ import annotations
 
+import os
+import subprocess
+import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 from unittest.mock import patch
 
-from core import config, distributed
+from core import config, distributed, ingest_state
 from parser.git_ast import release_order
+from pipeline.scheduler import DistributedTaskScheduler, claim_master_with_fallback
+from pipeline.step_tasks import STATUS_OK, StepResult
 from tests.test_distributed_parsing import DistDB
 
 
@@ -219,6 +226,184 @@ class TestLinuxBranchesAndDistributed(unittest.TestCase):
         while (task := distributed.claim_next_task(db, network_id=1, worker_id="test-worker")) is not None:
             order.append(task["ref_name"])
         self.assertEqual(order, ["history/2.4-stable", "v3.0.1", "next-20260810", "topic/x"])
+
+    def test_master_fallback_applies_worker_branch_and_repo_capability_filtering(self):
+        """Master fallback claiming enforces the exact Worker repo/branch/track capability filters."""
+        import main as main_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "linux"
+            subprocess.run(["git", "init", "--initial-branch=master", str(repo)], check=True, capture_output=True)
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "t@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "t@example.com",
+            }
+            (repo / "f.c").write_text("int f(void) { return 0; }\n")
+            subprocess.run(["git", "-C", str(repo), "add", "f.c"], check=True, env=env, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "v3.0"], check=True, env=env, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "tag", "v3.0"], check=True, env=env, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "branch", "stable/linux-3.0.y"], check=True, env=env, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "branch", "topic/excluded"], check=True, env=env, capture_output=True)
+
+            db = DistDB(full_schema=True)
+            now = int(time.time())
+            db.enqueue_distributed_tasks([
+                (1, 1, "linux", "branch", "branch:stable/linux-3.0.y", "stable/linux-3.0.y", "a" * 40, 0, "", 0, 5, 1, "pending", now, now),
+                (1, 1, "linux", "branch", "branch:topic/excluded", "topic/excluded", "b" * 40, 0, "", 0, 5, 2, "pending", now, now),
+                (1, 1, "linux", "branch", "branch:remote/only", "remote/only", "c" * 40, 0, "", 0, 5, 3, "pending", now, now),
+                (1, 2, "other-repo", "stable", "stable:v6.6", "v6.6.1", "d" * 40, 0, "", 0, 5, 1, "pending", now, now),
+            ])
+
+            repo_entries = [{
+                "name": "linux",
+                "path": str(repo),
+                "enabled": True,
+                "branch_filter": {"include": ["master", "stable/*"], "exclude": ["topic/*"]},
+            }]
+            main_mod._register_node_capabilities(
+                db, "master-1", 1, distributed.ROLE_MASTER, repo_entries, str(repo), True,
+                repo_meta_by_name={"linux": (str(repo), 1, 1)},
+            )
+
+            master_sched = DistributedTaskScheduler(
+                lambda: db, 1, "master-1", distributed.ROLE_MASTER, repo_name="linux",
+                min_priority=distributed.PRIORITY_MAIN, task_types=distributed.VERSION_TASK_TYPES,
+            )
+            fallback_sched = DistributedTaskScheduler(
+                lambda: db, 1, "master-1", distributed.ROLE_MASTER,
+                max_priority=distributed.PRIORITY_WORKER_MAX, task_types=distributed.VERSION_TASK_TYPES,
+            )
+            task, sched, is_reserved = claim_master_with_fallback(db, master_sched, [fallback_sched])
+            self.assertIsNotNone(task)
+            self.assertFalse(is_reserved)
+            self.assertIs(sched, fallback_sched)
+            self.assertEqual(task["ref_name"], "stable/linux-3.0.y")
+            self.assertTrue(fallback_sched.complete(task["task_id"], 50, ref_name="stable/linux-3.0.y", db=db))
+
+            # Excluded branch, missing local branch, and unconfigured repo remain unclaimable
+            next_task, _, _ = claim_master_with_fallback(db, master_sched, [fallback_sched])
+            self.assertIsNone(next_task)
+            statuses = {t["ref_name"]: t["status"] for t in db.dist_tasks}
+            self.assertEqual(statuses["topic/excluded"], "pending")
+            self.assertEqual(statuses["remote/only"], "pending")
+            self.assertEqual(statuses["v6.6.1"], "pending")
+
+    def test_master_main_enforces_branch_filter_end_to_end(self):
+        """End-to-end Master run parses reserved mainline, falls back to allowed branches, and skips excluded/foreign tasks."""
+        from main import G, gp, main
+
+        saved = (getattr(G, "distributed_role", None), getattr(G, "distributed", False), getattr(G, "node_id", None), G.DB,
+                 getattr(gp, "VID", 0), getattr(gp, "Old_VID", 0), getattr(gp, "Old_Version_Name", None))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "linux"
+            lock_dir = Path(tmp) / "locks"
+            subprocess.run(["git", "init", "--initial-branch=master", str(repo)], check=True, capture_output=True)
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "t@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "t@example.com",
+            }
+            (repo / "f.c").write_text("int f(void) { return 0; }\n")
+            subprocess.run(["git", "-C", str(repo), "add", "f.c"], check=True, env=env, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "v3.0"], check=True, env=env, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "tag", "v3.0"], check=True, env=env, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "branch", "stable/linux-3.0.y"], check=True, env=env, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "branch", "topic/excluded"], check=True, env=env, capture_output=True)
+
+            db = DistDB(full_schema=True)
+            now = int(time.time())
+            # Pre-seed an excluded branch task and a foreign-repo task that Master must never claim
+            db.enqueue_distributed_tasks([
+                (1, 1, "linux", "branch", "branch:topic/excluded", "topic/excluded", "b" * 40, 0, "", 0, 5, 1, "pending", now, now),
+                (1, 2, "other-repo", "stable", "stable:v6.6", "v6.6.1", "d" * 40, 0, "", 0, 5, 1, "pending", now, now),
+            ])
+
+            seen_refs: list[str] = []
+
+            def fake_update(ref_name: str, repo_path=None) -> bool:
+                seen_refs.append(ref_name)
+                cid = 400 + len(seen_refs)
+                gp.VID = cid
+                gp.Version_Name = ref_name
+                ingest_state.set_status(db, 1, cid, ingest_state.INGEST_DONE)
+                return True
+
+            repo_entry = {
+                "name": "linux",
+                "path": str(repo),
+                "start_ref": "v3.0",
+                "project": "linux",
+                "enabled": True,
+                "branch_filter": {"include": ["master", "stable/*"], "exclude": ["topic/*"]},
+            }
+            mock_args = mock.MagicMock()
+            mock_args.role = "master"
+            mock_args.worker_id = "test-master-branch"
+            mock_args.repo = str(repo)
+            mock_args.ref = None
+            mock_args.single_version = False
+            mock_args.include_pre_releases = True
+            mock_args.delegate_stable = True
+            mock_args.delegate_branches = ["stable/linux-3.0.y"]
+            mock_args.branches = False
+            mock_args.mem_max = 0.0
+            mock_args.lock_dir = str(lock_dir)
+            mock_args.force_singleton = False
+            mock_args.poll_interval = 60
+            mock_args.git_update_interval = 300
+            mock_args.no_git_update = True
+            mock_args.git_auto_update = False
+            mock_args.backfill = None
+            for flag in ("reset", "Drop", "cve", "clean_temp", "resolve_ml", "detect_repos", "release_stats", "preparse", "no_cve", "no_release_stats", "repair", "dry_run"):
+                setattr(mock_args, flag, False)
+
+            import contextlib
+            patches = [
+                mock.patch("main.arg_handling", return_value=mock_args),
+                mock.patch("main.get_repository", return_value=repo_entry),
+                mock.patch("main.setup_memory_limit"),
+                mock.patch("main._apply_db_server_tuning"),
+                mock.patch("main._preflight_libclang"),
+                mock.patch("main.ensure_db_instance"),
+                mock.patch("main.ensure_db_views"),
+                mock.patch("main.ensure_declared_indexes"),
+                mock.patch("main.refresh_person_identities"),
+                mock.patch("main.processing_cve_list"),
+                mock.patch("main.processing_release_stats"),
+                mock.patch("main.processing_cve_releases"),
+                mock.patch("main.processing_unified_preparse", return_value={"state": "skipped", "errors": []}),
+                mock.patch("pipeline.step_tasks.probe_step", return_value=(True, "")),
+                mock.patch("pipeline.step_tasks.run_step_task", return_value=StepResult(STATUS_OK)),
+                mock.patch("main._wait_for_poll", side_effect=lambda ev, _s: ev.set() or True),
+                mock.patch("main.run_requested_backfills", return_value=False),
+                mock.patch("main.run_automatic_backfills"),
+                mock.patch("main.get_mailing_list_config", return_value={"enabled": False}),
+                mock.patch("main.resolve_git_network_and_repo", return_value=(1, 1)),
+                mock.patch("main.update", side_effect=fake_update),
+            ]
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                G.DB = lambda: mock.MagicMock(__enter__=lambda s: db, __exit__=lambda s, e, t, b: None)
+                try:
+                    with self.assertRaises(SystemExit) as ctx:
+                        main()
+                    self.assertEqual(ctx.exception.code, 0)
+                finally:
+                    G.distributed_role, G.distributed, G.node_id, G.DB, gp.VID, gp.Old_VID, gp.Old_Version_Name = saved
+
+            self.assertEqual(seen_refs, ["v3.0", "stable/linux-3.0.y"])
+            by_ref = {t["ref_name"]: t["status"] for t in db.dist_tasks}
+            self.assertEqual(by_ref["v3.0"], "completed")
+            self.assertEqual(by_ref["stable/linux-3.0.y"], "completed")
+            self.assertEqual(by_ref["topic/excluded"], "pending")
+            self.assertEqual(by_ref["v6.6.1"], "pending")
 
 
 if __name__ == "__main__":

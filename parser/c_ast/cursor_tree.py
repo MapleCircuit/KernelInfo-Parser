@@ -48,6 +48,8 @@ from parser.c_ast.ctypes_bindings import (
     safe_spelling,
     safe_cursor_spelling,
     _CLANG_VISIT_CHILDREN,
+    _CLANG_GET_CURSOR_LOC,
+    _CLANG_GET_FILE_LOC,
     _CLANG_GET_CURSOR_REFERENCED,
     _CLANG_CURSOR_IS_NULL,
     _CLANG_MACRO_IS_FUNCTION_LIKE,
@@ -353,10 +355,18 @@ _KNOWN_MACRO_FUNCS = frozenset({
 _TYPE_REF_TARGET_KINDS = frozenset({2, 3, 5, 20})  # STRUCT_DECL, UNION_DECL, ENUM_DECL, TYPEDEF_DECL
 
 
+def _get_cursor_referenced(cursor: Any) -> Any:
+    """Return the referenced `cc.Cursor`, unwrapping `_MacroBodyRefCursor` without ctypes FFI error."""
+    def_cursor = getattr(cursor, "_def_cursor", None)
+    if def_cursor is not None:
+        return def_cursor
+    return _CLANG_GET_CURSOR_REFERENCED(cursor)
+
+
 def _type_ref_target(cursor: Any) -> bool:
     """True when a `TYPE_REF` cursor names a resolved record / enum / typedef (unresolved names: lexical_refs.py)."""
     try:
-        ref = _CLANG_GET_CURSOR_REFERENCED(cursor)
+        ref = _get_cursor_referenced(cursor)
         return not _CLANG_CURSOR_IS_NULL(ref) and ref._kind_id in _TYPE_REF_TARGET_KINDS
     except Exception:  # noqa: BLE001
         return False
@@ -371,7 +381,7 @@ def _is_renamed_function_name(token: Any, cursor: Any, fn_cur: Any) -> bool:
         loc = fn_cur.location
         if (loc.line, loc.column) != (int(token.line.line_pos[0]), int(token.line.char_pos[0])):
             return False
-        macro = _CLANG_GET_CURSOR_REFERENCED(cursor)
+        macro = _get_cursor_referenced(cursor)
         return not _CLANG_CURSOR_IS_NULL(macro) and not _CLANG_MACRO_IS_FUNCTION_LIKE(macro)
     except Exception:  # noqa: BLE001
         return False
@@ -754,8 +764,18 @@ def _inspect_used_types_node(c: Any, tu: Any, used_types: set[str]) -> None:
                     used_types.add(clean)
 
 
+_MAX_USED_TYPES_NODES_PER_LINE = 2_000
+
+
 def _visit_collect_used_types(cursor: Any, parent: Any, client_data: Any) -> int:
-    tu, used_types = client_data
+    tu, used_types, line_counts = client_data
+    line_buf = cc.c_uint()
+    _CLANG_GET_FILE_LOC(_CLANG_GET_CURSOR_LOC(cursor), None, ctypes.byref(line_buf), None, None)
+    line = line_buf.value
+    cnt = line_counts.get(line, 0) + 1
+    line_counts[line] = cnt
+    if cnt > _MAX_USED_TYPES_NODES_PER_LINE:
+        return 1  # CXChildVisit_Continue
     _inspect_used_types_node(cursor, tu, used_types)
     return 2  # CXChildVisit_Recurse
 
@@ -767,12 +787,13 @@ def collect_cursor_used_types(cursor: Any, used_types: set[str] | None = None) -
     """Recursively collect distinct type names used within a Clang cursor subtree."""
     if used_types is None:
         used_types = set()
-    if cursor is None:
+    if cursor is None or getattr(cursor, "_def_cursor", None) is not None:
         return used_types
     try:
         tu = getattr(cursor, "_tu", None)
+        line_counts: dict[int, int] = {}
         _inspect_used_types_node(cursor, tu, used_types)
-        _CLANG_VISIT_CHILDREN(cursor, _CB_COLLECT_USED_TYPES, (tu, used_types))
+        _CLANG_VISIT_CHILDREN(cursor, _CB_COLLECT_USED_TYPES, (tu, used_types, line_counts))
     except Exception:
         pass
     return used_types
@@ -909,7 +930,7 @@ def resolve_cursor_type_ast(CS: Any, cursor: Any) -> tuple[int, Any]:
         return (ASTT.Undefined, 0)
 
     try:
-        ref = _CLANG_GET_CURSOR_REFERENCED(cursor)
+        ref = _get_cursor_referenced(cursor)
         if not _CLANG_CURSOR_IS_NULL(ref):
             ref._tu = getattr(cursor, "_tu", None)
             ref_cursor = ref
@@ -3129,7 +3150,7 @@ class C_Type(Ast):
     def _is_function_like(cursor: Any) -> bool:
         """True when the `MACRO_INSTANTIATION` `cursor` expands a function-like macro."""
         try:
-            macro = _CLANG_GET_CURSOR_REFERENCED(cursor)
+            macro = _get_cursor_referenced(cursor)
             return not _CLANG_CURSOR_IS_NULL(macro) and bool(_CLANG_MACRO_IS_FUNCTION_LIKE(macro))
         except Exception:  # noqa: BLE001
             return False
@@ -3181,7 +3202,7 @@ class C_Type(Ast):
         argument a declaration macro also passes to its initializer: `DEFINE_MUTEX(m)` is
         `struct mutex m = __MUTEX_INITIALIZER(m)`)."""
         try:
-            ref = _CLANG_GET_CURSOR_REFERENCED(cursor)
+            ref = _get_cursor_referenced(cursor)
             if _CLANG_CURSOR_IS_NULL(ref) or ref._kind_id not in (6, 9):  # FIELD_DECL, VAR_DECL
                 return False
             line = ref.location.line

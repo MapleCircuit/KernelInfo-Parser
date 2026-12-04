@@ -27,7 +27,7 @@ import pipeline.systemic
 import pipeline.unchanged
 import pipeline.worker_protocol
 import pipeline.worker_stage
-from core.DBLayout import m_ast
+from core.DBLayout import m_ast, m_ast_hash, m_file_name
 from core.GreatProcessor import GreatProcessor
 from core.globalstuff import FILE_ERROR, G, REF_FILE, T_C
 from core.TableHandling import ChangeSet
@@ -1541,6 +1541,234 @@ class TestCommitRetryClassification(unittest.TestCase):
         G.TE = te = _FailingCommitTE([ConnectionLostError("gone")])
         pipeline.worker_stage._maybe_idle_commit()                      # left in staging for the next commit
         self.assertEqual(te.commits, 1)
+
+
+def _blob_symbol_worker(conn, vid, gp_ref, mf_ref, worker_id=0) -> None:
+    """Fake worker returning a 3-tuple result frame carrying streamed `blob_symbols`."""
+    while True:
+        task = pipeline.worker_protocol._recv_task(conn)
+        if task is None:
+            break
+        batch_id, _files = task
+        conn.send_bytes(
+            pipeline.worker_protocol._encode_batch_result(
+                batch_id, {"a.c": 1}, [], compress=False, blob_symbols={3: {("s3", 1): 3}}
+            )
+        )
+    conn.send_bytes(pipeline.worker_protocol._FRAME_DONE)
+    conn.close()
+
+
+class TestMemoryAndDeferralFixes(unittest.TestCase):
+    """Regression coverage for deferred row caps, reclaim throttling, GC unfreezing, and blob symbol LRU caps."""
+
+    def setUp(self) -> None:
+        self.saved = (G.DB, G.TE, main.gp)
+        MockDB.reset()
+
+    def tearDown(self) -> None:
+        G.DB, G.TE, main.gp = self.saved
+        MockDB.reset()
+
+    def test_deferred_ast_hash_does_not_trigger_chunk_or_idle_commits(self) -> None:
+        from pipeline.scheduler import _CHUNK_COMMIT_ROW_CAP, DependencyScheduler
+        from table_engine import TEDirectDB
+        from table_engine.te_direct_db import CommitBatch
+
+        te = TEDirectDB()
+        te.start([m_ast_hash, m_file_name], MockDB)
+        try:
+            te.defer_ast_hash = True
+            t_id = m_ast_hash.table_id
+            # Populate >500k deferred m_ast_hash entries directly in staging
+            te.queued_set[t_id] = {i: (i, i) for i in range(_CHUNK_COMMIT_ROW_CAP + 1)}
+            self.assertGreater(te.staged_rows, _CHUNK_COMMIT_ROW_CAP)
+            self.assertEqual(te.committable_staged_rows, 0)
+
+            gp = mock.MagicMock()
+            sched = DependencyScheduler(gp, chunk_commit_interval=10)
+            sched.executed_count = 1  # Not on count interval
+
+            with mock.patch("pipeline.scheduler.G.TE", te), \
+                    mock.patch("pipeline.scheduler._commit_all_with_retry") as commit_mock, \
+                    mock.patch("pipeline.scheduler.reclaim_system_memory"):
+                sched._maybe_chunk_commit()
+                commit_mock.assert_not_called()
+
+                # On count interval while a background commit is in flight, async-overlap deferral is preserved
+                te.async_commits = True
+                pending = CommitBatch()
+                pending.rows = 100
+                te._pending = pending
+                sched.executed_count = 10  # 1x interval (not 2x)
+                with mock.patch.object(type(G), "LOW_MEMORY_MODE", False):
+                    sched._maybe_chunk_commit()
+                commit_mock.assert_not_called()
+                te._pending = None
+
+            # _maybe_idle_commit() also ignores deferred rows
+            with mock.patch.object(G, "TE", te), \
+                    mock.patch.object(te, "commit_all") as idle_commit_mock:
+                pipeline.worker_stage._maybe_idle_commit()
+                idle_commit_mock.assert_not_called()
+        finally:
+            te.close()
+
+    def test_maybe_chunk_commit_throttles_reclaim_in_normal_mode(self) -> None:
+        from pipeline.scheduler import (
+            _CHUNK_RECLAIM_MIN_COMMITS,
+            _CHUNK_RECLAIM_MIN_INTERVAL_S,
+            DependencyScheduler,
+        )
+
+        clock = [1000.0]
+        gp = mock.MagicMock()
+        with mock.patch("pipeline.scheduler.time.monotonic", side_effect=lambda: clock[0]):
+            sched = DependencyScheduler(gp, chunk_commit_interval=100)
+
+        fake_te = mock.MagicMock()
+        fake_te.committable_staged_rows = 0
+        fake_te.async_commits = False
+        sched.executed_count = 100
+
+        with mock.patch("pipeline.scheduler.G.TE", fake_te), \
+                mock.patch("pipeline.scheduler._commit_all_with_retry"), \
+                mock.patch("pipeline.scheduler.reclaim_system_memory") as reclaim_mock, \
+                mock.patch("pipeline.scheduler.time.monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(type(G), "LOW_MEMORY_MODE", False):
+            # Rapid commits within interval: count hits 4, time < 60s -> no reclaim
+            for _ in range(_CHUNK_RECLAIM_MIN_COMMITS):
+                clock[0] += 5.0
+                sched._maybe_chunk_commit()
+            self.assertEqual(reclaim_mock.call_count, 0)
+
+            # Time threshold now crossed as well -> reclaim fires once
+            clock[0] += _CHUNK_RECLAIM_MIN_INTERVAL_S
+            sched._maybe_chunk_commit()
+            self.assertEqual(reclaim_mock.call_count, 1)
+
+            # Next commit right after reclaim is throttled again (count delta = 1 < 4)
+            clock[0] += _CHUNK_RECLAIM_MIN_INTERVAL_S + 10.0
+            sched._maybe_chunk_commit()
+            self.assertEqual(reclaim_mock.call_count, 1)
+
+            # In LOW_MEMORY_MODE, reclaim runs immediately on every chunk commit
+            with mock.patch.object(type(G), "LOW_MEMORY_MODE", True):
+                clock[0] += 1.0
+                sched._maybe_chunk_commit()
+                self.assertEqual(reclaim_mock.call_count, 2)
+
+    def test_run_worker_stage_unfreezes_gc_on_exit_and_spawn_failure(self) -> None:
+        from table_engine import TEDirectDB
+
+        G.DB = MockDB
+        G.TE = TEDirectDB()
+        G.TE.start([m_ast], MockDB)
+        try:
+            gc_freeze_states: list[int] = []
+            orig_commit_retry = pipeline.worker_stage._commit_all_with_retry
+
+            with mock.patch("pipeline.worker_stage.freeze_system_memory", wraps=pipeline.worker_stage.freeze_system_memory) as freeze_mock, \
+                    mock.patch("pipeline.worker_stage.unfreeze_system_memory", wraps=pipeline.worker_stage.unfreeze_system_memory) as unfreeze_mock:
+                res = pipeline.worker_stage._run_worker_stage(
+                    "[gc-stage]", [(0, ["a.c"])], lambda b: None, 1, [], worker_target=_crashing_worker
+                )
+            self.assertEqual(res.files_ingested, 1)
+            freeze_mock.assert_called_once()
+            unfreeze_mock.assert_called_once()
+            self.assertEqual(gc.get_freeze_count(), 0)
+
+            # Inter-epoch boundary in _run_source_epochs sees unfrozen GC (freeze count == 0)
+            def _capture_boundary(context: str) -> None:
+                gc_freeze_states.append(gc.get_freeze_count())
+                orig_commit_retry(context)
+
+            with tempfile.TemporaryDirectory() as d:
+                f1 = os.path.join(d, "a.c")
+                f2 = os.path.join(d, "b.c")
+                with open(f1, "w") as fh:
+                    fh.write("int a = 1;\n")
+                with open(f2, "w") as fh:
+                    fh.write("int b = 2;\n")
+                batches = [[(0, ["M\ta.c"])], [(1, ["M\tb.c"])]]
+                profile = {"workers": 1, "epoch_files": 1, "normal_batch": 1, "heavy_batch": 1, "max_batch_bytes": 10**6}
+                orig_run = pipeline.worker_stage._run_worker_stage
+                with mock.patch("pipeline.multicore.partition_source_epochs", return_value=batches), \
+                        mock.patch("pipeline.multicore._publish_file_symbols"), \
+                        mock.patch("pipeline.multicore._commit_all_with_retry", side_effect=_capture_boundary), \
+                        mock.patch(
+                            "pipeline.multicore._run_worker_stage",
+                            side_effect=lambda lbl, b, ing, nw, errs: orig_run(lbl, b, ing, nw, errs, worker_target=_crashing_worker),
+                        ):
+                    pipeline.multicore._run_source_epochs(["M\ta.c", "M\tb.c"], d, profile, None, lambda b: None, [])
+            self.assertEqual(gc_freeze_states, [0])
+            self.assertEqual(gc.get_freeze_count(), 0)
+
+            # Spawn failure after freeze_system_memory() also unfreezes GC
+            with mock.patch("pipeline.worker_stage.unfreeze_system_memory", wraps=pipeline.worker_stage.unfreeze_system_memory) as unfreeze_err, \
+                    mock.patch.object(pipeline.worker_stage._MP, "Process", side_effect=OSError("fork failed")), \
+                    self.assertRaises(OSError):
+                pipeline.worker_stage._run_worker_stage(
+                    "[spawn-fail]", [(0, ["a.c"])], lambda b: None, 1, [], worker_target=_crashing_worker
+                )
+            unfreeze_err.assert_called_once()
+            self.assertEqual(gc.get_freeze_count(), 0)
+        finally:
+            if gc.get_freeze_count() > 0 and hasattr(gc, "unfreeze"):
+                gc.unfreeze()
+            G.TE.close()
+
+    def test_worker_stream_blob_symbols_uses_merge_blob_symbols(self) -> None:
+        """Streamed 3-tuple worker batch payloads route blob symbols through gp.merge_blob_symbols()."""
+        gp = GreatProcessor()
+        gp.BLOB_SYMBOL_CACHE_MAX_BLOBS = 2
+        gp._store_blob_symbols(1, {("s1", 1): 1})
+        gp._store_blob_symbols(2, {("s2", 1): 2})
+
+        saved_te = G.TE
+        G.DB = MockDB
+        G.TE = _RecordingTE()
+        try:
+            with mock.patch.object(pipeline.worker_stage, "gp", gp):
+                pipeline.worker_stage._run_worker_stage(
+                    "[blob-merge]", [(0, ["a.c"])], lambda b: None, 1, [], worker_target=_blob_symbol_worker
+                )
+        finally:
+            G.TE = saved_te
+
+        self.assertEqual(set(gp.blob_symbol_cache.keys()), {2, 3})
+
+    def test_great_processor_blob_symbol_cache_lru_and_idle_eviction(self) -> None:
+        gp = GreatProcessor()
+        gp.BLOB_SYMBOL_CACHE_MAX_BLOBS = 3
+        gp.BLOB_SYMBOL_CACHE_MAX_SYMBOLS = 10
+
+        # Untracked entry is evicted before tracked entries when over cap
+        gp.blob_symbol_cache[99] = {("untracked", 1): 99}
+        gp._store_blob_symbols(1, {("a", i): i for i in range(2)})
+        gp._store_blob_symbols(2, {("b", i): i for i in range(2)})
+        gp._store_blob_symbols(3, {("c", i): i for i in range(2)})
+        self.assertNotIn(99, gp.blob_symbol_cache)
+        self.assertEqual(set(gp.blob_symbol_cache.keys()), {1, 2, 3})
+
+        # Touch blob 1 so LRU order becomes [2, 3, 1]; adding blob 4 evicts blob 2
+        gp._note_blob_symbols_used(1)
+        gp._store_blob_symbols(4, {("d", i): i for i in range(2)})
+        self.assertEqual(set(gp.blob_symbol_cache.keys()), {3, 1, 4})
+
+        # Symbol cap: merging a 7-symbol map for blob 5 pushes total >10, evicting oldest (3, 1) while keeping MRU (4, 5)
+        gp.merge_blob_symbols({5: {("e", i): i for i in range(7)}}, used=[4])
+        self.assertEqual(set(gp.blob_symbol_cache.keys()), {4, 5})
+        self.assertLessEqual(sum(len(m) for m in gp.blob_symbol_cache.values()), 10)
+
+        # prune_blob_symbol_cache enforces both max_blobs/max_symbols and max_idle_versions=8
+        # Blob 4 was listed in `used=[4]` after `fetched={5}` so 4 is the MRU entry and survives max_blobs=1
+        dropped = gp.prune_blob_symbol_cache(max_idle_versions=8, max_blobs=1, max_symbols=10)
+        self.assertEqual(dropped, 1)
+        self.assertEqual(set(gp.blob_symbol_cache.keys()), {4})
+        for _ in range(8):
+            gp.prune_blob_symbol_cache(max_idle_versions=8)
+        self.assertEqual(gp.blob_symbol_cache, {})
 
 
 if __name__ == "__main__":

@@ -149,8 +149,8 @@
   },
   "drivers/input/keyboard/hilkbd.c": {
     "full": {
-      "ops_count": 1695,
-      "ops_hash": "54d9fba2d0905390c628843e38e40ec1cc516c9477941672d3ea9c85cc4a87f2",
+      "ops_count": 1701,
+      "ops_hash": "a784c195a8cd9da887d14eea6fc65fea35e7bf7050627cd4d8229e2c9a32f540",
       "store_hashes": {
         "m_ast": "6828b64577c85594",
         "m_ast_attribute": "fcdf54c2c774d224",
@@ -163,7 +163,7 @@
         "m_file_name": "bc36ca61ac8aa56a",
         "m_map_ast": "dcef8a8f4b101f4d",
         "m_symbol_def": "e3fc83e978bfa09d",
-        "m_symbol_ref": "db7ca5d0ac091592",
+        "m_symbol_ref": "f96f4603563adc51",
         "m_tag": "dfe8f5a584db6e5b"
       }
     },
@@ -189,8 +189,8 @@
   },
   "drivers/net/wan/wanxl.c": {
     "full": {
-      "ops_count": 3916,
-      "ops_hash": "4cec704417c0938615065f699ed716daaf84ac2584b5433e8a0fe16ad6f34e3a",
+      "ops_count": 3921,
+      "ops_hash": "988c0d98f1280b5aae8bea77da5b92e2ea1da268903b7ec2512e365e993d2f2c",
       "store_hashes": {
         "m_ast": "8dd2e2f84696055b",
         "m_ast_attribute": "1b428a3af45ba1c0",
@@ -203,7 +203,7 @@
         "m_file_name": "a6afab2ea26f2dac",
         "m_map_ast": "534469e429ef3cbc",
         "m_symbol_def": "fa819e94c99e80cd",
-        "m_symbol_ref": "39a01db1cb7b51d5",
+        "m_symbol_ref": "e8b11f6799ffa437",
         "m_tag": "e546a62ca044410a"
       }
     },
@@ -229,13 +229,13 @@
   },
   "drivers/usb/storage/isd200.c": {
     "full": {
-      "ops_count": 5437,
-      "ops_hash": "fc25ccc5b7175c8553f323996d6318af50e07a543469e2e5b921adbeb7886e1a",
+      "ops_count": 5459,
+      "ops_hash": "6893dbc3cd3bcb86b02a0668c796f4355d0b127c14977113260adecdc4d1646e",
       "store_hashes": {
-        "m_ast": "29219984a9f8659d",
+        "m_ast": "29631444e561643e",
         "m_ast_attribute": "3cc91c03f323d0a3",
         "m_ast_container": "fd7e638b6e8ebd90",
-        "m_ast_hash": "f60e2d59543ff61e",
+        "m_ast_hash": "5e8bc26e15e02dd7",
         "m_ast_include": "080de0a2548a0696",
         "m_bridge_checkpoint": "028ab3525e29917f",
         "m_bridge_tag": "27e6142ca0afbb47",
@@ -243,7 +243,7 @@
         "m_file_name": "629954be128f76b9",
         "m_map_ast": "15b142758c6c8d0e",
         "m_symbol_def": "bf490a39274010e7",
-        "m_symbol_ref": "954444bff9ff0c53",
+        "m_symbol_ref": "51532e15af156cdb",
         "m_tag": "322ee547c1644a68"
       }
     },
@@ -269,22 +269,22 @@
   },
   "drivers/watchdog/w83627hf_wdt.c": {
     "full": {
-      "ops_count": 1284,
-      "ops_hash": "33ba74bc9a95fd82bebde3f4c65919fad5726cbfed655153b397fec8779a5a74",
+      "ops_count": 1287,
+      "ops_hash": "ed39d4c286aedc9a033d58c02aaa68b94af00f85cf965130d3f910ab691315a9",
       "store_hashes": {
-        "m_ast": "76c90bd90d871611",
-        "m_ast_attribute": "5e72e4ecb2262419",
-        "m_ast_container": "d03792d95ed1097f",
-        "m_ast_hash": "7bb6042569124335",
+        "m_ast": "edca07a002f1c00b",
+        "m_ast_attribute": "65619e58c9c64af9",
+        "m_ast_container": "b34a9bc3bd4b6bb4",
+        "m_ast_hash": "945efd427d3b6904",
         "m_ast_include": "7caeac9dc775fd75",
         "m_bridge_checkpoint": "028ab3525e29917f",
         "m_bridge_tag": "9b6cf532a9478d0f",
         "m_file_blob": "6360ee821b923e75",
         "m_file_name": "cfd42bf6b7a19dcc",
-        "m_map_ast": "ae2127c117002579",
-        "m_symbol_def": "b23fdf76e2c58300",
-        "m_symbol_ref": "5c571d8d35be5b47",
-        "m_tag": "009bb72ae7150ace"
+        "m_map_ast": "770e9301a8593ad3",
+        "m_symbol_def": "5d94e1f8d6645688",
+        "m_symbol_ref": "0ecfc251ff0e4546",
+        "m_tag": "8f133fcef0f194d1"
       }
     },
     "isolated": {
@@ -449,42 +449,42 @@
     },
     "isolated": {
       "ops_count": 1331,
-      "ops_hash": "583fc711fe928f0ece69054f3a3f0ec7eca28d6a4f7864fa0c82deec6378c62a",
+      "ops_hash": "1f4146aed67901c8dc3a38d89c32ab6e0503033e2a019ac1e1a87b1312907c90",
       "store_hashes": {
-        "m_ast": "2801e5463857fb8f",
-        "m_ast_attribute": "72bfce31cd71a232",
-        "m_ast_container": "794ee4adbbd18cdb",
-        "m_ast_hash": "565478152a2e086f",
+        "m_ast": "439927a0b9299592",
+        "m_ast_attribute": "04b50978cc5035e9",
+        "m_ast_container": "ac1ca1369ff3873e",
+        "m_ast_hash": "bf8e377443dea55d",
         "m_ast_include": "a2500fe9fa77d224",
         "m_bridge_checkpoint": "028ab3525e29917f",
         "m_bridge_tag": "242341017254f24e",
         "m_file_blob": "6360ee821b923e75",
         "m_file_name": "b36c4ec38e5b360f",
-        "m_map_ast": "f1ea2cef742323d2",
-        "m_symbol_def": "bc5b139def90f1c9",
-        "m_symbol_ref": "309600d7aa61b364",
-        "m_tag": "3438f6fb16cf5ed2"
+        "m_map_ast": "79236c8af61fe54e",
+        "m_symbol_def": "51ea6a7ef6906a08",
+        "m_symbol_ref": "b544d6b26673b300",
+        "m_tag": "4678692006aea75f"
       }
     }
   },
   "include/linux/sched.h": {
     "full": {
-      "ops_count": 10309,
-      "ops_hash": "073f25dc6e5f5026beadd7104b95d980368298348b1fef3f633769d12533b93b",
+      "ops_count": 10318,
+      "ops_hash": "5d9f50dd49c28c68bdb3240f13f4a42fc47f539dcab2f0d0278725a54660c3dc",
       "store_hashes": {
-        "m_ast": "478f93eccf53501d",
-        "m_ast_attribute": "377b4ca4d24e0c75",
-        "m_ast_container": "0ef2bc4202c31519",
-        "m_ast_hash": "67df89bf89c802b0",
+        "m_ast": "78ce4ce7574ce3e9",
+        "m_ast_attribute": "56eb36d5782c4e11",
+        "m_ast_container": "9535a031b4c567fa",
+        "m_ast_hash": "2c27bfca143cb43c",
         "m_ast_include": "e801dbbb8c4a208f",
         "m_bridge_checkpoint": "028ab3525e29917f",
         "m_bridge_tag": "7c943b9390aca704",
         "m_file_blob": "6360ee821b923e75",
         "m_file_name": "7581b8be81d8a5a3",
-        "m_map_ast": "ab52e0875fc83aa7",
-        "m_symbol_def": "fd03c43bdac53c74",
-        "m_symbol_ref": "68fd37a8bf69351b",
-        "m_tag": "95a369aee0efb20f"
+        "m_map_ast": "0f6f55f0ff58d126",
+        "m_symbol_def": "cc852e96fdadffa7",
+        "m_symbol_ref": "107886950c954a44",
+        "m_tag": "fdae2c8c7f53603e"
       }
     },
     "isolated": {
@@ -509,22 +509,22 @@
   },
   "kernel/sched.c": {
     "full": {
-      "ops_count": 33576,
-      "ops_hash": "1ed254d72e10846c8956570cb903a6776da22a5a304f6706c0f2597bf34bba69",
+      "ops_count": 33720,
+      "ops_hash": "8ae785f7d1b25e628ffc921aaabc05935b23b6b059cec608b1cf2922674114e3",
       "store_hashes": {
-        "m_ast": "27a28ecd843edd56",
-        "m_ast_attribute": "79f361931cf242a2",
-        "m_ast_container": "81368de7c7643808",
-        "m_ast_hash": "0c0759c31ea4ebec",
-        "m_ast_include": "9773b076f0ecbc0d",
+        "m_ast": "0a244ff433d80dfc",
+        "m_ast_attribute": "98e59f2cd482651b",
+        "m_ast_container": "1385f43af3876c1e",
+        "m_ast_hash": "d6bd7e209354b2c9",
+        "m_ast_include": "168e00ccdeaa9170",
         "m_bridge_checkpoint": "028ab3525e29917f",
         "m_bridge_tag": "dee18f259920ef0a",
         "m_file_blob": "6360ee821b923e75",
         "m_file_name": "3e7f4e0b9e500393",
-        "m_map_ast": "fdd57db505bfaaed",
-        "m_symbol_def": "059503e108196ce5",
-        "m_symbol_ref": "f97dddd4b88c3d5f",
-        "m_tag": "a3de9be83127e0d8"
+        "m_map_ast": "b969094b51b18641",
+        "m_symbol_def": "9ecca31c97414d09",
+        "m_symbol_ref": "6b87d0360a0fbe2f",
+        "m_tag": "801a50fcda14e526"
       }
     },
     "isolated": {

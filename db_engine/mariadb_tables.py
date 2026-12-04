@@ -31,6 +31,8 @@ from db_engine.mariadb_support import _DRIVER_CONN_ERRORS, _coerce_bytes, _is_bi
 class MariaDBTables:
     """Table DDL and tuple-oriented reads/writes (insert, update, select, preload) of the MariaDB driver."""
 
+    _preload_rows_normalized = True
+
     def test_tables(self, tables: Sequence[Table] | Table) -> list[str] | None:
         """Test existence of registered schema tables in database catalog.
 
@@ -744,6 +746,291 @@ class MariaDBTables:
             ]
         return [tuple(row) for row in rows]
 
+    def _find_covering_int_range_col(
+        self,
+        table: Table,
+        pk_cols: tuple[int, ...],
+        out_cols: tuple[int, ...],
+    ) -> int | None:
+        """Return a non-nullable indexed integer column for covering range scans on non-integer-PK tables.
+
+        For large hash-keyed tables like `m_ast_hash` (`PRIMARY KEY (hash BINARY(16))`, `FOREIGN KEY (ast_id)`),
+        keyset pagination in `hash` order walks a fragmented random-order clustered B-tree exceeding the buffer
+        pool. When every requested column is covered by `(scan_col, pk_cols)` and `scan_col` leads a live
+        index on the server, InnoDB can stream sequential covering-index ranges (`WHERE scan_col >= lo AND
+        scan_col <= hi`) with zero random clustered lookups and zero sorting.
+        """
+        if not pk_cols or all(table.init_columns[p][1].is_integer for p in pk_cols):
+            return None
+        if getattr(self, "cnx", None) is None or not callable(getattr(self, "_fetch_one", None)):
+            return None
+
+        pk_set = set(pk_cols)
+        col_idx_by_name = {col[0]: i for i, col in enumerate(table.init_columns)}
+        candidates: list[int] = []
+        seen: set[int] = set()
+
+        def _maybe_add(col_name: str) -> None:
+            idx = col_idx_by_name.get(col_name)
+            if idx is None or idx in pk_set or idx in seen:
+                return
+            spec = table.init_columns[idx][1]
+            if spec.is_integer and not spec.nullable:
+                seen.add(idx)
+                candidates.append(idx)
+
+        for fk in getattr(table, "init_foreign", None) or ():
+            if fk:
+                _maybe_add(fk[0])
+        for uq in getattr(table, "unique_keys", None) or ():
+            if uq:
+                _maybe_add(uq[0])
+        for _idx_name, idx_cols in getattr(table, "indexes", None) or ():
+            if idx_cols:
+                _maybe_add(idx_cols[0])
+
+        out_set = set(out_cols)
+        for idx in candidates:
+            if not out_set.issubset(pk_set | {idx}):
+                continue
+            col_name = table.init_columns[idx][0]
+            has_idx = self._fetch_one(
+                "SELECT 1 FROM information_schema.STATISTICS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s "
+                "AND COLUMN_NAME = %s AND SEQ_IN_INDEX = 1 LIMIT 1",
+                (table.table_name, col_name),
+            )
+            if has_idx:
+                return idx
+        return None
+
+    def _find_range_col_for_preload(
+        self,
+        table: Table,
+        pk_cols: tuple[int, ...],
+        out_cols: tuple[int, ...],
+        *,
+        has_ver_predicate: bool,
+    ) -> int | None:
+        """Select a non-nullable indexed integer column for parallel preload range partitioning."""
+        if pk_cols:
+            lead = pk_cols[0]
+            spec = table.init_columns[lead][1]
+            if spec.is_integer and not spec.nullable:
+                return lead
+        if not has_ver_predicate:
+            return self._find_covering_int_range_col(table, pk_cols, out_cols)
+        return None
+
+    def preload_range_bounds(
+        self,
+        table: Table,
+        cached_columns: tuple[int, ...] | None = None,
+        min_vid: int | None = None,
+    ) -> tuple[int, int, int] | None:
+        """Return `(col_idx, min_val, max_val)` for parallel integer-range preloading, or None if unavailable."""
+        out_cols = (
+            tuple(cached_columns)
+            if cached_columns is not None and len(cached_columns) < table.length
+            else tuple(range(table.length))
+        )
+        pk_cols = tuple(table.primary) if table.primary else ()
+        has_min_vid = min_vid is not None and min_vid > 0
+        ver_predicate = self._version_predicate(table) if has_min_vid else None
+        scan_col = self._find_range_col_for_preload(
+            table, pk_cols, out_cols, has_ver_predicate=ver_predicate is not None
+        )
+        if scan_col is None:
+            return None
+
+        scan_name = f"`{table.init_columns[scan_col][0]}`"
+        where_sql = f" WHERE {ver_predicate}" if ver_predicate is not None else ""
+        params: tuple[Any, ...] = (min_vid,) if ver_predicate is not None else ()
+        min_row = self._fetch_one(f"SELECT MIN({scan_name}) FROM `{table.table_name}`{where_sql}", params)  # noqa: S608
+        if not min_row or min_row[0] is None:
+            return None
+        max_row = self._fetch_one(f"SELECT MAX({scan_name}) FROM `{table.table_name}`{where_sql}", params)  # noqa: S608
+        if not max_row or max_row[0] is None:
+            return None
+        return scan_col, int(min_row[0]), int(max_row[0])
+
+    def _iter_int_range_chunks_bounded(
+        self,
+        table: Table,
+        scan_col: int,
+        min_id: int,
+        max_id: int,
+        out_cols: tuple[int, ...],
+        chunk_size: int,
+        *,
+        ver_predicate: str | None = None,
+        ver_params: tuple[Any, ...] = (),
+    ) -> Iterator[list[tuple[SafeDataType, ...]]]:
+        """Stream `[min_id, max_id]` of `table` via bounded integer ranges on `scan_col` without `ORDER BY`."""
+        if min_id > max_id:
+            return
+        out_len = len(out_cols)
+        fetch_cols = list(out_cols)
+        if scan_col not in fetch_cols:
+            fetch_cols.append(scan_col)
+        need_slice = len(fetch_cols) > out_len
+
+        if len(fetch_cols) == table.length and tuple(fetch_cols) == tuple(range(table.length)):
+            cols_clause = "*"
+        else:
+            cols_clause = ", ".join(f"`{table.init_columns[i][0]}`" for i in fetch_cols)
+        fetch_col_specs = [table.init_columns[i] for i in fetch_cols]
+
+        scan_name = f"`{table.init_columns[scan_col][0]}`"
+        ver_prefix = f"{ver_predicate} AND " if ver_predicate is not None else ""
+        range_sql = (
+            f"SELECT {cols_clause} FROM `{table.table_name}` "  # noqa: S608
+            f"WHERE {ver_prefix}{scan_name} >= %s AND {scan_name} <= %s"
+        )
+        next_sql = (
+            f"SELECT MIN({scan_name}) FROM `{table.table_name}` "  # noqa: S608
+            f"WHERE {ver_prefix}{scan_name} > %s AND {scan_name} <= %s"
+        )
+
+        cur = min_id
+        step = chunk_size
+        max_step = max(chunk_size, chunk_size * 16)
+        while cur <= max_id:
+            hi_incl = min(max_id, cur + step - 1)
+            raw_rows = self._fetch_all(range_sql, (*ver_params, cur, hi_incl))
+            if not raw_rows:
+                if hi_incl >= max_id:
+                    break
+                nxt = self._fetch_one(next_sql, (*ver_params, hi_incl, max_id))
+                if not nxt or nxt[0] is None:
+                    break
+                cur = int(nxt[0])
+                continue
+
+            chunk = self._normalize_preload_rows(raw_rows, fetch_col_specs)
+            del raw_rows
+            if need_slice:
+                chunk = [row[:out_len] for row in chunk]
+
+            row_count = len(chunk)
+            if row_count <= chunk_size:
+                holder = [chunk]
+                del chunk
+                yield holder.pop()
+                if row_count < chunk_size // 4 and hi_incl < max_id:
+                    step = min(max_step, max(step * 2, (step * chunk_size) // row_count))
+            else:
+                for start in range(0, row_count, chunk_size):
+                    sub = chunk[start : start + chunk_size]
+                    holder = [sub]
+                    del sub
+                    yield holder.pop()
+                del chunk
+                step = max(1, step // 2)
+            cur = hi_incl + 1
+
+    def _iter_int_range_chunks(
+        self,
+        table: Table,
+        scan_col: int,
+        out_cols: tuple[int, ...],
+        chunk_size: int,
+    ) -> Iterator[list[tuple[SafeDataType, ...]]]:
+        """Stream `table` via bounded integer ranges on indexed `scan_col` without `ORDER BY`."""
+        scan_name = f"`{table.init_columns[scan_col][0]}`"
+        min_row = self._fetch_one(f"SELECT MIN({scan_name}) FROM `{table.table_name}`")  # noqa: S608
+        if not min_row or min_row[0] is None:
+            return
+        max_row = self._fetch_one(f"SELECT MAX({scan_name}) FROM `{table.table_name}`")  # noqa: S608
+        if not max_row or max_row[0] is None:
+            return
+        yield from self._iter_int_range_chunks_bounded(
+            table, scan_col, int(min_row[0]), int(max_row[0]), out_cols, chunk_size
+        )
+
+    def select_preload_range(
+        self,
+        table: Table,
+        col_idx: int,
+        min_val: int,
+        max_val: int,
+        cached_columns: tuple[int, ...] | None = None,
+        min_vid: int | None = None,
+        chunk_size: int = 100_000,
+    ) -> Iterator[list[tuple[SafeDataType, ...]]]:
+        """Yield preload records of `table` whose integer column `col_idx` satisfies `min_val <= col <= max_val`."""
+        if chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+        if min_val > max_val:
+            return
+
+        out_cols = (
+            tuple(cached_columns)
+            if cached_columns is not None and len(cached_columns) < table.length
+            else tuple(range(table.length))
+        )
+        out_len = len(out_cols)
+        has_min_vid = min_vid is not None and min_vid > 0
+        ver_predicate = self._version_predicate(table) if has_min_vid else None
+        ver_params: tuple[Any, ...] = (min_vid,) if ver_predicate is not None else ()
+
+        pk_cols = tuple(table.primary) if table.primary else ()
+        if pk_cols != (col_idx,):
+            yield from self._iter_int_range_chunks_bounded(
+                table,
+                col_idx,
+                min_val,
+                max_val,
+                out_cols,
+                chunk_size,
+                ver_predicate=ver_predicate,
+                ver_params=ver_params,
+            )
+            return
+
+        # Single integer PK slice: keyset pagination bounded within [min_val, max_val]
+        fetch_cols = list(out_cols)
+        if col_idx not in fetch_cols:
+            fetch_cols.append(col_idx)
+        need_slice = len(fetch_cols) > out_len
+        pk_pos = fetch_cols.index(col_idx)
+        if len(fetch_cols) == table.length and tuple(fetch_cols) == tuple(range(table.length)):
+            cols_clause = "*"
+        else:
+            cols_clause = ", ".join(f"`{table.init_columns[i][0]}`" for i in fetch_cols)
+        fetch_col_specs = [table.init_columns[i] for i in fetch_cols]
+
+        pk_name = f"`{table.init_columns[col_idx][0]}`"
+        ver_prefix = f"{ver_predicate} AND " if ver_predicate is not None else ""
+        first_sql = (
+            f"SELECT {cols_clause} FROM `{table.table_name}` "  # noqa: S608
+            f"WHERE {ver_prefix}{pk_name} >= %s AND {pk_name} <= %s ORDER BY {pk_name} ASC LIMIT %s"
+        )
+        next_sql = (
+            f"SELECT {cols_clause} FROM `{table.table_name}` "  # noqa: S608
+            f"WHERE {ver_prefix}{pk_name} > %s AND {pk_name} <= %s ORDER BY {pk_name} ASC LIMIT %s"
+        )
+
+        last_pk: int | None = None
+        while True:
+            if last_pk is None:
+                raw_rows = self._fetch_all(first_sql, (*ver_params, min_val, max_val, chunk_size))
+            else:
+                raw_rows = self._fetch_all(next_sql, (*ver_params, last_pk, max_val, chunk_size))
+            if not raw_rows:
+                break
+            fetched_count = len(raw_rows)
+            chunk = self._normalize_preload_rows(raw_rows, fetch_col_specs)
+            del raw_rows
+            last_pk = int(chunk[-1][pk_pos])
+            if need_slice:
+                chunk = [row[:out_len] for row in chunk]
+            holder = [chunk]
+            del chunk
+            yield holder.pop()
+            if fetched_count < chunk_size or last_pk >= max_val:
+                break
+
     def select_preload_chunks(
         self,
         table: Table,
@@ -751,17 +1038,19 @@ class MariaDBTables:
         min_vid: int | None = None,
         chunk_size: int = 100_000,
     ) -> Iterator[list[tuple[SafeDataType, ...]]]:
-        """Yield preload records in bounded-memory chunks via discrete primary-key keyset pagination.
+        """Yield preload records in bounded-memory chunks via discrete range/keyset pagination.
 
         Strategy rationale (SSH-tunneled MariaDB):
         Holding an unbuffered server-side cursor (`SSCursor` / `buffered=False`) open while `TECachedDB`
         packs huge-page segments and calls `reclaim_system_memory()` risks hitting `read_timeout` (600s)
         or `net_write_timeout` (3600s) with no transparent mid-stream resume, blocks other queries on the
         shared connection (`Commands out of sync`), and pins InnoDB MVCC read views across the whole
-        preload. Discrete `ORDER BY <pk> LIMIT %s` keyset pages (`(<pk>) > (<last_pk>)`) instead perform
-        clustered primary-key B-tree range seeks, finish cleanly before yielding so the connection is idle
-        during packing, automatically reconnect and retry a single page via `_fetch_all()` -> `_read()`,
-        and produce strictly ascending disjoint PK ranges for O(log K) multi-segment routing.
+        preload. For non-integer-PK tables with a covering non-nullable integer index (e.g. `m_ast_hash`
+        over `ast_id`), discrete bounded integer range queries (`WHERE col >= lo AND col <= hi`) stream
+        sequentially via `Using index` without random clustered-B-tree I/O. Otherwise, discrete
+        `ORDER BY <pk> LIMIT %s` keyset pages (`(<pk>) > (<last_pk>)`) finish cleanly before yielding so
+        the connection stays idle during packing, automatically reconnect/retry via `_fetch_all()`, and
+        produce strictly ascending disjoint PK ranges for O(log K) multi-segment routing.
         """
         if chunk_size < 1:
             raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
@@ -773,6 +1062,16 @@ class MariaDBTables:
         )
         out_len = len(out_cols)
         pk_cols = tuple(table.primary) if table.primary else ()
+
+        has_min_vid = min_vid is not None and min_vid > 0
+        ver_predicate = self._version_predicate(table) if has_min_vid else None
+        ver_params: tuple[Any, ...] = (min_vid,) if ver_predicate is not None else ()
+
+        if ver_predicate is None:
+            scan_col = self._find_covering_int_range_col(table, pk_cols, out_cols)
+            if scan_col is not None:
+                yield from self._iter_int_range_chunks(table, scan_col, out_cols, chunk_size)
+                return
 
         # Fetch PK columns alongside cached_columns so keyset continuation works even when PKs are omitted.
         fetch_cols = list(out_cols)
@@ -787,10 +1086,6 @@ class MariaDBTables:
         else:
             cols_clause = ", ".join(f"`{table.init_columns[i][0]}`" for i in fetch_cols)
         fetch_col_specs = [table.init_columns[i] for i in fetch_cols]
-
-        has_min_vid = min_vid is not None and min_vid > 0
-        ver_predicate = self._version_predicate(table) if has_min_vid else None
-        ver_params: tuple[Any, ...] = (min_vid,) if ver_predicate is not None else ()
 
         if not pk_cols:
             base_sql = f"SELECT {cols_clause} FROM `{table.table_name}`"  # noqa: S608

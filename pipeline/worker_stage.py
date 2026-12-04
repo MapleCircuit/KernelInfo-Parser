@@ -4,8 +4,10 @@ from core.globalstuff import (
     COLOR,
     reclaim_system_memory,
     freeze_system_memory,
+    unfreeze_system_memory,
 )
 
+import contextlib
 import os
 import time
 from typing import Any
@@ -220,6 +222,15 @@ def _end_background_commits(context: str) -> None:
 _IDLE_COMMIT_MIN_ROWS = 100_000
 
 
+def _committable_staged_rows(te: Any) -> int:
+    """Return committable staged row count, falling back to `staged_rows` for mock engines."""
+    raw_committable = getattr(te, "committable_staged_rows", None)
+    if isinstance(raw_committable, int) and not isinstance(raw_committable, bool):
+        return raw_committable
+    raw_staged = getattr(te, "staged_rows", 0)
+    return raw_staged if isinstance(raw_staged, int) and not isinstance(raw_staged, bool) else 0
+
+
 def _maybe_idle_commit() -> None:
     """Start a background commit while the parent waits for worker results.
 
@@ -227,7 +238,7 @@ def _maybe_idle_commit() -> None:
     in one commit after parsing, with every worker idle. Committing while waiting overlaps that write with parsing.
     """
     te = G.TE
-    if not getattr(te, "async_commits", False) or te.pending_commit_rows or te.staged_rows < _IDLE_COMMIT_MIN_ROWS:
+    if not getattr(te, "async_commits", False) or te.pending_commit_rows or _committable_staged_rows(te) < _IDLE_COMMIT_MIN_ROWS:
         return
     try:
         te.commit_all()
@@ -420,18 +431,36 @@ def _run_worker_stage(
     # Workers connect through the tunnel as soon as they start
     _ensure_db_tunnel(label)
     _close_parent_db()
+    memory_frozen = False
     try:
-        freeze_system_memory()
-        for worker_id in range(num_workers):
-            parent_conn, child_conn = _MP.Pipe(duplex=True)
-            p = _MP.Process(target=target, args=(child_conn, gp.VID, gp, MF, worker_id))
-            p.start()
-            # The worker now holds the only other end: its exit closes the pipe
-            child_conn.close()
-            procs[worker_id] = p
-            conns[parent_conn] = worker_id
-    finally:
-        G.TE.db = G.DB()
+        try:
+            freeze_system_memory()
+            memory_frozen = True
+            for worker_id in range(num_workers):
+                parent_conn, child_conn = _MP.Pipe(duplex=True)
+                p = _MP.Process(target=target, args=(child_conn, gp.VID, gp, MF, worker_id))
+                p.start()
+                # The worker now holds the only other end: its exit closes the pipe
+                child_conn.close()
+                procs[worker_id] = p
+                conns[parent_conn] = worker_id
+        finally:
+            G.TE.db = G.DB()
+    except BaseException:
+        for conn in conns:
+            with contextlib.suppress(OSError, EOFError):
+                conn.close()
+        for p in procs.values():
+            if p.is_alive():
+                p.terminate()
+            p.join(timeout=2.0)
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=2.0)
+        if memory_frozen:
+            unfreeze_system_memory()
+            memory_frozen = False
+        raise
 
     pending: deque[tuple[int, list[str]]] = deque(batches)
     assigned: dict[int, deque[int]] = {worker_id: deque() for worker_id in procs}
@@ -634,7 +663,7 @@ def _run_worker_stage(
             _offer(_STAGE_END)
 
     reader = threading.Thread(target=_reader_loop, name=f"{label} reader", daemon=True)
-    reader.start()
+    reader_started = False
 
     received: set[int] = set()
     total = len(batches)
@@ -646,6 +675,8 @@ def _run_worker_stage(
     split_base = _parent_split_counters()
     last_tunnel_check = time.monotonic()
     try:
+        reader.start()
+        reader_started = True
         if on_started is not None:
             on_started()
         _begin_background_commits()
@@ -675,8 +706,11 @@ def _run_worker_stage(
                 decoded_payload = pickle.loads(body)
                 if isinstance(decoded_payload, tuple) and len(decoded_payload) == 3:
                     batch_dict, batch_errors, batch_blob_symbols = decoded_payload
-                    if batch_blob_symbols and hasattr(gp, "blob_symbol_cache"):
-                        gp.blob_symbol_cache.update(batch_blob_symbols)
+                    if batch_blob_symbols:
+                        if hasattr(gp, "merge_blob_symbols"):
+                            gp.merge_blob_symbols(batch_blob_symbols, None)
+                        elif hasattr(gp, "blob_symbol_cache"):
+                            gp.blob_symbol_cache.update(batch_blob_symbols)
                 else:
                     batch_dict, batch_errors = decoded_payload
             except Exception as e:
@@ -735,17 +769,23 @@ def _run_worker_stage(
             raise reader_failures[0]
         completed = not result.deadline_hit
     finally:
-        stop.set()
-        if not completed:
+        try:
+            stop.set()
+            if not completed:
+                for p in procs.values():
+                    if p.is_alive():
+                        p.terminate()
+            if reader_started:
+                reader.join(timeout=10.0)
             for p in procs.values():
+                p.join(timeout=10.0 if completed else 2.0)
                 if p.is_alive():
-                    p.terminate()
-        reader.join(timeout=10.0)
-        for p in procs.values():
-            p.join(timeout=10.0 if completed else 2.0)
-            if p.is_alive():
-                p.kill()
-                p.join(timeout=2.0)
+                    p.kill()
+                    p.join(timeout=2.0)
+        finally:
+            if memory_frozen:
+                unfreeze_system_memory()
+                memory_frozen = False
         _end_background_commits(label)
 
     if len(init_failed) == len(procs):

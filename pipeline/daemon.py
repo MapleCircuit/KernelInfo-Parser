@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import signal
 import threading
 import time
 from collections.abc import Sequence
@@ -17,7 +16,7 @@ from core.config import (
     resolve_repo_features,
     resolve_repo_path,
 )
-from core.distributed import ROLE_DAEMON
+from core.distributed import ROLE_DAEMON, graceful_shutdown_signals
 from core.globalstuff import COLOR, G
 from core.quit_listener import GracefulQuitListener
 from pipeline.git_network import repo_project_slug, resolve_git_network_and_repo
@@ -162,22 +161,6 @@ def run_daemon_loop(
     quit_listener = GracefulQuitListener(on_request=stop_event.set)
     quit_listener.start()
 
-    prev_sigint = None
-    prev_sigterm = None
-    installed_signals = False
-    if threading.current_thread() is threading.main_thread():
-        def _handle_signal(_signum: int, _frame: Any) -> None:
-            stop_event.set()
-
-        try:
-            prev_sigint = signal.getsignal(signal.SIGINT)
-            prev_sigterm = signal.getsignal(signal.SIGTERM)
-            signal.signal(signal.SIGINT, _handle_signal)
-            signal.signal(signal.SIGTERM, _handle_signal)
-            installed_signals = True
-        except (OSError, ValueError):
-            installed_signals = False
-
     no_git_update = getattr(args, "no_git_update", False) is True
     git_auto_flag = getattr(args, "git_auto_update", True)
     auto_git_update = (not no_git_update) and (git_auto_flag is not False)
@@ -204,40 +187,33 @@ def run_daemon_loop(
     )
 
     try:
-        while not G.is_deadline_exceeded() and not stop_event.is_set() and not quit_listener.requested.is_set():
-            cycle_res = run_daemon_cycle(
-                G.DB,
-                repo_list,
-                node_id=node_id,
-                lease_ttl=lease_ttl,
-                auto_git_update=auto_git_update,
-                git_update_interval=git_update_interval,
-                last_git_sync=last_git_sync,
-                delegate_stable=delegate_stable,
-                delegate_branches=delegate_branches,
-                include_pre_releases=include_pre_releases,
-            )
-            logger.info(
-                "[Daemon] Cycle summary: checked=%d synced=%d zombies=%d enqueued=%d errors=%d",
-                cycle_res["repos_checked"],
-                cycle_res["repos_synced"],
-                cycle_res["zombies_recovered"],
-                cycle_res["tasks_enqueued"],
-                cycle_res["errors"],
-            )
-            if once or G.is_deadline_exceeded() or quit_listener.requested.is_set():
-                break
-            if stop_event.wait(wait_seconds):
-                break
+        with graceful_shutdown_signals(stop_event):
+            while not G.is_deadline_exceeded() and not stop_event.is_set() and not quit_listener.requested.is_set():
+                cycle_res = run_daemon_cycle(
+                    G.DB,
+                    repo_list,
+                    node_id=node_id,
+                    lease_ttl=lease_ttl,
+                    auto_git_update=auto_git_update,
+                    git_update_interval=git_update_interval,
+                    last_git_sync=last_git_sync,
+                    delegate_stable=delegate_stable,
+                    delegate_branches=delegate_branches,
+                    include_pre_releases=include_pre_releases,
+                )
+                logger.info(
+                    "[Daemon] Cycle summary: checked=%d synced=%d zombies=%d enqueued=%d errors=%d",
+                    cycle_res["repos_checked"],
+                    cycle_res["repos_synced"],
+                    cycle_res["zombies_recovered"],
+                    cycle_res["tasks_enqueued"],
+                    cycle_res["errors"],
+                )
+                if once or G.is_deadline_exceeded() or quit_listener.requested.is_set():
+                    break
+                if stop_event.wait(wait_seconds):
+                    break
     finally:
         quit_listener.stop()
-        if installed_signals:
-            try:
-                if prev_sigint is not None:
-                    signal.signal(signal.SIGINT, prev_sigint)
-                if prev_sigterm is not None:
-                    signal.signal(signal.SIGTERM, prev_sigterm)
-            except (OSError, ValueError):
-                pass
     logger.info("[Daemon] Coordinator loop stopped cleanly.")
     return 0

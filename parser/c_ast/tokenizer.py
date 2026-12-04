@@ -7,19 +7,25 @@ from __future__ import annotations
 
 import bisect
 import ctypes
-from pathlib import Path
+import os
 from typing import Any
 import clang.cindex as cc
 
 from parser.c_ast.ctypes_bindings import (
     AST_KIND,
     _CLANG_GET_CURSOR_EXTENT,
+    _CLANG_GET_CURSOR_LOC,
+    _CLANG_GET_FILE_NAME,
+    _CLANG_GET_NULL_CURSOR,
     _CLANG_GET_RANGE_START,
     _CLANG_GET_RANGE_END,
     _CLANG_GET_SPELLING_LOC,
     _CLANG_GET_FILE_LOC,
     _CLANG_GET_TOKEN_KIND,
+    _CLANG_RANGE_IS_NULL,
+    _CLANG_TOKENIZE,
     _CLANG_TOKEN_KIND_MAP,
+    _CLANG_VISIT_CHILDREN,
     _CLANG_GET_EXTENT,
     _BYREF_F_PTR,
     _BYREF_S_LINE,
@@ -250,7 +256,8 @@ def get_cursor_line(cursor: cc.Cursor) -> Line:
     cl = getattr(cursor, "_cached_line", None)
     if cl is not None:
         return cl
-    ext = _CLANG_GET_CURSOR_EXTENT(cursor)
+    raw_cursor = cursor._def_cursor if isinstance(cursor, _MacroBodyRefCursor) else cursor
+    ext = _CLANG_GET_CURSOR_EXTENT(raw_cursor)
     st = _CLANG_GET_RANGE_START(ext)
     en = _CLANG_GET_RANGE_END(ext)
     _CLANG_GET_FILE_LOC(st, None, _BYREF_S_LINE, _BYREF_S_COL, None)
@@ -339,6 +346,529 @@ def mark_calls(tokens: list[ParsedToken]) -> None:
         nxt = tok
 
 
+_MAX_ANNOTATE_NODES_PER_LINE = 2_000
+_PP_KIND_DIR = 500
+_PP_KIND_DEF = 501
+_PP_KIND_INST = 502
+_PP_KIND_INC = 503
+_TYPE_REF_KIND = 43
+_TAG_DECL_KINDS = frozenset({2, 3, 5})  # STRUCT_DECL, UNION_DECL, ENUM_DECL
+_UNEXPOSED_ATTR_KIND = 401
+_CPP_DIRECTIVE_NAMES = frozenset({
+    "include",
+    "include_next",
+    "define",
+    "undef",
+    "if",
+    "ifdef",
+    "ifndef",
+    "else",
+    "elif",
+    "elifdef",
+    "elifndef",
+    "endif",
+    "pragma",
+    "error",
+    "warning",
+    "line",
+    "ident",
+})
+
+
+class _MacroBodyRefCursor:
+    """Lightweight MACRO_INSTANTIATION stand-in for macro names referenced inside `#define` bodies."""
+
+    __slots__ = ("_cached_line", "_def_cursor", "_kind_id", "_spelling_str", "_tu", "kind", "spelling")
+
+    def __init__(self, name: str, def_cursor: Any, tu: Any) -> None:
+        self._cached_line: Line | None = None
+        self._kind_id = _PP_KIND_INST
+        self.kind = cc.CursorKind.MACRO_INSTANTIATION
+        self.spelling = name
+        self._spelling_str = name
+        self._def_cursor = def_cursor
+        self._tu = tu
+
+    @property
+    def referenced(self) -> Any:
+        return self._def_cursor
+
+    @property
+    def location(self) -> Any:
+        return self._def_cursor.location
+
+    @property
+    def extent(self) -> Any:
+        return self._def_cursor.extent
+
+    @property
+    def type(self) -> Any:
+        return self._def_cursor.type
+
+    @property
+    def result_type(self) -> Any:
+        return self._def_cursor.result_type
+
+    def is_definition(self) -> bool:
+        return False
+
+    def get_definition(self) -> Any:
+        return self._def_cursor
+
+    def get_children(self) -> Any:
+        return iter(())
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._def_cursor, name)
+
+    def __bytes__(self) -> bytes:
+        return b"MREF:" + self.spelling.encode("latin-1", "ignore")
+
+
+def _top_annotate_visitor(c: Any, parent: Any, state: Any) -> int:
+    (
+        f_ref,
+        f_ptr,
+        target_box,
+        matches_target,
+        get_cursor_loc,
+        get_file_loc,
+        ast_roots,
+        pp_defs,
+        pp_insts,
+        pp_incs,
+        macro_defs,
+    ) = state
+    k_id = c._kind_id
+    if k_id == _PP_KIND_DEF:
+        sp = c.spelling
+        if sp:
+            macro_defs[sp] = c
+    get_file_loc(get_cursor_loc(c), f_ref, None, None, None)
+    f_val = f_ptr.value
+    target_ptr = target_box[0]
+    if f_val != target_ptr and (target_ptr is not None or not matches_target(f_val)):
+        return 1  # CXChildVisit_Continue
+    if k_id == _PP_KIND_DEF:
+        pp_defs.append(c)
+    elif k_id == _PP_KIND_INST:
+        pp_insts.append(c)
+    elif k_id == _PP_KIND_INC:
+        pp_incs.append(c)
+    elif k_id != _PP_KIND_DIR:
+        ast_roots.append(c)
+    return 1  # CXChildVisit_Continue
+
+
+_CB_TOP_ANNOTATE = cc.cursor_visit_callback(_top_annotate_visitor)
+
+
+def _visit_ast_annotate_node(c: Any, state: Any) -> int:
+    (
+        cursors,
+        spans,
+        tok_starts,
+        n,
+        target_box,
+        matches_target,
+        line_visits,
+        get_cursor_loc,
+        get_cursor_extent,
+        get_range_start,
+        get_range_end,
+        get_spelling_loc,
+        get_file_loc,
+        bisect_left,
+        lfsf_ref,
+        lfsf_ptr,
+        lfl_ref,
+        lfl_buf,
+        lfc_ref,
+        lfc_buf,
+        lsf_ref,
+        lsf_ptr,
+        lsl_ref,
+        lsl_buf,
+        lsc_ref,
+        lsc_buf,
+        sf_ref,
+        sf_ptr,
+        sl_ref,
+        sl_buf,
+        sc_ref,
+        sc_buf,
+        ef_ref,
+        ef_ptr,
+        el_ref,
+        el_buf,
+        ec_ref,
+        ec_buf,
+        fsf_ref,
+        fsf_ptr,
+        fsl_ref,
+        fsl_buf,
+        fsc_ref,
+        fsc_buf,
+        fef_ref,
+        fef_ptr,
+        fel_ref,
+        fel_buf,
+        fec_ref,
+        fec_buf,
+    ) = state
+
+    c_loc = get_cursor_loc(c)
+    get_file_loc(c_loc, lfsf_ref, lfl_ref, lfc_ref, None)
+    lfsf_val = lfsf_ptr.value
+    target_ptr = target_box[0]
+    in_main_loc = lfsf_val == target_ptr or (target_ptr is None and matches_target(lfsf_val))
+    if in_main_loc:
+        fl_line = lfl_buf.value
+        cnt = line_visits.get(fl_line, 0) + 1
+        line_visits[fl_line] = cnt
+        if cnt > _MAX_ANNOTATE_NODES_PER_LINE:
+            return 1  # CXChildVisit_Continue
+
+    k_id = c._kind_id
+    if k_id != _UNEXPOSED_ATTR_KIND:
+        cext = get_cursor_extent(c)
+        st = get_range_start(cext)
+        en = get_range_end(cext)
+        get_spelling_loc(st, sf_ref, sl_ref, sc_ref, None)
+        get_spelling_loc(en, ef_ref, el_ref, ec_ref, None)
+        sf_val = sf_ptr.value
+        ef_val = ef_ptr.value
+        target_ptr = target_box[0]
+        if (sf_val == target_ptr and ef_val == target_ptr) or (
+            target_ptr is None and matches_target(sf_val) and matches_target(ef_val)
+        ):
+            get_file_loc(st, fsf_ref, fsl_ref, fsc_ref, None)
+            get_file_loc(en, fef_ref, fel_ref, fec_ref, None)
+            sl = sl_buf.value
+            sc = sc_buf.value
+            el = el_buf.value
+            ec = ec_buf.value
+            if (
+                fsf_ptr.value == sf_val
+                and fef_ptr.value == ef_val
+                and sl == fsl_buf.value
+                and sc == fsc_buf.value
+                and el == fel_buf.value
+                and ec == fec_buf.value
+            ):
+                lo = bisect_left(tok_starts, (sl, sc))
+                hi = bisect_left(tok_starts, (el, ec))
+                span = hi - lo
+                if span > 0:
+                    if k_id == _TYPE_REF_KIND and span == 1 and cursors[lo]._kind_id in _TAG_DECL_KINDS:
+                        return 2  # CXChildVisit_Recurse
+                    for idx in range(lo, hi):
+                        if span <= spans[idx]:
+                            cursors[idx] = c
+                            spans[idx] = span
+                return 2  # CXChildVisit_Recurse
+
+        # Macro-expanded node whose own cursor location is spelled directly in the main file
+        # (e.g. `current->personality` MEMBER_REF_EXPR, `DECLARE_PER_CPU(..., name)`).
+        # Skip broken error-recovery declarations with null extent (`0:0..0:0`).
+        if in_main_loc and (sf_val or ef_val):
+            get_spelling_loc(c_loc, lsf_ref, lsl_ref, lsc_ref, None)
+            fl_l = lfl_buf.value
+            fl_c = lfc_buf.value
+            if lsf_ptr.value == lfsf_val and lsl_buf.value == fl_l and lsc_buf.value == fl_c:
+                pos = bisect_left(tok_starts, (fl_l, fl_c))
+                if (
+                    pos < n
+                    and tok_starts[pos] == (fl_l, fl_c)
+                    and not (k_id == _TYPE_REF_KIND and cursors[pos]._kind_id in _TAG_DECL_KINDS)
+                ):
+                    cursors[pos] = c
+                    spans[pos] = 1
+
+    return 2  # CXChildVisit_Recurse
+
+
+def _ast_annotate_visitor(c: Any, parent: Any, state: Any) -> int:
+    return _visit_ast_annotate_node(c, state)
+
+
+_CB_AST_ANNOTATE = cc.cursor_visit_callback(_ast_annotate_visitor)
+
+
+def _annotate_tokens_from_cursors(
+    parsed_tu: cc.TranslationUnit,
+    fullfilename: str,
+    tok_starts: list[tuple[int, int]],
+    tok_spellings: list[str],
+    tok_kinds: list[int],
+    tok_lines: list[Line],
+) -> list[Any]:
+    """Annotate tokens via bounded AST traversal + preprocessing cursor intervals."""
+    n = len(tok_starts)
+    cc.Cursor._tu = parsed_tu
+    null_cursor = _CLANG_GET_NULL_CURSOR()
+    cursors: list[Any] = [null_cursor] * n
+    if n == 0:
+        return cursors
+
+    spans: list[int] = [n + 1] * n
+    target_real = os.path.realpath(fullfilename)
+    target_file = cc.File.from_name(parsed_tu, fullfilename) or cc.File.from_name(parsed_tu, target_real)
+    target_box: list[int | None] = [
+        ctypes.cast(target_file._as_parameter_, ctypes.c_void_p).value if target_file else None
+    ]
+    real_cache: dict[int, bool] = {}
+
+    def matches_target(file_ptr_val: int | None) -> bool:
+        if not file_ptr_val:
+            return False
+        tptr = target_box[0]
+        if tptr is not None:
+            return file_ptr_val == tptr
+        cached = real_cache.get(file_ptr_val)
+        if cached is not None:
+            return cached
+        try:
+            fname = str(cc._CXString.from_result(_CLANG_GET_FILE_NAME(file_ptr_val)) or "")
+        except Exception:  # noqa: BLE001
+            fname = ""
+        is_match = bool(fname) and (fname == fullfilename or os.path.realpath(fname) == target_real)
+        real_cache[file_ptr_val] = is_match
+        if is_match:
+            target_box[0] = file_ptr_val
+        return is_match
+
+    ast_roots: list[Any] = []
+    pp_defs: list[Any] = []
+    pp_insts: list[Any] = []
+    pp_incs: list[Any] = []
+    macro_defs: dict[str, Any] = {}
+
+    get_cursor_loc = _CLANG_GET_CURSOR_LOC
+    get_cursor_extent = _CLANG_GET_CURSOR_EXTENT
+    get_range_start = _CLANG_GET_RANGE_START
+    get_range_end = _CLANG_GET_RANGE_END
+    get_spelling_loc = _CLANG_GET_SPELLING_LOC
+    get_file_loc = _CLANG_GET_FILE_LOC
+    bisect_left = bisect.bisect_left
+
+    f_ptr = ctypes.c_void_p()
+    f_ref = ctypes.byref(f_ptr)
+    top_state = (
+        f_ref,
+        f_ptr,
+        target_box,
+        matches_target,
+        get_cursor_loc,
+        get_file_loc,
+        ast_roots,
+        pp_defs,
+        pp_insts,
+        pp_incs,
+        macro_defs,
+    )
+    _CLANG_VISIT_CHILDREN(parsed_tu.cursor, _CB_TOP_ANNOTATE, top_state)
+
+    lfsf_ptr = ctypes.c_void_p()
+    lsf_ptr = ctypes.c_void_p()
+    sf_ptr = ctypes.c_void_p()
+    ef_ptr = ctypes.c_void_p()
+    fsf_ptr = ctypes.c_void_p()
+    fef_ptr = ctypes.c_void_p()
+    lfl_buf = cc.c_uint()
+    lfc_buf = cc.c_uint()
+    lsl_buf = cc.c_uint()
+    lsc_buf = cc.c_uint()
+    sl_buf = cc.c_uint()
+    sc_buf = cc.c_uint()
+    el_buf = cc.c_uint()
+    ec_buf = cc.c_uint()
+    fsl_buf = cc.c_uint()
+    fsc_buf = cc.c_uint()
+    fel_buf = cc.c_uint()
+    fec_buf = cc.c_uint()
+
+    lfsf_ref = ctypes.byref(lfsf_ptr)
+    lsf_ref = ctypes.byref(lsf_ptr)
+    sf_ref = ctypes.byref(sf_ptr)
+    ef_ref = ctypes.byref(ef_ptr)
+    fsf_ref = ctypes.byref(fsf_ptr)
+    fef_ref = ctypes.byref(fef_ptr)
+    lfl_ref = ctypes.byref(lfl_buf)
+    lfc_ref = ctypes.byref(lfc_buf)
+    lsl_ref = ctypes.byref(lsl_buf)
+    lsc_ref = ctypes.byref(lsc_buf)
+    sl_ref = ctypes.byref(sl_buf)
+    sc_ref = ctypes.byref(sc_buf)
+    el_ref = ctypes.byref(el_buf)
+    ec_ref = ctypes.byref(ec_buf)
+    fsl_ref = ctypes.byref(fsl_buf)
+    fsc_ref = ctypes.byref(fsc_buf)
+    fel_ref = ctypes.byref(fel_buf)
+    fec_ref = ctypes.byref(fec_buf)
+
+    line_visits: dict[int, int] = {}
+    ast_state = (
+        cursors,
+        spans,
+        tok_starts,
+        n,
+        target_box,
+        matches_target,
+        line_visits,
+        get_cursor_loc,
+        get_cursor_extent,
+        get_range_start,
+        get_range_end,
+        get_spelling_loc,
+        get_file_loc,
+        bisect_left,
+        lfsf_ref,
+        lfsf_ptr,
+        lfl_ref,
+        lfl_buf,
+        lfc_ref,
+        lfc_buf,
+        lsf_ref,
+        lsf_ptr,
+        lsl_ref,
+        lsl_buf,
+        lsc_ref,
+        lsc_buf,
+        sf_ref,
+        sf_ptr,
+        sl_ref,
+        sl_buf,
+        sc_ref,
+        sc_buf,
+        ef_ref,
+        ef_ptr,
+        el_ref,
+        el_buf,
+        ec_ref,
+        ec_buf,
+        fsf_ref,
+        fsf_ptr,
+        fsl_ref,
+        fsl_buf,
+        fsc_ref,
+        fsc_buf,
+        fef_ref,
+        fef_ptr,
+        fel_ref,
+        fel_buf,
+        fec_ref,
+        fec_buf,
+    )
+
+    # Pass 1: AST cursors (preorder, bounded per source line to defeat macro blowups)
+    for root in ast_roots:
+        if _visit_ast_annotate_node(root, ast_state) == 2:
+            _CLANG_VISIT_CHILDREN(root, _CB_AST_ANNOTATE, ast_state)
+
+    # Pass 2a: Preprocessor directive lines (`#ifdef`, `#endif`, `#define`, etc.)
+    pp_dir_cursor = _CLANG_GET_NULL_CURSOR()
+    pp_dir_cursor._kind_id = _PP_KIND_DIR
+    comment_kind = AST_KIND.comment
+    ident_kind = AST_KIND.identifier
+    for idx in range(n):
+        if tok_spellings[idx] != "#":
+            continue
+        line_no = tok_starts[idx][0]
+        is_line_start = True
+        j = idx - 1
+        while j >= 0 and tok_lines[j].line_pos[1] >= line_no:
+            if tok_kinds[j] != comment_kind:
+                is_line_start = False
+                break
+            j -= 1
+        if (
+            is_line_start
+            and idx + 1 < n
+            and tok_starts[idx + 1][0] == line_no
+            and tok_spellings[idx + 1] in _CPP_DIRECTIVE_NAMES
+        ):
+            cursors[idx] = pp_dir_cursor
+            cursors[idx + 1] = pp_dir_cursor
+            if tok_spellings[idx + 1] not in ("include", "include_next", "define"):
+                k = idx + 2
+                while k < n and tok_starts[k][0] == line_no:
+                    cursors[k] = pp_dir_cursor
+                    k += 1
+
+    # Pass 2b: MACRO_DEFINITION (501) and INCLUSION_DIRECTIVE (503)
+    for c in pp_defs:
+        cext = get_cursor_extent(c)
+        get_spelling_loc(get_range_start(cext), sf_ref, sl_ref, sc_ref, None)
+        get_spelling_loc(get_range_end(cext), ef_ref, el_ref, ec_ref, None)
+        sf_val = sf_ptr.value
+        ef_val = ef_ptr.value
+        target_ptr = target_box[0]
+        if (sf_val == target_ptr and ef_val == target_ptr) or (
+            target_ptr is None and matches_target(sf_val) and matches_target(ef_val)
+        ):
+            lo = bisect_left(tok_starts, (sl_buf.value, sc_buf.value))
+            hi = bisect_left(tok_starts, (el_buf.value, ec_buf.value))
+            for idx in range(lo, hi):
+                cursors[idx] = c
+            if hi > lo:
+                def_name = c.spelling
+                body_start = lo + 1
+                params: set[str] = set()
+                if (
+                    body_start < hi
+                    and tok_spellings[body_start] == "("
+                    and tok_lines[body_start].line_pos[0] == tok_lines[lo].line_pos[1]
+                    and tok_lines[body_start].char_pos[0] == tok_lines[lo].char_pos[1]
+                ):
+                    k = body_start + 1
+                    while k < hi and tok_spellings[k] != ")":
+                        if tok_kinds[k] == ident_kind:
+                            params.add(tok_spellings[k])
+                        k += 1
+                    body_start = k + 1
+                for k in range(body_start, hi):
+                    if tok_kinds[k] == ident_kind:
+                        sp = tok_spellings[k]
+                        if sp != def_name and sp not in params and sp in macro_defs:
+                            cursors[k] = _MacroBodyRefCursor(sp, macro_defs[sp], parsed_tu)
+
+    for c in pp_incs:
+        cext = get_cursor_extent(c)
+        get_spelling_loc(get_range_start(cext), sf_ref, sl_ref, sc_ref, None)
+        get_spelling_loc(get_range_end(cext), ef_ref, el_ref, ec_ref, None)
+        sf_val = sf_ptr.value
+        ef_val = ef_ptr.value
+        target_ptr = target_box[0]
+        if (sf_val == target_ptr and ef_val == target_ptr) or (
+            target_ptr is None and matches_target(sf_val) and matches_target(ef_val)
+        ):
+            sl = sl_buf.value
+            lo = bisect_left(tok_starts, (sl, sc_buf.value))
+            hi = bisect_left(tok_starts, (el_buf.value, ec_buf.value))
+            if lo > 0 and tok_spellings[lo - 1] == "#" and tok_starts[lo - 1][0] == sl:
+                lo -= 1
+            for idx in range(lo, hi):
+                cursors[idx] = c
+
+    # Pass 2c: MACRO_INSTANTIATION (502)
+    for c in pp_insts:
+        st = get_range_start(get_cursor_extent(c))
+        get_spelling_loc(st, sf_ref, sl_ref, sc_ref, None)
+        sf_val = sf_ptr.value
+        target_ptr = target_box[0]
+        if sf_val == target_ptr or (target_ptr is None and matches_target(sf_val)):
+            get_file_loc(st, fsf_ref, fsl_ref, fsc_ref, None)
+            sl = sl_buf.value
+            sc = sc_buf.value
+            if fsf_ptr.value == sf_val and sl == fsl_buf.value and sc == fsc_buf.value:
+                pos = bisect_left(tok_starts, (sl, sc))
+                if pos < n and tok_starts[pos] == (sl, sc):
+                    cursors[pos] = c
+
+    return cursors
+
+
 class TokenStream:
     """High-speed token and cursor streaming engine backed by direct ctypes calls."""
 
@@ -351,39 +881,25 @@ class TokenStream:
     ) -> None:
         self.parsed_tu = parsed_tu
         self.fullfilename = fullfilename
-        parsed_file = cc.File.from_name(parsed_tu, fullfilename)
-        start_loc = cc.SourceLocation.from_position(parsed_tu, parsed_file, 1, 1)
+        self.count = 0
+        self.tokens_array: list[ParsedToken] = []
 
-        if file_size is None:
-            file_size = Path(fullfilename).stat().st_size
-        end_loc = cc.conf.lib.clang_getLocationForOffset(parsed_tu, parsed_file, file_size)
-
-        extent = cc.SourceRange.from_locations(start_loc, end_loc)
+        extent = _CLANG_GET_CURSOR_EXTENT(parsed_tu.cursor)
+        if _CLANG_RANGE_IS_NULL(extent):
+            return
 
         tokens_memory = ctypes.POINTER(cc.Token)()
         tokens_count = ctypes.c_uint()
-
-        cc.conf.lib.clang_tokenize(
-            parsed_tu,
+        _CLANG_TOKENIZE(
+            parsed_tu._as_parameter_,
             extent,
             ctypes.byref(tokens_memory),
             ctypes.byref(tokens_count),
         )
 
         self.count = int(tokens_count.value)
-        self.tokens_array: list[ParsedToken] = []
-
         if self.count < 1:
             return
-
-        # Pre-allocate contiguous Cursor C-array and annotate tokens in single foreign call
-        temp_cursors_array = (cc.Cursor * self.count)()
-        cc.conf.lib.clang_annotateTokens(
-            parsed_tu,
-            tokens_memory.contents,
-            self.count,
-            temp_cursors_array,
-        )
 
         # Set class-level _tu so cursors don't require per-instance dynamic dict allocation
         cc.Cursor._tu = parsed_tu
@@ -393,10 +909,7 @@ class TokenStream:
             ctypes.POINTER(cc.Token * self.count),
         ).contents
 
-        tokens_array: list[ParsedToken] = []
-        tokens_append = tokens_array.append
         rawfile_len = len(rawfile) if rawfile else 0
-
         get_extent = _CLANG_GET_EXTENT
         get_spelling_loc = _CLANG_GET_SPELLING_LOC
         token_kind_map = _CLANG_TOKEN_KIND_MAP
@@ -413,26 +926,22 @@ class TokenStream:
         loc_ptr = loc.ptr_data
         parsed_tu_ptr = parsed_tu._as_parameter_
 
+        tok_starts: list[tuple[int, int]] = []
+        tok_lines: list[Line] = []
+        tok_spellings: list[str] = []
+        tok_kinds: list[int] = []
+        starts_append = tok_starts.append
+        lines_append = tok_lines.append
+        spellings_append = tok_spellings.append
+        kinds_append = tok_kinds.append
+
         prev_s_l = -1
         prev_e_l = -1
         prev_line_pos = (0, 0)
-        prev_cursor = None
-        prev_bytes = b""
-        prev_kind = -1
         prev_raw_line = ""
         prev_line_idx = -1
 
-        for i, token in enumerate(temp_tokens_array):
-            raw_c = temp_cursors_array[i]
-            k_id = raw_c._kind_id
-            if prev_cursor is not None and k_id == prev_kind and bytes(raw_c) == prev_bytes:
-                cursor = prev_cursor
-            else:
-                cursor = raw_c
-                prev_cursor = cursor
-                prev_kind = k_id
-                prev_bytes = bytes(raw_c)
-
+        for token in temp_tokens_array:
             # Direct SourceLocation configuration (bypasses 2 C-calls + 2 struct allocs + from_param)
             ext = get_extent(parsed_tu_ptr, token)
             p0, p1 = ext.ptr_data[0], ext.ptr_data[1]
@@ -476,8 +985,36 @@ class TokenStream:
                 if "\\" in spelling_str and ("\\\n" in spelling_str or "\\\r\n" in spelling_str):
                     spelling_str = spelling_str.replace("\\\r\n", "").replace("\\\n", "")
 
-            ast_kind = token_kind_map[token.int_data[0]]
-            tokens_append(ParsedToken(l, spelling_str, ast_kind, cursor))
+            starts_append((s_line, s_col))
+            lines_append(l)
+            spellings_append(spelling_str)
+            kinds_append(token_kind_map[token.int_data[0]])
+
+        raw_cursors = _annotate_tokens_from_cursors(
+            parsed_tu,
+            fullfilename,
+            tok_starts,
+            tok_spellings,
+            tok_kinds,
+            tok_lines,
+        )
+
+        tokens_array: list[ParsedToken] = []
+        tokens_append = tokens_array.append
+        prev_cursor = None
+        prev_bytes = b""
+        prev_kind = -1
+        for i in range(self.count):
+            raw_c = raw_cursors[i]
+            k_id = raw_c._kind_id
+            if prev_cursor is not None and k_id == prev_kind and bytes(raw_c) == prev_bytes:
+                cursor = prev_cursor
+            else:
+                cursor = raw_c
+                prev_cursor = cursor
+                prev_kind = k_id
+                prev_bytes = bytes(raw_c)
+            tokens_append(ParsedToken(tok_lines[i], tok_spellings[i], tok_kinds[i], cursor))
 
         mark_calls(tokens_array)
         self.tokens_array = tokens_array

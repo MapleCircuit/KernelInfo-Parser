@@ -34,13 +34,27 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 import logging
+import os
+from pathlib import Path
 import time
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
 from core.globalstuff import SafeDataType
 from db_engine import subprocess_quiet
-from db_engine.base import estimate_column_bytes
+from db_engine.base import CAP_CONCURRENT_CONNECTIONS, estimate_column_bytes
+from table_engine.carried_cache import (
+    collect_samples_from_readers,
+    invalidate_table_cache,
+    persist_reader_segments,
+    resolve_carried_cache_root,
+    resolve_db_instance_hash,
+    segment_entry_from_meta,
+    table_cache_dir,
+    try_load_and_sync_persisted,
+    write_manifest,
+)
+from table_engine.parallel_preload import ParallelTableTask, run_parallel_preload
 from table_engine.shared_buffer import (
     estimate_packed_bytes,
     SharedTableBuilder,
@@ -65,16 +79,24 @@ class TECachedDB(TEDirectDB):
     CARRIED_TABLES = frozenset({"m_ast_hash"})
     # Reload carried tables from the database once rows committed since the snapshot exceed this share of it
     CARRY_RELOAD_RATIO = 0.5
+    # Rebuild carried segments from memory once an overlay exceeds this row count, even below CARRY_RELOAD_RATIO
+    CARRY_RELOAD_MAX_ROWS = 250_000
     # Default budget (MB) of preloaded rows held on the heap before they are packed into a shared-memory
     # segment and dropped; overridden by `parser.preload_flush_mb`. Preloading every cached table first and
     # packing afterwards needed the rows twice over (heap plus segment) at its peak.
     PRELOAD_FLUSH_MB = 512
-    # Maximum number of rows requested per preload DB page (further bounded by `preload_flush_bytes`)
-    PRELOAD_CHUNK_ROWS = 100_000
+    # Maximum number of rows requested per preload DB page (further bounded by `preload_flush_bytes` and
+    # `PRELOAD_TARGET_CHUNK_BYTES`)
+    PRELOAD_CHUNK_ROWS = 1_000_000
+    # Target packed-byte ceiling per DB preload page so large `preload_flush_mb` values avoid hundreds of tiny
+    # queries without risking a large transient heap spike while projecting raw driver rows.
+    PRELOAD_TARGET_CHUNK_BYTES = 128 * 1024 * 1024
     # Default ceiling (MB) on the size of one cached table; a table the database reports above it is not
     # preloaded and not cached at all, however `te_cached` configures it. 0 disables the ceiling.
     # Overridden by `parser.cache_max_table_mb`.
     CACHE_MAX_TABLE_MB = 0
+    # Minimum estimated table size (bytes) to spawn multi-core parallel preload workers
+    PARALLEL_PRELOAD_MIN_BYTES = 32 * 1024 * 1024
     # Tables whose committed rows leave the heap at each commit (their keys stay in _committed_pks)
     WRITE_HEAVY_TABLES = frozenset({
         "m_ast_hash", "m_blob_symbol_def", "m_ast_container", "m_bridge_tag", "m_bridge_checkpoint", "m_blob_transition",
@@ -87,6 +109,8 @@ class TECachedDB(TEDirectDB):
         hugepages: str | None = None,
         preload_flush_mb: int | None = None,
         cache_max_table_mb: int | None = None,
+        preload_workers: int | None = None,
+        carried_cache_dir: Path | str | bool | None = None,
     ) -> None:
         """Initialize Table Engine state and in-memory cache structures.
 
@@ -96,6 +120,10 @@ class TECachedDB(TEDirectDB):
                 shared-memory segment, or None for `parser.preload_flush_mb`.
             cache_max_table_mb: Ceiling (MB) on the size of one cached table, 0 for no ceiling, or
                 None for `parser.cache_max_table_mb`.
+            preload_workers: Worker processes for multi-core parallel preload of large cached tables
+                (0 or 1 disables), or None for `parser.preload_workers`.
+            carried_cache_dir: Local directory for persisted `CARRIED_TABLES` segment files, None for
+                `<cache_root>/te_carried`, or False to disable disk persistence.
         """
         super().__init__()
         self._cached_rows: dict[int, list[tuple[SafeDataType, ...]]] = {}
@@ -114,8 +142,11 @@ class TECachedDB(TEDirectDB):
         # Carried tables (CARRIED_TABLES): their snapshot reader and, per table, the rows committed since
         self._carried_reader: Any | None = None
         self._carried_overlays: dict[int, dict[Any, tuple[SafeDataType, ...]]] = {}
+        self._carried_instance_hash: str | None = None
         # Carried tables with rows staged while `update_in_mem_indexes` was off (not in their overlay yet)
         self._carried_unindexed: set[int] = set()
+        # Tables with staged rows kept only in `queued_set` (deferred `m_ast_hash` or restored unindexed rows)
+        self._deferred_unindexed: set[int] = set()
         # Rows were committed (or preloaded) since the last write-heavy eviction and heap trim of `commit_all()`
         self._upkeep_due: bool = True
         # Version-scoped tables preloaded in full from a version on: table_id -> (version column, first version).
@@ -123,6 +154,7 @@ class TECachedDB(TEDirectDB):
         self._preload_window: dict[int, tuple[int, int]] = {}
         # Cached tables the size ceiling excluded at the last start: table_id -> measured bytes
         self._oversized: dict[int, int] = {}
+        self._measured_sizes: dict[int, int] = {}
         # Cached tables whose preload failed at the last start: served from the database like oversized ones
         self._preload_failed: set[int] = set()
         try:
@@ -149,6 +181,14 @@ class TECachedDB(TEDirectDB):
             max_table_mb = self.CACHE_MAX_TABLE_MB
         # A cached table measured above this many bytes is not cached at all (0: no ceiling)
         self.cache_max_bytes: int = max_table_mb * 1024 * 1024
+        if preload_workers is None:
+            default_pw = min(4, max(1, (os.cpu_count() or 2) // 2))
+            preload_workers = parser_cfg.get("preload_workers", default_pw)
+        try:
+            self.preload_workers: int = max(0, int(preload_workers))
+        except (TypeError, ValueError):
+            self.preload_workers = min(4, max(1, (os.cpu_count() or 2) // 2))
+        self.carried_cache_dir: Path | str | bool | None = carried_cache_dir
 
     def _is_cached(self, table: Table) -> bool:
         """Check if target table is configured for in-memory caching and fits the cache size ceiling.
@@ -172,6 +212,7 @@ class TECachedDB(TEDirectDB):
         A table whose size the driver cannot report (its `table_size()` reports 0, or it raised) is cached as configured.
         """
         self._oversized = {}
+        self._measured_sizes = {}
         if not self.cache_max_bytes or self.db is None:
             return
         min_active_vid = self._get_min_active_vid()
@@ -186,6 +227,7 @@ class TECachedDB(TEDirectDB):
             except Exception as e:
                 logger.warning(f"[TECachedDB] Could not measure {table.table_name}: {e}. Caching it as configured.")
                 continue
+            self._measured_sizes[table.table_id] = size
             if size > self.cache_max_bytes:
                 self._oversized[table.table_id] = size
         if self._oversized:
@@ -242,6 +284,11 @@ class TECachedDB(TEDirectDB):
         """
         cached_cols = getattr(table, "cached_columns", None)
         if cached_cols is None or len(cached_cols) == table.length:
+            if type(row) is tuple:
+                for val in row:
+                    if isinstance(val, (bytearray, memoryview)):
+                        return tuple(bytes(v) if isinstance(v, (bytearray, memoryview)) else v for v in row)
+                return row
             return tuple(bytes(val) if isinstance(val, (bytearray, memoryview)) else val for val in row)
         return tuple(
             (bytes(row[i]) if isinstance(row[i], (bytearray, memoryview)) else row[i]) if i in cached_cols else None
@@ -370,6 +417,7 @@ class TECachedDB(TEDirectDB):
         self._nodup_complete.clear()
         self._nodup_neg.clear()
         self._col_indices.clear()
+        self._deferred_unindexed.clear()
         self._shared_buffer = None
         self._preload_window.clear()
         self._attach_carried_views()
@@ -404,17 +452,19 @@ class TECachedDB(TEDirectDB):
         return bool(carried_ids) and set(self._carried_overlays) == carried_ids and self._carried_reader is not None
 
     def _carry_reusable(self, carried_ids: set[int]) -> bool:
-        """True if every carried table has a snapshot and has not outgrown it since (see CARRY_RELOAD_RATIO)."""
+        """True if every carried table has a snapshot and has not outgrown it since (CARRY_RELOAD_RATIO / CARRY_RELOAD_MAX_ROWS)."""
         if not self._carry_rebuildable(carried_ids):
             return False
         for table_id, overlay in self._carried_overlays.items():
             snapshot_rows = self._carried_reader.tables.get(table_id, {}).get("row_count", 0)
             if len(overlay) > self.CARRY_RELOAD_RATIO * max(snapshot_rows, 1):
                 return False
+            if self.CARRY_RELOAD_MAX_ROWS > 0 and len(overlay) > self.CARRY_RELOAD_MAX_ROWS:
+                return False
         return True
 
     def _preload_chunk_rows(self, table: Table) -> int:
-        """Bounded rows fetched per preload DB page so a single chunk fits comfortably inside `preload_flush_bytes`."""
+        """Bounded rows fetched per preload DB page so a chunk stays within `preload_flush_bytes` and target page bytes."""
         cached_cols = getattr(table, "cached_columns", None)
         if cached_cols is not None and len(cached_cols) < table.length:
             cols = [table.init_columns[i] for i in cached_cols]
@@ -422,22 +472,23 @@ class TECachedDB(TEDirectDB):
             cols = table.init_columns
         est_var = sum(estimate_column_bytes(c) for c in cols)
         est_row_bytes = max(table.length * 9 + 32, table.length * 9 + 32 + est_var // 2)
-        by_budget = max(1, self.preload_flush_bytes // max(1, est_row_bytes))
+        budget = min(self.preload_flush_bytes, self.PRELOAD_TARGET_CHUNK_BYTES)
+        by_budget = max(1, budget // max(1, est_row_bytes))
         return min(self.PRELOAD_CHUNK_ROWS, by_budget)
 
     def _split_chunk_by_budget(
         self,
         col_count: int,
         chunk: list[tuple[SafeDataType, ...]],
-    ) -> Iterator[list[tuple[SafeDataType, ...]]]:
-        """Yield `chunk` whole when it fits `preload_flush_bytes`, or drain it into smaller sub-chunks."""
+    ) -> Iterator[tuple[list[tuple[SafeDataType, ...]], int]]:
+        """Yield `(sub_chunk, est_bytes)` whole when it fits `preload_flush_bytes`, or drained into smaller sub-chunks."""
         if not chunk:
             return
         chunk_bytes = estimate_packed_bytes(col_count, chunk)
         if chunk_bytes <= self.preload_flush_bytes or len(chunk) <= 1:
             holder = [chunk]
             del chunk
-            yield holder.pop()
+            yield holder.pop(), chunk_bytes
             return
         avg_row_bytes = max(1, chunk_bytes // len(chunk))
         sub_size = max(1, self.preload_flush_bytes // avg_row_bytes)
@@ -449,9 +500,10 @@ class TECachedDB(TEDirectDB):
                 if not chunk:
                     break
                 sub.append(chunk.pop())
+            sub_bytes = estimate_packed_bytes(col_count, sub)
             holder = [sub]
             del sub
-            yield holder.pop()
+            yield holder.pop(), sub_bytes
 
     def _carried_rows_in_memory(self) -> dict[int, list[tuple[SafeDataType, ...]]]:
         """Every row the carried tables currently hold: snapshot rows (minus overlay replacements), then overlay rows.
@@ -582,13 +634,12 @@ class TECachedDB(TEDirectDB):
                     self._cache_row(table, proj_row)
                 del raw_chunk
                 continue
-            for chunk in self._split_chunk_by_budget(table.length, raw_chunk):
+            for chunk, chunk_bytes in self._split_chunk_by_budget(table.length, raw_chunk):
                 if build_failed:
                     for proj_row in chunk:
                         self._cache_row(table, proj_row)
                     del chunk
                     continue
-                chunk_bytes = estimate_packed_bytes(table.length, chunk)
                 if buf and buf_bytes + chunk_bytes > self.preload_flush_bytes:
                     if not _flush_buf():
                         _fallback_to_heap()
@@ -708,6 +759,29 @@ class TECachedDB(TEDirectDB):
         self._carried_overlays = {t_id: {} for t_id in packed_ids}
         self._attach_carried_views()
 
+    def _measure_table_size(self, table: Table, min_vid: int | None) -> int:
+        """Return cached or fresh `db.table_size()` estimate in bytes (0 on unknown/error)."""
+        cached = self._measured_sizes.get(table.table_id)
+        if cached is not None:
+            return cached
+        if self.db is None:
+            return 0
+        try:
+            size = int(self.db.table_size(table, getattr(table, "cached_columns", None), min_vid) or 0)
+        except Exception:
+            size = 0
+        self._measured_sizes[table.table_id] = size
+        return size
+
+    def _index_packed_nodup_table(self, table: Table, readers: Sequence[Any]) -> None:
+        """Populate `_nodup_index[table_id]` from packed shared-memory readers of a `no_duplicate=True` table."""
+        if not table.no_duplicate:
+            return
+        t_id = table.table_id
+        for reader in readers:
+            for proj_row in reader.iter_rows(t_id):
+                self._index_nodup_row(table, proj_row)
+
     def start_new_db(self, db: Callable[[], Any] | type[Any], is_worker: bool = False) -> None:
         """Start or restart database connection and preload cached tables.
 
@@ -730,6 +804,8 @@ class TECachedDB(TEDirectDB):
                 self.db = db()
             self.queued_view = {}
             self._nodup_neg.clear()
+            self._deferred_unindexed.clear()
+            self._carried_unindexed.clear()
             self._upkeep_due = True
             for table_id, table in self.tables.items():
                 self.queued_set[table_id] = {}
@@ -754,6 +830,8 @@ class TECachedDB(TEDirectDB):
         self._drop_uncommitted_carried()
         super().start_new_db(db, is_worker=is_worker)
         self.clear_cache()
+        self._deferred_unindexed.clear()
+        self._carried_unindexed.clear()
         self.update_in_mem_indexes = True
         self._upkeep_due = True
         # Decided before anything is preloaded or carried: a table the ceiling excludes is not cached at all
@@ -789,6 +867,8 @@ class TECachedDB(TEDirectDB):
         carried_segments = SharedTableSegments()
         carried_packed_ids: list[int] = []
         carried_empty_ids: list[int] = []
+        persisted_carried_hits: set[int] = set()
+        parallel_done_ids: set[int] = set()
 
         min_active_vid = self._get_min_active_vid()
         # Rows read but not packed yet, and the shared-memory bytes they are estimated to take. A batch is
@@ -798,9 +878,155 @@ class TECachedDB(TEDirectDB):
         pending_bytes = 0
         pack_shared = self.hugepages != "off"
 
+        carried_cache_root = resolve_carried_cache_root(self.carried_cache_dir) if pack_shared else None
+        instance_hash: str | None = None
+        if carried_cache_root is not None and carried_ids and not skip_carried_load and self.db is not None:
+            instance_hash = resolve_db_instance_hash(self.db)
+            if instance_hash is not None:
+                self._carried_instance_hash = instance_hash
+
+        # 1. Fast-path: mmap persisted local segments for CARRIED_TABLES and delta-sync only new rows
+        if not skip_carried_load and carried_cache_root is not None and instance_hash is not None and self.db is not None:
+            for t_id in sorted(carried_ids):
+                table = self.tables[t_id]
+                self._ensure_table(t_id)
+                t_dir = table_cache_dir(carried_cache_root, instance_hash, table.table_name)
+                chunk_rows = self._preload_chunk_rows(table)
+                try:
+                    sync_res = try_load_and_sync_persisted(
+                        t_dir, table, self.db, chunk_rows, self.preload_flush_bytes, self.hugepages
+                    )
+                except Exception as exc:
+                    logger.warning(f"[TECachedDB] Carried cache sync failed for {table.table_name} ({exc}); reloading.")
+                    invalidate_table_cache(t_dir)
+                    sync_res = None
+                if sync_res is not None:
+                    readers_list, base_rows, delta_rows = sync_res
+                    for r in readers_list:
+                        carried_segments.add_segment(r)
+                    carried_packed_ids.append(t_id)
+                    persisted_carried_hits.add(t_id)
+                    self._record_preload_metadata(table, min_active_vid)
+                    logger.info(
+                        f"[TECachedDB] Mapped persisted {table.table_name}: {base_rows:,} cached + "
+                        f"{delta_rows:,} delta rows in {len(readers_list)} segment(s)."
+                    )
+
+        # 2. Multi-core parallel preload for cold CARRIED_TABLES and large te_cached tables
+        parallel_tasks: list[ParallelTableTask] = []
+        if (
+            pack_shared
+            and self.preload_workers > 1
+            and self.db is not None
+            and self.db.has_capability(CAP_CONCURRENT_CONNECTIONS)
+        ):
+            for table in self.tables.values():
+                t_id = table.table_id
+                if not self._is_cached(table):
+                    continue
+                is_carried = t_id in carried_ids
+                if is_carried and (skip_carried_load or t_id in persisted_carried_hits):
+                    continue
+                t_min_vid = None if is_carried else (
+                    min_active_vid if (self._is_version_scoped(table) and min_active_vid > 0) else None
+                )
+                est_bytes = self._measure_table_size(table, t_min_vid)
+                if not is_carried and est_bytes < self.PARALLEL_PRELOAD_MIN_BYTES:
+                    continue
+                bounds = self.db.preload_range_bounds(table, getattr(table, "cached_columns", None), t_min_vid)
+                if bounds is None or bounds[2] <= bounds[1]:
+                    continue
+                if is_carried and est_bytes < self.PARALLEL_PRELOAD_MIN_BYTES and (bounds[2] - bounds[1]) < 500_000:
+                    continue
+                t_dir: Path | None = None
+                if is_carried and carried_cache_root is not None and instance_hash is not None:
+                    t_dir = table_cache_dir(carried_cache_root, instance_hash, table.table_name)
+                    invalidate_table_cache(t_dir)
+                    t_dir.mkdir(parents=True, exist_ok=True)
+                parallel_tasks.append(
+                    ParallelTableTask(
+                        table=table,
+                        col_idx=bounds[0],
+                        min_val=bounds[1],
+                        max_val=bounds[2],
+                        min_vid=t_min_vid,
+                        chunk_rows=self._preload_chunk_rows(table),
+                        is_carried=is_carried,
+                        cache_dir=t_dir,
+                    )
+                )
+
+        if parallel_tasks:
+            t_par = time.perf_counter()
+            parallel_results = run_parallel_preload(self, db, parallel_tasks, self.preload_workers)
+            if parallel_results is not None:
+                for task in parallel_tasks:
+                    t_id = task.table.table_id
+                    self._ensure_table(t_id)
+                    entries = parallel_results.get(t_id, [])
+                    if task.is_carried:
+                        if entries:
+                            readers_list = [r for r, _fn, _rc, _sz in entries]
+                            for r in readers_list:
+                                carried_segments.add_segment(r)
+                            carried_packed_ids.append(t_id)
+                            if task.cache_dir is not None:
+                                seg_entries = [
+                                    segment_entry_from_meta(t_id, fname, rc, sz, getattr(r, "_pk_bounds", None))
+                                    for r, fname, rc, sz in entries
+                                    if fname is not None
+                                ]
+                                total_rows = sum(rc for _r, _fn, rc, _sz in entries)
+                                samples = collect_samples_from_readers(task.table, readers_list, task.col_idx)
+                                if seg_entries and samples:
+                                    write_manifest(
+                                        task.cache_dir,
+                                        task.table,
+                                        task.col_idx,
+                                        task.min_val,
+                                        task.max_val,
+                                        total_rows,
+                                        samples,
+                                        seg_entries,
+                                    )
+                        else:
+                            carried_empty_ids.append(t_id)
+                            if task.table.initial_insert:
+                                for row in task.table.initial_insert:
+                                    self._cache_row(task.table, self._project_row(task.table, row))
+                        self._record_preload_metadata(task.table, min_active_vid)
+                        parallel_done_ids.add(t_id)
+                    else:
+                        if entries:
+                            readers_list = [r for r, _fn, _rc, _sz in entries]
+                            for r in readers_list:
+                                segments.add_segment(r)
+                            self._attach_shared_views(segments.reader_for(t_id), t_id)
+                            self._index_packed_nodup_table(task.table, readers_list)
+                        elif task.table.initial_insert:
+                            seed_rows = [self._project_row(task.table, row) for row in task.table.initial_insert]
+                            if task.table.no_duplicate:
+                                for proj_row in seed_rows:
+                                    self._index_nodup_row(task.table, proj_row)
+                            chunk_bytes = estimate_packed_bytes(task.table.length, seed_rows)
+                            if pending and pending_bytes + chunk_bytes > self.preload_flush_bytes:
+                                self._flush_preload_batch(pending, segments, heap_fallback_tables)
+                                pending_bytes = 0
+                            pending[t_id] = seed_rows
+                            pending_bytes += chunk_bytes
+                            if pending_bytes >= self.preload_flush_bytes:
+                                self._flush_preload_batch(pending, segments, heap_fallback_tables)
+                                pending_bytes = 0
+                        self._record_preload_metadata(task.table, min_active_vid)
+                        parallel_done_ids.add(t_id)
+                logger.info(
+                    f"[TECachedDB] Parallel-preloaded {len(parallel_done_ids)} large table(s) using "
+                    f"{min(self.preload_workers, len(parallel_tasks) * 4)} workers in {time.perf_counter() - t_par:.1f}s."
+                )
+
         for table in self.tables.values():
             table_id = table.table_id
-            if skip_carried_load and table_id in carried_ids:
+            if (skip_carried_load and table_id in carried_ids) or table_id in persisted_carried_hits or table_id in parallel_done_ids:
                 continue
             self._ensure_table(table_id)
             if not (self._is_cached(table) and self.db is not None):
@@ -822,6 +1048,16 @@ class TECachedDB(TEDirectDB):
                 self._record_preload_metadata(table, min_active_vid)
                 if status is True:
                     carried_packed_ids.append(table_id)
+                    if carried_cache_root is not None and instance_hash is not None and self.db is not None:
+                        bounds = self.db.preload_range_bounds(table, getattr(table, "cached_columns", None), None)
+                        if bounds is not None:
+                            readers_list = list(carried_segments.segments_for(table_id))
+                            samples = collect_samples_from_readers(table, readers_list, bounds[0])
+                            if samples:
+                                t_dir = table_cache_dir(carried_cache_root, instance_hash, table.table_name)
+                                persist_reader_segments(
+                                    t_dir, table, readers_list, bounds[0], bounds[1], bounds[2], samples
+                                )
                 elif status is None:
                     carried_empty_ids.append(table_id)
                     if table.initial_insert:
@@ -844,7 +1080,7 @@ class TECachedDB(TEDirectDB):
                         del raw_chunk
                         continue
 
-                    for chunk in self._split_chunk_by_budget(table.length, raw_chunk):
+                    for chunk, chunk_bytes in self._split_chunk_by_budget(table.length, raw_chunk):
                         if table_id in heap_fallback_tables:
                             for proj_row in chunk:
                                 self._cache_row(table, proj_row)
@@ -853,7 +1089,6 @@ class TECachedDB(TEDirectDB):
                         if table.no_duplicate:
                             for proj_row in chunk:
                                 self._index_nodup_row(table, proj_row)
-                        chunk_bytes = estimate_packed_bytes(table.length, chunk)
                         if pending and pending_bytes + chunk_bytes > self.preload_flush_bytes:
                             self._flush_preload_batch(pending, segments, heap_fallback_tables)
                             pending_bytes = 0
@@ -947,6 +1182,8 @@ class TECachedDB(TEDirectDB):
                 how = "Reused"
             elif rebuilt_carried:
                 how = f"Rebuilt from memory in {time.perf_counter() - t_rebuild:.1f}s"
+            elif persisted_carried_hits:
+                how = "Mapped+synced"
             else:
                 how = "Loaded"
             logger.info(f"[TECachedDB] {how} carried tables (snapshot+since): {carried}")
@@ -999,11 +1236,17 @@ class TECachedDB(TEDirectDB):
         is_partial_query = cached_cols is not None and len(cached_cols) < table.length
 
         if hasattr(self.db, "select_preload_chunks"):
+            rows_normalized = bool(getattr(self.db, "_preload_rows_normalized", False))
             raw_chunks: Iterable[list[tuple[SafeDataType, ...]]] = self.db.select_preload_chunks(
                 table, cached_columns=cached_cols, min_vid=min_vid, chunk_size=chunk_size
             )
             for raw_chunk in raw_chunks:
                 if not raw_chunk:
+                    continue
+                if not is_partial_query and rows_normalized and type(raw_chunk) is list and type(raw_chunk[0]) is tuple:
+                    holder = [raw_chunk]
+                    del raw_chunk
+                    yield holder.pop()
                     continue
                 pending_raw = list(raw_chunk)
                 del raw_chunk
@@ -1136,6 +1379,25 @@ class TECachedDB(TEDirectDB):
         """
         super().start(tables, db)
 
+    def _find_in_deferred_staged(
+        self, table: Table, table_id: int, columns: tuple[SafeDataType, ...]
+    ) -> tuple[SafeDataType, ...] | None:
+        """Check `queued_set[table_id]` when deferred or unindexed staged rows were kept out of cache indices."""
+        if table_id not in self._deferred_unindexed:
+            return None
+        staged = self.queued_set.get(table_id)
+        if not staged:
+            return None
+        if table.no_duplicate:
+            q_row = self._find_in_staged_dict(table, table_id, columns, staged, check_committed_nodup=False)
+            if q_row is not None and self._match_columns(table, q_row, columns):
+                return q_row
+            return None
+        for q_row in staged.values():
+            if self._match_columns(table, q_row, columns):
+                return q_row
+        return None
+
     def get(
         self,
         table_id: int,
@@ -1166,6 +1428,16 @@ class TECachedDB(TEDirectDB):
             row = self._pk_index[table_id].get(pk)
             if row is not None and self._match_columns(table, row, columns):
                 return row
+            if table_id in self._deferred_unindexed:
+                staged = self.queued_set.get(table_id)
+                if staged:
+                    q_row = (
+                        self._find_in_staged_dict(table, table_id, columns, staged, check_committed_nodup=False)
+                        if table.no_duplicate
+                        else staged.get(pk)
+                    )
+                    if q_row is not None and self._match_columns(table, q_row, columns):
+                        return q_row
             if self._shared_buffer is not None:
                 shared_row = self._shared_buffer.get_row_by_pk(table_id, pk)
                 if shared_row is not None and self._match_columns(table, shared_row, columns):
@@ -1181,6 +1453,9 @@ class TECachedDB(TEDirectDB):
                 row = (assigned_id, *columns[1:])
                 if self._match_columns(table, row, columns):
                     return row
+            q_row = self._find_in_deferred_staged(table, table_id, columns)
+            if q_row is not None:
+                return q_row
             return None
 
         # 3. Column Index Accelerated Path
@@ -1206,6 +1481,10 @@ class TECachedDB(TEDirectDB):
                 for row in best_candidates:
                     if self._match_columns(table, row, columns):
                         return row
+
+            q_row = self._find_in_deferred_staged(table, table_id, columns)
+            if q_row is not None:
+                return q_row
 
             # If not matched in staged index, check shared buffer if table is preloaded
             if self._shared_buffer is not None and self._shared_buffer.contains_table(table_id):
@@ -1261,6 +1540,10 @@ class TECachedDB(TEDirectDB):
                 shared_row = self._shared_buffer.scan_matching(table_id, columns)
                 if shared_row is not None:
                     return shared_row
+
+        q_row = self._find_in_deferred_staged(table, table_id, columns)
+        if q_row is not None:
+            return q_row
 
         if self._is_version_scoped(table) and self.db is not None:
             return self._select_with_pending(table_id, columns)
@@ -1478,9 +1761,15 @@ class TECachedDB(TEDirectDB):
             if existing_row is not None:
                 raise ValueError(f"Duplicate primary key '{pk}' in table '{table.table_name}'")
 
-        proj_row = self._project_row(table, columns)
         self.queued_set[table_id][pk] = columns
         self._index_staged_row(table_id, columns)
+        if self._is_deferred(table_id):
+            # Deferred `m_ast_hash` stays only in `queued_set` until `defer_ast_hash` is cleared, avoiding double storage
+            self._deferred_unindexed.add(table_id)
+            if table_id in self._carried_overlays:
+                self._carried_unindexed.add(table_id)
+            return columns
+        proj_row = self._project_row(table, columns)
         if table_id in self._carried_overlays:
             # Only primary-key lookups reach a carried table: its overlay (the PK view's local layer) is all it needs
             self._pk_index[table_id][pk] = proj_row
@@ -1548,6 +1837,7 @@ class TECachedDB(TEDirectDB):
         batch = super()._take_staged(table_ids)
         if batch is not None:
             self._upkeep_due = True
+            self._deferred_unindexed.difference_update(batch.staged)
             for t_id in batch.staged:
                 self._nodup_neg.pop(t_id, None)
             unindexed = self._carried_unindexed.intersection(batch.staged)
@@ -1705,6 +1995,12 @@ class TECachedDB(TEDirectDB):
         if any(t_id in self._carried_overlays for t_id in batch.restored):
             # The database may hold part of these rows: the carried snapshot can no longer be trusted
             self._detach_carried()
+        for t_id in batch.restored:
+            if self.queued_set.get(t_id) and (
+                (t_id not in self._carried_overlays and not self.update_in_mem_indexes)
+                or self._is_deferred(t_id)
+            ):
+                self._deferred_unindexed.add(t_id)
         if not self.update_in_mem_indexes:
             return
         for table, ins_payload, _upd in batch.tables_data:
@@ -1730,6 +2026,10 @@ class TECachedDB(TEDirectDB):
         """Forget the carried tables' snapshot and overlays (rows were deleted outside the TableEngine,
         e.g. an interrupted version rolled back); the next start reloads them from the database."""
         self._detach_carried()
+        root = resolve_carried_cache_root(self.carried_cache_dir)
+        if root is not None and self._carried_instance_hash:
+            for tbl_name in self.CARRIED_TABLES:
+                invalidate_table_cache(table_cache_dir(root, self._carried_instance_hash, tbl_name))
 
     def close(self) -> None:
         """Safely clean up in-memory cache structures and close DB connection (carried tables are kept)."""

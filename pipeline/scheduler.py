@@ -15,7 +15,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 from core import ingest_state
-from core.distributed import TASK_TYPE_PREPARSE
+from core.distributed import DEFAULT_LEASE_TTL, PARSE_TASK_TYPES, ROLE_WORKER, TASK_TYPE_PREPARSE
 from core.DBLayout import TABLES
 from core.GreatProcessor import GreatProcessor
 from core.TableHandling import ChangeSet, is_data_unsafe
@@ -23,12 +23,14 @@ from db_engine.errors import DeadlockError
 from db_engine.spec import AnyOf, Join, ge, gt, lt, ne
 from pipeline.changesets import execute_and_purge, extract_tags_and_evacuate_cs
 from pipeline.state import logger
-from pipeline.worker_stage import _commit_all_with_retry
+from pipeline.worker_stage import _commit_all_with_retry, _committable_staged_rows
 
 
 
 
 _CHUNK_COMMIT_ROW_CAP = 500_000
+_CHUNK_RECLAIM_MIN_INTERVAL_S = 60.0
+_CHUNK_RECLAIM_MIN_COMMITS = 4
 
 
 class DependencyScheduler:
@@ -48,6 +50,9 @@ class DependencyScheduler:
         self.completed: set[str] = set()
         self.executed_count = 0
         self.chunk_commit_interval = chunk_commit_interval if chunk_commit_interval > 0 else 1000
+        self._chunk_commit_count = 0
+        self._last_reclaim_commit = 0
+        self._last_reclaim_time = time.monotonic()
         # In-flight file -> ChangeSets to run again once it completes
         self.waiters: defaultdict[str, set[str]] = defaultdict(set)
         # Header ChangeSets held until every in-flight file they reference has completed
@@ -77,8 +82,7 @@ class DependencyScheduler:
         self.gp.ChangeSet_Dict[path] = cs_obj
 
     def _maybe_chunk_commit(self) -> None:
-        raw_staged = getattr(G.TE, "staged_rows", 0)
-        staged_rows = raw_staged if isinstance(raw_staged, int) else 0
+        staged_rows = _committable_staged_rows(G.TE)
         row_cap_hit = staged_rows >= _CHUNK_COMMIT_ROW_CAP
         count_hit = self.executed_count % self.chunk_commit_interval == 0
         if not row_cap_hit and not count_hit:
@@ -89,7 +93,15 @@ class DependencyScheduler:
             if not row_cap_hit and self.executed_count % (2 * self.chunk_commit_interval) != 0:
                 return
         _commit_all_with_retry("Chunk")
-        reclaim_system_memory()
+        self._chunk_commit_count += 1
+        now = time.monotonic()
+        if G.LOW_MEMORY_MODE or (
+            (self._chunk_commit_count - self._last_reclaim_commit) >= _CHUNK_RECLAIM_MIN_COMMITS
+            and (now - self._last_reclaim_time) >= _CHUNK_RECLAIM_MIN_INTERVAL_S
+        ):
+            reclaim_system_memory()
+            self._last_reclaim_commit = self._chunk_commit_count
+            self._last_reclaim_time = now
 
     def _execute(self, path: str, cs_obj: ChangeSet, defer: bool) -> bool:
         """Execute a ChangeSet: on success evacuate it and wake its waiters, otherwise park it."""
@@ -877,3 +889,88 @@ class DistributedTaskScheduler:
                 task_types=self.task_types,
                 repo_name=self.repo_name,
             )
+
+
+def claim_master_with_fallback(
+    db: Any,
+    master_scheduler: DistributedTaskScheduler,
+    fallback_version_schedulers: Sequence[DistributedTaskScheduler],
+    fallback_preparse_schedulers: Sequence[DistributedTaskScheduler] = (),
+    *,
+    preferred_track: str | None = None,
+    now: int | None = None,
+) -> tuple[dict[str, Any] | None, DistributedTaskScheduler | None, bool]:
+    """Claim a ready master-reserved task first; otherwise fall back to worker-eligible parse schedulers.
+
+    Version fallback schedulers are polled (with `preferred_track` locality) before pre-parse fallback
+    schedulers so lower-priority `preparse` work never pre-empts pending version tasks on another track.
+    Returns `(task, claiming_scheduler, is_reserved)`.
+    """
+    task = master_scheduler.claim_next(db, now=now)
+    if task is not None:
+        return task, master_scheduler, True
+    for sched in fallback_version_schedulers:
+        task = sched.claim_next(db, preferred_track=preferred_track, now=now)
+        if task is not None:
+            return task, sched, False
+    for sched in fallback_preparse_schedulers:
+        task = sched.claim_next(db, now=now)
+        if task is not None:
+            return task, sched, False
+    return None, None, False
+
+
+def are_parse_tasks_drained(
+    db: Any,
+    schedulers: Sequence[DistributedTaskScheduler],
+    *,
+    worker_timeout: int = DEFAULT_LEASE_TTL,
+    parse_task_types: Sequence[str] = PARSE_TASK_TYPES,
+    now: int | None = None,
+) -> bool:
+    """True when all reserved and fallback parse work across `schedulers` is finished or idle.
+
+    Returns `False` while any parse task is actively `claimed`, claimable (or retry-delayed) for this
+    node, or `pending` while an active worker node could claim it.
+    """
+    if db is None or not schedulers:
+        return True
+    ts = int(time.time()) if now is None else int(now)
+    cutoff = ts - max(1, int(worker_timeout))
+    task_type_list = list(parse_task_types)
+    by_net: dict[int, list[DistributedTaskScheduler]] = defaultdict(list)
+    for sched in schedulers:
+        by_net[sched.network_id].append(sched)
+
+    for net_id, net_scheds in by_net.items():
+        if db.row_exists(
+            "distributed_tasks",
+            {"network_id": net_id, "status": "claimed", "task_type": task_type_list},
+        ):
+            return False
+        for sched in net_scheds:
+            if db.has_claimable_distributed_task(
+                sched.network_id,
+                sched.node_id,
+                min_priority=sched.min_priority,
+                max_priority=sched.max_priority,
+                task_types=sched.task_types,
+                repo_name=sched.repo_name,
+                include_delayed=True,
+            ):
+                return False
+        if db.row_exists(
+            "distributed_tasks",
+            {"network_id": net_id, "status": "pending", "task_type": task_type_list},
+        ):
+            if db.row_exists(
+                "distributed_tasks",
+                {"network_id": net_id, "status": "pending", "task_type": task_type_list, "available_ts": gt(ts)},
+            ):
+                return False
+            if db.row_exists(
+                "m_parse_node",
+                {"network_id": net_id, "role": ROLE_WORKER, "heartbeat_at": ge(cutoff)},
+            ):
+                return False
+    return True

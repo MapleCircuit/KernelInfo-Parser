@@ -2202,6 +2202,133 @@ class TestMariaDBSelectPreloadChunks(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(db_empty.select_preload_chunks(t_nopk, chunk_size=0))
 
+    def test_covering_int_range_scan_for_binary_pk_with_live_index(self) -> None:
+        from core.DBLayout import m_ast_hash
+
+        db = MariaDB.__new__(MariaDB)
+        db.cnx = object()
+        one_calls: list[tuple[str, tuple]] = []
+        all_calls: list[tuple[str, tuple]] = []
+        # Sequence of _fetch_all responses:
+        # 1) range [0..1]: 3 rows (> chunk_size=2 -> sub-sliced, step shrinks to 1)
+        # 2) range [2..2]: 0 rows -> gap jump to 8
+        # 3) range [8..8]: 1 row
+        # 4) range [9..9]: 0 rows -> gap jump to 10 (MAX)
+        # 5) range [10..10]: 1 row
+        all_responses = iter([
+            [(bytearray(b"\x01" * 16), 0), (b"\x02" * 16, 1), (b"\x03" * 16, 1)],
+            [],
+            [(b"\x08" * 16, 8)],
+            [],
+            [(b"\x0a" * 16, 10)],
+        ])
+        one_responses = iter([(1,), (0,), (10,), (8,), (10,)])
+
+        def fake_fetch_one(sql: str, params: Any = ()) -> Any:
+            one_calls.append((sql, tuple(params)))
+            return next(one_responses, None)
+
+        def fake_fetch_all(sql: str, params: Any = ()) -> list[Any]:
+            all_calls.append((sql, tuple(params)))
+            return next(all_responses, [])
+
+        db._fetch_one = fake_fetch_one
+        db._fetch_all = fake_fetch_all
+
+        chunks = list(db.select_preload_chunks(m_ast_hash, chunk_size=2))
+        self.assertEqual(
+            chunks,
+            [
+                [(b"\x01" * 16, 0), (b"\x02" * 16, 1)],
+                [(b"\x03" * 16, 1)],
+                [(b"\x08" * 16, 8)],
+                [(b"\x0a" * 16, 10)],
+            ],
+        )
+        # Confirmed no ORDER BY in any range scan query
+        self.assertTrue(all("ORDER BY" not in sql for sql, _ in all_calls))
+        self.assertEqual(all_calls[0][1], (0, 1))
+        self.assertEqual(all_calls[1][1], (2, 2))
+        self.assertEqual(all_calls[2][1], (8, 8))
+        self.assertEqual(all_calls[3][1], (9, 9))
+        self.assertEqual(all_calls[4][1], (10, 10))
+
+        # When information_schema reports no index on ast_id, falls back to PK keyset pagination
+        db_noidx = MariaDB.__new__(MariaDB)
+        db_noidx.cnx = object()
+        fallback_calls: list[tuple[str, tuple]] = []
+        db_noidx._fetch_one = lambda sql, params=(): None
+        fb_pages = iter([[(b"\x01" * 16, 1), (b"\x02" * 16, 2)], []])
+
+        def fb_fetch_all(sql: str, params: Any = ()) -> list[Any]:
+            fallback_calls.append((sql, tuple(params)))
+            return next(fb_pages, [])
+
+        db_noidx._fetch_all = fb_fetch_all
+        self.assertEqual(
+            list(db_noidx.select_preload_chunks(m_ast_hash, chunk_size=2)),
+            [[(b"\x01" * 16, 1), (b"\x02" * 16, 2)]],
+        )
+        self.assertIn("ORDER BY `hash` ASC", fallback_calls[0][0])
+
+    def test_covering_int_range_scan_slices_omitted_scan_col(self) -> None:
+        from core.DBLayout import m_ast_hash
+
+        db = MariaDB.__new__(MariaDB)
+        db.cnx = object()
+        one_responses = iter([(1,), (1,), (2,)])
+        all_calls: list[tuple[str, tuple]] = []
+        all_responses = iter([[(b"\xaa" * 16, 1), (b"\xbb" * 16, 2)]])
+        db._fetch_one = lambda sql, params=(): next(one_responses, None)
+
+        def fake_fetch_all(sql: str, params: Any = ()) -> list[Any]:
+            all_calls.append((sql, tuple(params)))
+            return next(all_responses, [])
+
+        db._fetch_all = fake_fetch_all
+        chunks = list(db.select_preload_chunks(m_ast_hash, cached_columns=(0,), chunk_size=5))
+        self.assertEqual(chunks, [[(b"\xaa" * 16,), (b"\xbb" * 16,)]])
+        self.assertIn("SELECT * FROM `m_ast_hash` WHERE `ast_id` >= %s AND `ast_id` <= %s", all_calls[0][0])
+
+    def test_preload_range_bounds_and_select_preload_range(self) -> None:
+        from core.DBLayout import m_ast_hash, m_file_name
+
+        # 1) Single-INT PK bounds & bounded keyset slice
+        db = MariaDB.__new__(MariaDB)
+        db.cnx = object()
+        one_iter = iter([(10,), (25,)])
+        all_calls: list[tuple[str, tuple]] = []
+        pages = iter([[(10, "a.c"), (15, "b.c")], [(20, "c.c")]])
+        db._fetch_one = lambda sql, params=(): next(one_iter, None)
+
+        def fake_all(sql: str, params: Any = ()) -> list[Any]:
+            all_calls.append((sql, tuple(params)))
+            return next(pages, [])
+
+        db._fetch_all = fake_all
+        self.assertEqual(db.preload_range_bounds(m_file_name), (0, 10, 25))
+        chunks = list(db.select_preload_range(m_file_name, 0, 10, 20, chunk_size=2))
+        self.assertEqual(chunks, [[(10, "a.c"), (15, "b.c")], [(20, "c.c")]])
+        self.assertEqual(all_calls[0][1], (10, 20, 2))
+        self.assertEqual(all_calls[1][1], (15, 20, 2))
+
+        # 2) Covering secondary integer column (m_ast_hash.ast_id)
+        db_h = MariaDB.__new__(MariaDB)
+        db_h.cnx = object()
+        h_one = iter([(1,), (100,), (200,)])
+        h_calls: list[tuple[str, tuple]] = []
+        db_h._fetch_one = lambda sql, params=(): next(h_one, None)
+
+        def fake_h_all(sql: str, params: Any = ()) -> list[Any]:
+            h_calls.append((sql, tuple(params)))
+            return [(b"\x01" * 16, 150)] if len(h_calls) == 1 else []
+
+        db_h._fetch_all = fake_h_all
+        self.assertEqual(db_h.preload_range_bounds(m_ast_hash), (1, 100, 200))
+        h_chunks = list(db_h.select_preload_range(m_ast_hash, 1, 100, 200, chunk_size=500))
+        self.assertEqual(h_chunks, [[(b"\x01" * 16, 150)]])
+        self.assertNotIn("ORDER BY", h_calls[0][0])
+
 
 _generate_engine_test_classes()
 

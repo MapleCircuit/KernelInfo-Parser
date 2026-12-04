@@ -520,6 +520,7 @@ def discover_local_repo_capabilities(
     include_pre_releases: bool = True,
     supports_preparse: bool = True,
     allowed_tracks: Sequence[str] | None = None,
+    branch_filter: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Inspect all local repository tags and branches to produce `distributed_worker_capabilities` rows."""
     _ = network_id
@@ -529,7 +530,11 @@ def discover_local_repo_capabilities(
 
     with git_repo_lock(repo, exclusive=False):
         tags = _discover_version_tags(repo, include_pre_releases=include_pre_releases, all_local=True)
-        branches = find_repository_branches(repo)
+        branches = (
+            find_repository_branches(repo, branch_filter=branch_filter)
+            if branch_filter is not None
+            else find_repository_branches(repo)
+        )
 
     buckets: dict[str, list[tuple[str, int]]] = {}
     ranges = release_order.release_ranges(tags)

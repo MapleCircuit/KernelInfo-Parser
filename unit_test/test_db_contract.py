@@ -406,6 +406,36 @@ class ContractMixin(_BackendCase):
         self.assertEqual(h_flat, sorted(hash_rows))
         self.assertTrue(all(isinstance(r[0], bytes) for r in h_flat))
 
+    def test_preload_range_bounds_and_select_preload_range(self) -> None:
+        needed = (D.m_ast, D.m_ast_hash)
+        existing = self.db.existing_tables([t.table_name for t in needed])
+        missing = tuple(t for t in needed if t.table_name not in existing)
+        if missing:
+            self.db.create_table(missing)
+
+        fn_rows = tuple((i, f"range/file_{i:02d}.c") for i in range(1, 10))
+        self.db.insert(D.m_file_name, fn_rows)
+        bounds = self.db.preload_range_bounds(D.m_file_name)
+        self.assertIsNotNone(bounds)
+        col_idx, lo, hi = bounds
+        self.assertEqual(col_idx, 0)
+        mid = (lo + hi) // 2
+        left = [r for c in self.db.select_preload_range(D.m_file_name, col_idx, lo, mid, chunk_size=2) for r in c]
+        right = [r for c in self.db.select_preload_range(D.m_file_name, col_idx, mid + 1, hi, chunk_size=2) for r in c]
+        self.assertEqual(left + right, sorted(self.db.select_preload(D.m_file_name)))
+        self.assertEqual(list(self.db.select_preload_range(D.m_file_name, col_idx, hi + 1, hi)), [])
+
+        # Composite PK with min_vid filtering
+        self.db.insert(D.m_file_blob, tuple((b, bytes([b]) * 20, 1) for b in range(200, 204)))
+        self.db.insert(D.m_bridge_checkpoint, ((1, 1, 200), (5, 1, 201), (6, 2, 202), (7, 3, 203)))
+        cp_bounds = self.db.preload_range_bounds(D.m_bridge_checkpoint, min_vid=5)
+        self.assertEqual(cp_bounds, (0, 5, 7))
+        cp_rows = [r for c in self.db.select_preload_range(D.m_bridge_checkpoint, 0, 5, 7, min_vid=5, chunk_size=2) for r in c]
+        self.assertEqual(sorted(cp_rows), [(5, 1, 201), (6, 2, 202), (7, 3, 203)])
+
+        with self.assertRaises(ValueError):
+            list(self.db.select_preload_range(D.m_file_name, 0, 1, 2, chunk_size=0))
+
     def test_table_api_view_select_multiple(self) -> None:
         self.db.insert(D.m_file_name, ((1, "f"),))
         self.db.insert(D.m_file_blob, ((1, b"\x02" * 20, 1),))

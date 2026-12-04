@@ -1391,10 +1391,8 @@ struct task_struct {
             self.assertTrue(any("rcu_read_lock_nesting" in t for t in struct_tags))
         finally:
             if G.TE:
-                try:
+                with contextlib.suppress(Exception):
                     G.TE.close()
-                except Exception:
-                    pass
             MockDB.store.clear()
             if temp_dir and os.path.exists(temp_dir):
                 shutil.rmtree(temp_dir, ignore_errors=True)
@@ -1483,10 +1481,8 @@ struct task_struct {
             self.assertEqual(initdata_member_names, ["hostname", "address", "addrlen", "protocol", "nfs_version", "noresvport"])
         finally:
             if G.TE:
-                try:
+                with contextlib.suppress(Exception):
                     G.TE.close()
-                except Exception:
-                    pass
             MockDB.store.clear()
             if temp_dir and os.path.exists(temp_dir):
                 shutil.rmtree(temp_dir, ignore_errors=True)
@@ -1556,10 +1552,8 @@ struct custom_data {
             self.assertEqual(names, ["size", "flags", "offset", "status"])
         finally:
             if G.TE:
-                try:
+                with contextlib.suppress(Exception):
                     G.TE.close()
-                except Exception:
-                    pass
             MockDB.store.clear()
             if temp_dir and os.path.exists(temp_dir):
                 shutil.rmtree(temp_dir, ignore_errors=True)
@@ -1643,10 +1637,8 @@ struct nlmsvc_binding {
             self.assertIsNotNone(be32_usage, "__be32 TypeUsage not found in m_symbol_ref")
         finally:
             if G.TE:
-                try:
+                with contextlib.suppress(Exception):
                     G.TE.close()
-                except Exception:
-                    pass
             MockDB.store.clear()
             if temp_dir and os.path.exists(temp_dir):
                 shutil.rmtree(temp_dir, ignore_errors=True)
@@ -1738,10 +1730,8 @@ struct nlmsvc_binding {
             self.assertEqual(nlmsvc_ops_containers[1][2], ASTT.C_pointer)
         finally:
             if G.TE:
-                try:
+                with contextlib.suppress(Exception):
                     G.TE.close()
-                except Exception:
-                    pass
             MockDB.store.clear()
             if temp_dir and os.path.exists(temp_dir):
                 shutil.rmtree(temp_dir, ignore_errors=True)
@@ -1845,10 +1835,8 @@ struct nlmsvc_binding {
             self.assertEqual(ast_depth_map.get(nlm_host_ast_id), 2)
         finally:
             if G.TE:
-                try:
+                with contextlib.suppress(Exception):
                     G.TE.close()
-                except Exception:
-                    pass
             MockDB.store.clear()
             if temp_dir and os.path.exists(temp_dir):
                 shutil.rmtree(temp_dir, ignore_errors=True)
@@ -1943,10 +1931,8 @@ struct nlmsvc_binding {
             self.assertEqual(ast_depth_map.get(param_init_id), 1)
         finally:
             if G.TE:
-                try:
+                with contextlib.suppress(Exception):
                     G.TE.close()
-                except Exception:
-                    pass
             MockDB.store.clear()
             if temp_dir and os.path.exists(temp_dir):
                 shutil.rmtree(temp_dir, ignore_errors=True)
@@ -2000,10 +1986,8 @@ struct nlmsvc_binding {
             self.assertNotIn("struct nlm_host *host", tags_code)
         finally:
             if G.TE:
-                try:
+                with contextlib.suppress(Exception):
                     G.TE.close()
-                except Exception:
-                    pass
             MockDB.store.clear()
             if temp_dir and os.path.exists(temp_dir):
                 shutil.rmtree(temp_dir, ignore_errors=True)
@@ -2134,10 +2118,8 @@ struct nlmsvc_binding {
                 self.assertIn(s_tag_id, v1_tags, f"Source tag {s_tag_id} should have been from v1")
         finally:
             if G.TE:
-                try:
+                with contextlib.suppress(Exception):
                     G.TE.close()
-                except Exception:
-                    pass
             MockDB.store.clear()
             if mf:
                 mf.clear_all_version()
@@ -2252,10 +2234,8 @@ struct config_dynamic {
             self.assertIn(v1_dynamic_id, moved_s_ids, "config_dynamic struct must be moved")
         finally:
             if G.TE:
-                try:
+                with contextlib.suppress(Exception):
                     G.TE.close()
-                except Exception:
-                    pass
             MockDB.store.clear()
             if mf:
                 mf.clear_all_version()
@@ -2866,10 +2846,8 @@ const struct xattr_handler btrfs_xattr_acl_access_handler = {
             if temp_dir and os.path.exists(temp_dir):
                 shutil.rmtree(temp_dir, ignore_errors=True)
             if G.TE:
-                try:
+                with contextlib.suppress(Exception):
                     G.TE.close()
-                except Exception:
-                    pass
 
     def test_include_target_path_normalization(self) -> None:
         """Verify CPPro_include normalizes included file paths to clean relative repo paths without /dev/shm/code-parser."""
@@ -2927,10 +2905,8 @@ const struct xattr_handler btrfs_xattr_acl_access_handler = {
             if temp_dir and os.path.exists(temp_dir):
                 shutil.rmtree(temp_dir, ignore_errors=True)
             if G.TE:
-                try:
+                with contextlib.suppress(Exception):
                     G.TE.close()
-                except Exception:
-                    pass
 
     def test_enum_constant_definition_staging(self) -> None:
         """Verify that named and anonymous enum constants are staged into m_symbol_def with type C_enumequal."""
@@ -4848,6 +4824,228 @@ class TestInitializerDesignators(unittest.TestCase):
         )
         self.assertIn([("[FOO]", int(ASTT.C_MemberRefExpr)), ("1", int(ASTT.C_DeclRefExpr)),
                        ("[BAR]", int(ASTT.C_MemberRefExpr)), ("2", int(ASTT.C_DeclRefExpr))], list(lists.values()))
+
+
+class TestCASTStallProtection(unittest.TestCase):
+    """Regression coverage for nested minmax macro blowups and adaptive PP fallback."""
+
+    def tearDown(self) -> None:
+        MockDB.store.clear()
+
+    def test_nested_minmax_macro_blowup_completes_fast(self) -> None:
+        """Deeply nested min3/min statement-expression macros parse fast with full C AST (no raw_ast)."""
+        import clang.cindex as cc
+
+        code = (
+            "#define __min(t1, t2, min1, min2, x, y) ({ "
+            "t1 min1 = (x); t2 min2 = (y); (void)(&min1 == &min2); min1 < min2 ? min1 : min2; })\n"
+            "#define min(x, y) __min(typeof(x), typeof(y), __u1, __u2, x, y)\n"
+            "#define min3(x, y, z) min((typeof(x))min(x, y), z)\n"
+            "static unsigned long helper_fn(unsigned long v) { return v + 1; }\n"
+            "unsigned long xen_like_setup(unsigned long max_pfn, unsigned long cap, unsigned long pages) {\n"
+            "    unsigned long extra;\n"
+            "    extra = min3(4 * min(max_pfn, cap), pages + min(max_pfn, cap), "
+            "min3(max_pfn, cap, min(pages, cap)));\n"
+            "    return helper_fn(extra);\n"
+            "}\n"
+            "unsigned long after_fn(unsigned long x) { return helper_fn(x); }\n"
+        )
+        t0 = time.perf_counter()
+        with mock.patch.object(cc.conf.lib, "clang_annotateTokens", side_effect=AssertionError("must not be called")), \
+                mock.patch.object(cc.SourceLocation, "from_position", side_effect=AssertionError("must not be called")):
+            parse_snippet(code, "arch/x86/xen/setup_like.c")
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 10.0)
+
+        ast = MockDB.store.get(m_ast.table_name, {})
+        fn_names = {row[1] for row in ast.values() if row[2] == ASTT.C_functionprotodecl}
+        self.assertIn("helper_fn", fn_names)
+        self.assertIn("xen_like_setup", fn_names)
+        self.assertIn("after_fn", fn_names)
+        refs = _symbol_store("m_symbol_ref")
+        ref_names = {ast[r[3]][1] for r in refs.values() if r[3] in ast}
+        self.assertIn("helper_fn", ref_names)
+
+    def test_adaptive_no_pp_fallback_on_pp_blowup(self) -> None:
+        """Slow-parse PP blowup re-parses without PARSE_DETAILED_PROCESSING_RECORD and keeps C AST + includes."""
+        from parser import compile_env
+        from parser.c_ast import c_ast
+
+        temp_dir = None
+        saved_db, saved_te = G.DB, G.TE
+        saved_pf, saved_pd = G.CURRENT_PARSING_FILE, G.CURRENT_PARSING_DIR
+        try:
+            MockDB.store.clear()
+            G.DB = MockDB
+            G.TE = get_table_engine("cached")()
+            gp = GreatProcessor()
+            init_db_layout(gp)
+            G.TE.start(gp.Table_Array, G.DB)
+
+            mf = MasterFile()
+            temp_dir = mf.create_temp_dir()
+            mf.version_dict["v3.0"] = temp_dir
+            G.MF = mf
+            gp.Version_Name = "v3.0"
+            gp.VID = 1
+
+            hdr = os.path.join(temp_dir, "drivers", "sample_hdr.h")
+            os.makedirs(os.path.dirname(hdr), exist_ok=True)
+            with open(hdr, "w", encoding="latin-1") as f:
+                f.write("#define SAMPLE_CONST 7\n")
+
+            src_rel = "drivers/sample_pp.c"
+            src_full = os.path.join(temp_dir, src_rel)
+            with open(src_full, "w", encoding="latin-1") as f:
+                f.write(
+                    '#include "sample_hdr.h"\n'
+                    "#define ADD_ONE(x) ((x) + 1)\n"
+                    "int compute_val(int v) { return ADD_ONE(v) + SAMPLE_CONST; }\n"
+                )
+
+            cs = ChangeSet(f"A\t{src_rel}")
+            cs.current_vid = 1
+            cs.gp = gp
+            cs.mf = mf
+            G.CURRENT_PARSING_FILE = src_rel
+            default_processing(cs, gp)
+
+            with mock.patch.object(c_ast, "_SLOW_PARSE_THRESHOLD_S", 0.0), \
+                    mock.patch.object(c_ast, "_SLOW_PARSE_PP_THRESHOLD", 1), \
+                    self.assertLogs(c_ast.logger, level="WARNING") as logs:
+                cs.parse()
+            self.assertTrue(any("Adaptive C parse fallback triggered" in m for m in logs.output))
+            self.assertIn(1, cs.resolved_includes_by_line)
+            self.assertEqual(cs.resolved_includes_by_line[1], "drivers/sample_hdr.h")
+            self.assertTrue(cs.execute())
+            G.TE.commit_all()
+
+            ast = MockDB.store.get(m_ast.table_name, {})
+            fn_names = {row[1] for row in ast.values() if row[2] == ASTT.C_functionprotodecl}
+            self.assertIn("compute_val", fn_names)
+
+            # Normal thresholds must not trigger fallback on the same file.
+            MockDB.store.clear()
+            G.TE.close()
+            G.TE = get_table_engine("cached")()
+            G.TE.start(gp.Table_Array, G.DB)
+            cs2 = ChangeSet(f"A\t{src_rel}")
+            cs2.current_vid = 1
+            cs2.gp = gp
+            cs2.mf = mf
+            default_processing(cs2, gp)
+            with mock.patch.object(c_ast.logger, "warning") as warn_mock:
+                cs2.parse()
+            self.assertFalse(
+                any("Adaptive C parse fallback triggered" in str(call) for call in warn_mock.call_args_list)
+            )
+        finally:
+            compile_env.set_active(None)
+            G.CURRENT_PARSING_FILE, G.CURRENT_PARSING_DIR = saved_pf, saved_pd
+            if G.TE:
+                with contextlib.suppress(Exception):
+                    G.TE.close()
+            G.DB, G.TE = saved_db, saved_te
+            MockDB.store.clear()
+            if temp_dir and os.path.exists(temp_dir):
+                shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+class TestMacroBodyRefCursor(unittest.TestCase):
+    """Regression coverage for `_MacroBodyRefCursor` libclang-compatible interface and macro-body references."""
+
+    def tearDown(self) -> None:
+        MockDB.store.clear()
+
+    def test_known_macro_func_in_define_after_unclosed_invocation(self) -> None:
+        """Outer `#define` referencing `DEFINE_EVENT` (including after unclosed parens) parses without AttributeError."""
+        code = (
+            "#undef DEFINE_EVENT\n"
+            "#define DEFINE_EVENT(template, call, proto, args) \\\n"
+            "    __DEFINE_EVENT(template, call, PARAMS(proto), PARAMS(args), 0)\n"
+            "#undef DEFINE_EVENT_PRINT\n"
+            "#define DEFINE_EVENT_PRINT(template, name, proto, args, print) \\\n"
+            "    DEFINE_EVENT(template, name, PARAMS(proto), PARAMS(args))\n"
+            "UNCLOSED_CALL(sched_switch, prev\n"
+            "#define DEFINE_EVENT_WRAPPED(template, name, proto, args) \\\n"
+            "    DEFINE_EVENT(template, name, proto, args)\n"
+        )
+        refs, defs = parse_snippet(code, "include/trace/bpf_probe_like.h")
+        def_names = {name for _line, name, _typ, _link in defs}
+        self.assertIn("DEFINE_EVENT", def_names)
+        self.assertIn("DEFINE_EVENT_PRINT", def_names)
+        ref_items = {(line, col, role, name) for line, col, role, name, _typ in refs}
+        self.assertIn((6, 5, "MacroBodyRef", "DEFINE_EVENT"), ref_items)
+        self.assertIn((9, 5, "MacroExpansion", "DEFINE_EVENT"), ref_items)
+
+    def test_define_inside_function_body_referencing_function_like_macro(self) -> None:
+        """`#define` inside a function body referencing an earlier function-like macro parses without AttributeError."""
+        code = (
+            "#define TEST_SAME_TYPE(t1, t2) ((void)(sizeof(t1) + sizeof(t2)))\n"
+            "static void overflow_test_func(void)\n"
+            "{\n"
+            "#define TEST_TYPE_SETS(t1, t2) do { \\\n"
+            "    TEST_SAME_TYPE(t1, t2); \\\n"
+            "} while (0)\n"
+            "    TEST_TYPE_SETS(int, long);\n"
+            "#undef TEST_TYPE_SETS\n"
+            "}\n"
+        )
+        refs, defs = parse_snippet(code, "lib/overflow_kunit_like.c")
+        def_names = {name for _line, name, _typ, _link in defs}
+        self.assertIn("TEST_SAME_TYPE", def_names)
+        self.assertIn("overflow_test_func", def_names)
+        self.assertIsInstance(refs, list)
+
+    def test_macro_body_ref_cursor_interface(self) -> None:
+        """Direct contract checks on `_MacroBodyRefCursor` backed by real `MACRO_DEFINITION` cursors."""
+        import clang.cindex as cc
+
+        from parser.c_ast.cursor_tree import (
+            C_Type,
+            _get_cursor_referenced,
+            collect_cursor_used_types,
+        )
+        from parser.c_ast.tokenizer import _MacroBodyRefCursor, get_cursor_line
+
+        idx = cc.Index.create()
+        tu = idx.parse(
+            "mref_unit.c",
+            unsaved_files=[(
+                "mref_unit.c",
+                "#define OBJ_MAC 42\n#define FN_MAC(x) ((x) + 1)\n",
+            )],
+            options=cc.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD,
+        )
+        macro_defs = {
+            c.spelling: c
+            for c in tu.cursor.get_children()
+            if c.kind == cc.CursorKind.MACRO_DEFINITION and c.spelling in ("OBJ_MAC", "FN_MAC")
+        }
+        self.assertEqual(set(macro_defs), {"OBJ_MAC", "FN_MAC"})
+
+        cases = [
+            ("FN_MAC", macro_defs["FN_MAC"], True, (2, 2)),
+            ("OBJ_MAC", macro_defs["OBJ_MAC"], False, (1, 1)),
+        ]
+        for name, def_cursor, is_fn_like, expected_lines in cases:
+            with self.subTest(macro=name):
+                mref = _MacroBodyRefCursor(name, def_cursor, tu)
+                self.assertEqual(mref.type.kind, cc.TypeKind.INVALID)
+                self.assertEqual(mref.result_type.kind, cc.TypeKind.INVALID)
+                self.assertIs(mref.is_definition(), False)
+                self.assertIs(mref.referenced, def_cursor)
+                self.assertIs(mref.get_definition(), def_cursor)
+
+                line = get_cursor_line(mref)
+                self.assertEqual(line.line_pos, expected_lines)
+                self.assertIs(mref._cached_line, line)
+
+                self.assertIs(_get_cursor_referenced(mref), def_cursor)
+                self.assertIs(C_Type._is_function_like(mref), is_fn_like)
+                self.assertEqual(collect_cursor_used_types(mref), set())
+                self.assertEqual(mref.displayname, def_cursor.displayname)
+                self.assertEqual(mref.canonical, def_cursor.canonical)
 
 
 if __name__ == "__main__":

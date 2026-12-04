@@ -207,6 +207,7 @@ class SQLiteDB(BaseDBEngine):
     dialect = "sqlite"
     display_name = "SQLite"
     base_capabilities = frozenset({CAP_PERSISTENT})
+    _preload_rows_normalized = True
 
     _reader_lock = threading.Lock()
     _reader_db: SQLiteDB | None = None
@@ -941,6 +942,185 @@ class SQLiteDB(BaseDBEngine):
             yield holder.pop()
             if fetched_count < chunk_size:
                 break
+
+    def _find_range_col_for_preload(
+        self,
+        table: Table,
+        pk_cols: tuple[int, ...],
+        *,
+        has_ver_predicate: bool,
+    ) -> int | None:
+        """Select a non-nullable integer PK or indexed integer column for parallel range partitioning."""
+        if pk_cols:
+            lead = pk_cols[0]
+            spec = table.init_columns[lead][1]
+            if spec.is_integer and not spec.nullable:
+                return lead
+        if has_ver_predicate:
+            return None
+        col_idx_by_name = {col[0]: i for i, col in enumerate(table.init_columns)}
+        pk_set = set(pk_cols)
+        candidates: list[int] = []
+        seen: set[int] = set()
+
+        def _maybe_add(col_name: str) -> None:
+            idx = col_idx_by_name.get(col_name)
+            if idx is None or idx in pk_set or idx in seen:
+                return
+            spec = table.init_columns[idx][1]
+            if spec.is_integer and not spec.nullable:
+                seen.add(idx)
+                candidates.append(idx)
+
+        for fk in getattr(table, "init_foreign", None) or ():
+            if fk:
+                _maybe_add(fk[0])
+        for uq in getattr(table, "unique_keys", None) or ():
+            if uq:
+                _maybe_add(uq[0])
+        for _name, idx_cols in getattr(table, "indexes", None) or ():
+            if idx_cols:
+                _maybe_add(idx_cols[0])
+        if candidates:
+            # Verify via PRAGMA index_list/index_info that an actual SQLite index leads on the candidate
+            try:
+                indexed_lead_cols: set[str] = set()
+                for idx_row in self._run(f"PRAGMA index_list({table.table_name})")[0]:
+                    idx_name = str(idx_row[1])
+                    info_rows = self._run(f"PRAGMA index_info({idx_name})")[0]
+                    if info_rows:
+                        indexed_lead_cols.add(str(info_rows[0][2]))
+                for idx in candidates:
+                    if table.init_columns[idx][0] in indexed_lead_cols:
+                        return idx
+            except Exception:
+                pass
+        return None
+
+    def preload_range_bounds(
+        self,
+        table: Table,
+        cached_columns: tuple[int, ...] | None = None,
+        min_vid: int | None = None,
+    ) -> tuple[int, int, int] | None:
+        """Return `(col_idx, min_val, max_val)` for parallel integer-range preloading, or None if unavailable."""
+        pk_cols = tuple(table.primary) if table.primary else ()
+        ver_predicate = _version_predicate(table) if (min_vid is not None and min_vid > 0) else None
+        scan_col = self._find_range_col_for_preload(table, pk_cols, has_ver_predicate=ver_predicate is not None)
+        if scan_col is None:
+            return None
+        scan_name = table.init_columns[scan_col][0]
+        where_sql = f" WHERE {ver_predicate}" if ver_predicate is not None else ""
+        params: tuple[Any, ...] = (min_vid,) if ver_predicate is not None else ()
+        rows = self._run(f"SELECT MIN({scan_name}), MAX({scan_name}) FROM {table.table_name}{where_sql}", params)[0]
+        if not rows or rows[0][0] is None or rows[0][1] is None:
+            return None
+        return scan_col, int(rows[0][0]), int(rows[0][1])
+
+    def select_preload_range(
+        self,
+        table: Table,
+        col_idx: int,
+        min_val: int,
+        max_val: int,
+        cached_columns: tuple[int, ...] | None = None,
+        min_vid: int | None = None,
+        chunk_size: int = 100_000,
+    ) -> Iterator[list[tuple[SafeDataType, ...]]]:
+        """Yield preload records of `table` whose integer column `col_idx` satisfies `min_val <= col <= max_val`."""
+        if chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+        if min_val > max_val:
+            return
+
+        out_cols = (
+            tuple(cached_columns)
+            if cached_columns is not None and len(cached_columns) < table.length
+            else tuple(range(table.length))
+        )
+        out_len = len(out_cols)
+        fetch_cols = list(out_cols)
+        if col_idx not in fetch_cols:
+            fetch_cols.append(col_idx)
+        need_slice = len(fetch_cols) > out_len
+
+        if len(fetch_cols) == table.length and tuple(fetch_cols) == tuple(range(table.length)):
+            cols_clause = "*"
+        else:
+            cols_clause = ", ".join(table.init_columns[i][0] for i in fetch_cols)
+
+        ver_predicate = _version_predicate(table) if (min_vid is not None and min_vid > 0) else None
+        ver_params: tuple[Any, ...] = (min_vid,) if ver_predicate is not None else ()
+        ver_prefix = f"{ver_predicate} AND " if ver_predicate is not None else ""
+        col_name = table.init_columns[col_idx][0]
+
+        pk_cols = tuple(table.primary) if table.primary else ()
+        if pk_cols == (col_idx,):
+            col_pos = fetch_cols.index(col_idx)
+            first_sql = (
+                f"SELECT {cols_clause} FROM {table.table_name} "
+                f"WHERE {ver_prefix}{col_name} >= ? AND {col_name} <= ? ORDER BY {col_name} ASC LIMIT ?"
+            )
+            next_sql = (
+                f"SELECT {cols_clause} FROM {table.table_name} "
+                f"WHERE {ver_prefix}{col_name} > ? AND {col_name} <= ? ORDER BY {col_name} ASC LIMIT ?"
+            )
+            last_pk: int | None = None
+            while True:
+                if last_pk is None:
+                    rows = self._run(first_sql, (*ver_params, min_val, max_val, chunk_size))[0]
+                else:
+                    rows = self._run(next_sql, (*ver_params, last_pk, max_val, chunk_size))[0]
+                if not rows:
+                    break
+                fetched_count = len(rows)
+                last_pk = int(rows[-1][col_pos])
+                if need_slice:
+                    rows = [row[:out_len] for row in rows]
+                holder = [rows]
+                del rows
+                yield holder.pop()
+                if fetched_count < chunk_size or last_pk >= max_val:
+                    break
+            return
+
+        # Composite PK or secondary integer column: bounded integer ranges
+        range_sql = f"SELECT {cols_clause} FROM {table.table_name} WHERE {ver_prefix}{col_name} >= ? AND {col_name} <= ?"
+        next_sql = (
+            f"SELECT MIN({col_name}) FROM {table.table_name} WHERE {ver_prefix}{col_name} > ? AND {col_name} <= ?"
+        )
+        cur = min_val
+        step = chunk_size
+        max_step = max(chunk_size, chunk_size * 16)
+        while cur <= max_val:
+            hi_incl = min(max_val, cur + step - 1)
+            rows = self._run(range_sql, (*ver_params, cur, hi_incl))[0]
+            if not rows:
+                if hi_incl >= max_val:
+                    break
+                nxt = self._run(next_sql, (*ver_params, hi_incl, max_val))[0]
+                if not nxt or nxt[0][0] is None:
+                    break
+                cur = int(nxt[0][0])
+                continue
+            if need_slice:
+                rows = [row[:out_len] for row in rows]
+            row_count = len(rows)
+            if row_count <= chunk_size:
+                holder = [rows]
+                del rows
+                yield holder.pop()
+                if row_count < chunk_size // 4 and hi_incl < max_val:
+                    step = min(max_step, max(step * 2, (step * chunk_size) // row_count))
+            else:
+                for start in range(0, row_count, chunk_size):
+                    sub = rows[start : start + chunk_size]
+                    holder = [sub]
+                    del sub
+                    yield holder.pop()
+                del rows
+                step = max(1, step // 2)
+            cur = hi_incl + 1
 
     @staticmethod
     def _batches(data: Any) -> list[tuple[Any, ...]]:

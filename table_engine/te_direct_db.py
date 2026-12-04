@@ -1197,6 +1197,14 @@ class TEDirectDB:
         """Rows staged for the next commit (inserts and updates, all tables)."""
         return sum(len(q) for q in self.queued_set.values()) + sum(len(u) for u in self.queued_update.values())
 
+    @property
+    def committable_staged_rows(self) -> int:
+        """Rows staged for tables the next commit will flush (excludes deferred tables like `m_ast_hash`)."""
+        return (
+            sum(len(q) for tid, q in self.queued_set.items() if q and not self._is_deferred(tid))
+            + sum(len(u) for tid, u in self.queued_update.items() if u and not self._is_deferred(tid))
+        )
+
     def wait_for_commit(self, *, raise_on_error: bool = True) -> None:
         """Join the pending background commit.
 

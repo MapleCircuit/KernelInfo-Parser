@@ -1320,6 +1320,279 @@ class TestMidTablePreloadFailureAndFallback(unittest.TestCase):
             te.close()
 
 
+class TestDeferredAstHashAndCarriedThreshold(unittest.TestCase):
+    """Verify single-storage deferred `m_ast_hash` staging and `CARRY_RELOAD_MAX_ROWS` compaction."""
+
+    def test_deferred_ast_hash_carried_single_storage_and_commit(self) -> None:
+        from core.DBLayout import m_ast_hash
+
+        h_seed = b"\x01" * 16
+        h2 = b"\x02" * 16
+        h3 = b"\x03" * 16
+        driver = RecordingDriver()
+        driver.preload_returns[m_ast_hash.table_name] = [(h_seed, 101)]
+
+        te = TECachedDB(hugepages="auto")
+        te.start((m_ast_hash,), lambda: driver)
+        try:
+            t_id = m_ast_hash.table_id
+            if t_id not in te._carried_overlays:
+                self.skipTest("shared buffer unavailable")
+
+            te.defer_ast_hash = True
+            te.set(t_id, (h2, 202))
+            te.set(t_id, (h3, 203))
+
+            # Staged count reflects deferred rows, while committable count stays 0
+            self.assertEqual(te.staged_rows, 2)
+            self.assertEqual(te.committable_staged_rows, 0)
+            # Single-storage: deferred rows live only in queued_set, not duplicated in _pk_index / _carried_overlays
+            self.assertNotIn(h2, te._carried_overlays[t_id])
+            self.assertNotIn(h3, te._carried_overlays[t_id])
+            self.assertIsNone(te._pk_index[t_id].get(h2))
+            self.assertIn(t_id, te._deferred_unindexed)
+            self.assertIn(t_id, te._carried_unindexed)
+
+            # Lookups and deduplication still resolve deferred rows cleanly
+            self.assertEqual(te.get(t_id, (h2, None)), (h2, 202))
+            self.assertEqual(te.get(t_id, (None, 203)), (h3, 203))
+            self.assertEqual(te.set(t_id, (h2, 999)), (h2, 202))
+            self.assertNotIn(h2, te._carried_overlays[t_id])
+
+            # Intermediate commits skip deferred m_ast_hash rows
+            te.commit_all()
+            self.assertEqual(driver.parallel_commits, [])
+            self.assertEqual(driver.inserts, [])
+            self.assertEqual(te.staged_rows, 2)
+            self.assertEqual(te.committable_staged_rows, 0)
+
+            # Clearing defer_ast_hash flushes the rows and populates _carried_overlays once
+            te.defer_ast_hash = False
+            self.assertEqual(te.committable_staged_rows, 2)
+            te.commit_all()
+
+            self.assertEqual(te.staged_rows, 0)
+            self.assertEqual(te.committable_staged_rows, 0)
+            self.assertNotIn(t_id, te._deferred_unindexed)
+            self.assertNotIn(t_id, te._carried_unindexed)
+            self.assertEqual(te._carried_overlays[t_id][h2], (h2, 202))
+            self.assertEqual(te._carried_overlays[t_id][h3], (h3, 203))
+            self.assertEqual(te.get(t_id, (h2, None)), (h2, 202))
+            self.assertEqual(len(driver.parallel_commits), 1)
+            self.assertEqual(driver.parallel_commits[0][0][0], m_ast_hash.table_name)
+            self.assertEqual(set(driver.parallel_commits[0][0][1]), {(h2, 202), (h3, 203)})
+        finally:
+            te.close()
+
+    def test_deferred_ast_hash_heap_single_storage_and_restore(self) -> None:
+        from core.DBLayout import m_ast_hash
+
+        h1 = b"\x11" * 16
+        h2 = b"\x12" * 16
+        driver = RecordingDriver()
+        te = TECachedDB(hugepages="off")
+        te.start((m_ast_hash,), lambda: driver)
+        try:
+            t_id = m_ast_hash.table_id
+            te.defer_ast_hash = True
+            te.set(t_id, (h1, 301))
+            self.assertEqual(te.staged_rows, 1)
+            self.assertEqual(te.committable_staged_rows, 0)
+            self.assertNotIn(h1, te._pk_index[t_id])
+            # Only the initial seed row ((0..0, 0)) is cached; deferred h1 is NOT duplicated in _cached_rows/_col_indices
+            self.assertEqual(te._cached_rows[t_id], [(b"\x00" * 16, 0)])
+            self.assertNotIn(301, te._col_indices[t_id].get(1, {}))
+            self.assertEqual(te.get(t_id, (h1, None)), (h1, 301))
+            self.assertEqual(te.get(t_id, (None, 301)), (h1, 301))
+
+            te.defer_ast_hash = False
+            te.set(t_id, (h2, 302))
+            self.assertEqual(te.committable_staged_rows, 2)
+            te.commit_all()
+            self.assertNotIn(t_id, te._deferred_unindexed)
+            self.assertIn(h1, te._committed_pks[t_id])
+            self.assertIn(h2, te._committed_pks[t_id])
+
+            # Restoring a batch when unindexed keeps queued_set searchable via _deferred_unindexed
+            h3 = b"\x13" * 16
+            te.update_in_mem_indexes = False
+            te.set(t_id, (h3, 303))
+            batch = te._take_staged((t_id,))
+            self.assertIsNotNone(batch)
+            te._restore_batch(batch)
+            self.assertIn(t_id, te._deferred_unindexed)
+            self.assertEqual(te.get(t_id, (h3, None)), (h3, 303))
+        finally:
+            te.close()
+
+    def test_carried_overlay_rebuilds_above_carry_reload_max_rows(self) -> None:
+        from core.DBLayout import m_ast_hash
+
+        snapshot_rows = [(i.to_bytes(16, "big"), i) for i in range(1, 21)]
+        driver = RecordingDriver()
+        driver.preload_returns[m_ast_hash.table_name] = snapshot_rows
+
+        te = TECachedDB(hugepages="auto")
+        te.start((m_ast_hash,), lambda: driver)
+        try:
+            t_id = m_ast_hash.table_id
+            if t_id not in te._carried_overlays:
+                self.skipTest("shared buffer unavailable")
+
+            te.CARRY_RELOAD_MAX_ROWS = 4
+            for i in range(100, 105):
+                te.set(t_id, (i.to_bytes(16, "big"), i))
+            te.commit_all()
+
+            overlay_len = len(te._carried_overlays[t_id])
+            self.assertEqual(overlay_len, 5)
+            # Below CARRY_RELOAD_RATIO (0.5 * 20 = 10), yet above CARRY_RELOAD_MAX_ROWS (4)
+            self.assertLessEqual(overlay_len, te.CARRY_RELOAD_RATIO * 20)
+            self.assertFalse(te._carry_reusable({t_id}))
+
+            driver.preload_calls.clear()
+            te.start_new_db(lambda: driver)
+
+            self.assertNotIn(m_ast_hash.table_name, [c[0] for c in driver.preload_calls])
+            self.assertEqual(te._carried_overlays[t_id], {})
+            self.assertEqual(te._carried_reader.tables[t_id]["row_count"], 25)
+            self.assertEqual(te.get(t_id, ((1).to_bytes(16, "big"), None)), ((1).to_bytes(16, "big"), 1))
+            self.assertEqual(te.get(t_id, ((104).to_bytes(16, "big"), None)), ((104).to_bytes(16, "big"), 104))
+        finally:
+            te.close()
+
+    def test_preload_chunk_rows_scales_with_flush_budget_and_normalized_fast_path(self) -> None:
+        from core.DBLayout import m_ast_hash
+
+        te_big = TECachedDB(hugepages="auto", preload_flush_mb=2048)
+        te_big.tables = {m_ast_hash.table_id: m_ast_hash}
+        self.assertEqual(te_big._preload_chunk_rows(m_ast_hash), te_big.PRELOAD_CHUNK_ROWS)
+
+        te_small = TECachedDB(hugepages="auto", preload_flush_mb=1)
+        te_small.tables = {m_ast_hash.table_id: m_ast_hash}
+        self.assertLess(te_small._preload_chunk_rows(m_ast_hash), te_big.PRELOAD_CHUNK_ROWS)
+        self.assertGreater(te_small._preload_chunk_rows(m_ast_hash), 0)
+
+        # Custom driver without _preload_rows_normalized freezes mutable bytearray values;
+        # normalized driver passes immutable row tuples through directly.
+        h1, h2 = b"\x11" * 16, b"\x22" * 16
+
+        class RawDriver:
+            def select_preload_chunks(self, table, cached_columns=None, min_vid=None, chunk_size=100_000):
+                yield [(bytearray(h1), 1), (h2, 2)]
+
+        te_raw = TECachedDB(hugepages="off")
+        te_raw.tables = {m_ast_hash.table_id: m_ast_hash}
+        te_raw.db = RawDriver()
+        chunks_raw = list(te_raw._iter_preload_chunks(m_ast_hash, 0, 100))
+        self.assertEqual(chunks_raw, [[(h1, 1), (h2, 2)]])
+        self.assertIs(type(chunks_raw[0][0][0]), bytes)
+
+        class NormalizedDriver:
+            _preload_rows_normalized = True
+
+            def select_preload_chunks(self, table, cached_columns=None, min_vid=None, chunk_size=100_000):
+                yield [(h1, 1), (h2, 2)]
+
+        te_raw.db = NormalizedDriver()
+        chunks_norm = list(te_raw._iter_preload_chunks(m_ast_hash, 0, 100))
+        self.assertEqual(chunks_norm, [[(h1, 1), (h2, 2)]])
+
+    def test_shared_table_builder_memfd_and_file_roundtrip(self) -> None:
+        from pathlib import Path
+        import tempfile
+        from table_engine.shared_buffer import SharedTableBuilder, SharedTableReader
+
+        rows = [(i.to_bytes(16, "big"), i) for i in range(1, 20)]
+        b1 = SharedTableBuilder(mode="off")
+        b1.add_table(14, 2, (0,), rows)
+        memfd_res = b1.build_to_memfd()
+        self.assertIsNotNone(memfd_res)
+        fd, pk_bounds, aligned_sz = memfd_res
+        self.assertGreater(aligned_sz, 0)
+        r_mem = SharedTableReader.from_memfd(fd, pk_bounds=pk_bounds)
+        try:
+            self.assertEqual(r_mem.tables[14]["row_count"], 19)
+            self.assertEqual(r_mem.get_row_by_pk(14, (7).to_bytes(16, "big")), ((7).to_bytes(16, "big"), 7))
+            self.assertEqual(r_mem._pk_bounds, pk_bounds)
+        finally:
+            r_mem.close()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            seg_path = Path(tmpdir) / "seg_test.tehp"
+            b2 = SharedTableBuilder(mode="off")
+            b2.add_table(14, 2, (0,), rows)
+            file_res = b2.build_to_file(seg_path)
+            self.assertIsNotNone(file_res)
+            pk_b2, nbytes = file_res
+            self.assertEqual(seg_path.stat().st_size, nbytes)
+            r_file = SharedTableReader.from_file(seg_path, pk_bounds=pk_b2)
+            try:
+                self.assertEqual(list(r_file.iter_rows(14)), rows)
+                self.assertEqual(r_file.get_row_by_pk(14, (19).to_bytes(16, "big")), ((19).to_bytes(16, "big"), 19))
+            finally:
+                r_file.close()
+
+    def test_persisted_carried_cache_delta_sync_and_parallel_preload(self) -> None:
+        from pathlib import Path
+        import tempfile
+        from core.DBLayout import m_ast, m_ast_hash, m_db_instance, m_file_blob, m_file_name
+        from db_engine import SQLiteDB
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "test.sqlite"
+            cache_dir = Path(tmpdir) / "carried_cache"
+            tables = (m_db_instance, m_file_name, m_file_blob, m_ast, m_ast_hash)
+
+            with SQLiteDB(db_path) as db:
+                db.create_table((m_db_instance, m_file_name, m_file_blob, m_ast))
+                db.create_table((m_ast_hash,))
+                db.insert(m_db_instance, (("inst-abc-123", 1000),))
+                db.insert(m_ast, tuple((i, f"sym_{i}", 1) for i in range(1, 31)))
+                db.insert(m_ast_hash, tuple((i.to_bytes(16, "big"), i) for i in range(1, 21)))
+                db.insert(m_file_name, tuple((i, f"file_{i}.c") for i in range(1, 21)))
+                db.insert(m_file_blob, tuple((i, i.to_bytes(20, "big"), 1) for i in range(1, 15)))
+                db.create_index("ast_hash_ast_idx", m_ast_hash, (m_ast_hash.ast_id,))
+
+            def db_factory() -> SQLiteDB:
+                return SQLiteDB(db_path)
+
+            # 1) Cold load + parallel preload for all tables above threshold
+            class ParallelTestTE(TECachedDB):
+                PARALLEL_PRELOAD_MIN_BYTES = 1
+
+            te1 = ParallelTestTE(hugepages="auto", preload_workers=2, carried_cache_dir=cache_dir)
+            te1.start(tables, db_factory)
+            try:
+                self.assertIsNotNone(te1._carried_reader)
+                self.assertIsNotNone(te1._shared_buffer)
+                self.assertEqual(te1._carried_reader.tables[m_ast_hash.table_id]["row_count"], 21)  # 20 + seed 0
+                self.assertEqual(te1.get(m_ast_hash.table_id, ((15).to_bytes(16, "big"), None)), ((15).to_bytes(16, "big"), 15))
+                self.assertEqual(te1.get(m_file_name.table_id, (None, "file_12.c")), (12, "file_12.c"))
+                self.assertEqual(te1.get(m_file_blob.table_id, (None, (10).to_bytes(20, "big"), 1)), (10, (10).to_bytes(20, "big"), 1))
+                # Carried manifest written on disk
+                inst_dir = cache_dir / "inst-abc-123" / "m_ast_hash"
+                self.assertTrue((inst_dir / "manifest.json").is_file())
+            finally:
+                te1.close()
+
+            # 2) Append new rows in DB, then restart TECachedDB -> mmaps disk cache + delta syncs only > 20
+            with SQLiteDB(db_path) as db:
+                db.insert(m_ast_hash, tuple((i.to_bytes(16, "big"), i) for i in range(21, 31)))
+
+            te2 = ParallelTestTE(hugepages="auto", preload_workers=2, carried_cache_dir=cache_dir)
+            te2.start(tables, db_factory)
+            try:
+                self.assertEqual(te2._carried_reader.tables[m_ast_hash.table_id]["row_count"], 31)
+                self.assertEqual(te2.get(m_ast_hash.table_id, ((25).to_bytes(16, "big"), None)), ((25).to_bytes(16, "big"), 25))
+                self.assertEqual(te2.get(m_ast_hash.table_id, ((1).to_bytes(16, "big"), None)), ((1).to_bytes(16, "big"), 1))
+                # discard_carried() removes persisted cache files for active instance
+                te2.discard_carried()
+                self.assertFalse((cache_dir / "inst-abc-123" / "m_ast_hash" / "manifest.json").exists())
+            finally:
+                te2.close()
+
+
 # =============================================================================
 # Dynamic Test Class Generation for all Detected TableEngine Backends
 # =============================================================================

@@ -577,7 +577,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Opt-in operational role: 'standalone' (default, single computer one-shot run), "
-            "'master' (singleton mainline coordinator publishing delegated tasks), "
+            "'master' (singleton coordinator prioritizing mainline, falling back to worker-eligible versions, "
+            "and polling persistently until stopped), "
             "'worker' (leases and parses delegated tasks), or "
             "'daemon' (singleton continuous service managing git updates, task scheduling, and zombie recovery)"
         ),
@@ -633,7 +634,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="poll_interval",
         type=int,
         default=None,
-        help="Polling interval in seconds for daemon/worker coordination loops (default: from config or 60)",
+        help="Polling interval in seconds for master/daemon/worker coordination loops (default: from config or 60)",
     )
     parser.add_argument(
         "--daemon-once",
@@ -647,14 +648,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="no_git_update",
         action="store_true",
         default=False,
-        help="Disable automatic periodic git updates in daemon mode",
+        help="Disable automatic periodic git updates in master/worker/daemon modes",
     )
     parser.add_argument(
         "--git-update-interval",
         dest="git_update_interval",
         type=int,
         default=None,
-        help="Minimum interval in seconds between automatic git updates in daemon mode (default: from config or 300)",
+        help="Minimum interval in seconds between automatic git updates in master/worker/daemon modes (default: from config or 300)",
     )
     return parser
 

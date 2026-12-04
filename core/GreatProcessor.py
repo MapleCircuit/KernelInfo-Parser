@@ -229,6 +229,9 @@ class CompressedChangeSetDict(dict):
 class GreatProcessor:
     """Central runtime state container (`gp`) and multiprocessing IPC manager."""
 
+    BLOB_SYMBOL_CACHE_MAX_BLOBS = 8_000
+    BLOB_SYMBOL_CACHE_MAX_SYMBOLS = 250_000
+
     def __init__(self) -> None:
         """Initialize version state tracking, table array, and manager attributes."""
         self.PURGE_LIST = []
@@ -692,15 +695,62 @@ class GreatProcessor:
         """Keep a complete blob's symbol map: in the cache (parent), or to send to the parent (worker)."""
         if getattr(self, "_is_worker", False):
             self._blob_symbols_fetched[fid] = sym_map
-        else:
-            self.blob_symbol_cache[fid] = sym_map
+            self._note_blob_symbols_used(fid)
+            return
+        self.blob_symbol_cache[fid] = sym_map
         self._note_blob_symbols_used(fid)
+        self._evict_blob_symbol_cache_lru()
 
     def _note_blob_symbols_used(self, fid: int) -> None:
         if getattr(self, "_is_worker", False):
             self._blob_symbols_used.add(fid)
         else:
+            self.blob_symbol_used.pop(fid, None)
             self.blob_symbol_used[fid] = self._blob_symbol_generation
+
+    def _evict_blob_symbol_cache_lru(
+        self, max_blobs: int | None = None, max_symbols: int | None = None
+    ) -> int:
+        """Evict least-recently-used blob maps until both blob count and total symbols fit within limits."""
+        blob_limit = self.BLOB_SYMBOL_CACHE_MAX_BLOBS if max_blobs is None else max_blobs
+        symbol_limit = self.BLOB_SYMBOL_CACHE_MAX_SYMBOLS if max_symbols is None else max_symbols
+        if blob_limit < 0 and symbol_limit < 0:
+            return 0
+        total_symbols = sum(map(len, self.blob_symbol_cache.values())) if symbol_limit >= 0 else 0
+
+        def _needs_evict() -> bool:
+            return (blob_limit >= 0 and len(self.blob_symbol_cache) > blob_limit) or (
+                symbol_limit >= 0 and total_symbols > symbol_limit
+            )
+
+        if not _needs_evict():
+            return 0
+
+        evicted = 0
+
+        def _drop(fid: int) -> None:
+            nonlocal total_symbols, evicted
+            sym_map = self.blob_symbol_cache.pop(fid, None)
+            self.blob_symbol_used.pop(fid, None)
+            if sym_map is not None:
+                total_symbols -= len(sym_map)
+                evicted += 1
+
+        # Drop untracked cache entries first, then oldest keys in LRU->MRU `blob_symbol_used` order
+        for fid in [k for k in self.blob_symbol_cache if k not in self.blob_symbol_used]:
+            if not _needs_evict():
+                return evicted
+            _drop(fid)
+
+        for fid in list(self.blob_symbol_used):
+            if not _needs_evict():
+                break
+            if fid in self.blob_symbol_cache:
+                _drop(fid)
+            else:
+                self.blob_symbol_used.pop(fid, None)
+
+        return evicted
 
     def merge_blob_symbols(self, fetched: dict[int, dict[tuple[str, int], int]] | None, used: Iterable[int] | None) -> None:
         """Add the symbol maps a worker loaded, and mark the blobs it looked up as used in this version."""
@@ -709,10 +759,17 @@ class GreatProcessor:
                 self.blob_symbol_cache.setdefault(fid, sym_map)
         generation = self._blob_symbol_generation
         for fid in itertools.chain(fetched or (), used or ()):
+            self.blob_symbol_used.pop(fid, None)
             self.blob_symbol_used[fid] = generation
+        self._evict_blob_symbol_cache_lru()
 
-    def prune_blob_symbol_cache(self, max_idle_versions: int = 8) -> int:
-        """Start the next version's counter and drop maps no lookup used in the last `max_idle_versions` versions.
+    def prune_blob_symbol_cache(
+        self,
+        max_idle_versions: int = 8,
+        max_blobs: int | None = None,
+        max_symbols: int | None = None,
+    ) -> int:
+        """Start the next version's counter, drop idle maps, and enforce LRU size caps.
 
         Returns:
             Number of blob maps dropped.
@@ -723,7 +780,8 @@ class GreatProcessor:
         for fid in stale:
             del self.blob_symbol_cache[fid]
             self.blob_symbol_used.pop(fid, None)
-        return len(stale)
+        evicted = self._evict_blob_symbol_cache_lru(max_blobs=max_blobs, max_symbols=max_symbols)
+        return len(stale) + evicted
 
     def reset_cs(self) -> None:
         """Reset Change_List, ChangeSet stores and per-version symbol state once a version is parsed."""

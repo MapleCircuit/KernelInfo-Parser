@@ -171,6 +171,27 @@ _CLANG_VISIT_CHILDREN = cc.conf.lib.clang_visitChildren
 _CLANG_VISIT_CHILDREN.argtypes = [cc.Cursor, cc.cursor_visit_callback, ctypes.py_object]
 _CLANG_VISIT_CHILDREN.restype = ctypes.c_uint
 
+_CLANG_GET_NULL_CURSOR = cc.conf.lib.clang_getNullCursor
+_CLANG_GET_NULL_CURSOR.argtypes = []
+_CLANG_GET_NULL_CURSOR.restype = cc.Cursor
+
+_CLANG_RANGE_IS_NULL = cc.conf.lib.clang_Range_isNull
+_CLANG_RANGE_IS_NULL.argtypes = [cc.SourceRange]
+_CLANG_RANGE_IS_NULL.restype = ctypes.c_int
+
+_CLANG_TOKENIZE = cc.conf.lib.clang_tokenize
+_CLANG_TOKENIZE.argtypes = [
+    cc.c_object_p,
+    cc.SourceRange,
+    ctypes.POINTER(ctypes.POINTER(cc.Token)),
+    ctypes.POINTER(ctypes.c_uint),
+]
+_CLANG_TOKENIZE.restype = None
+
+_CLANG_GET_FILE_NAME = cc.conf.lib.clang_getFileName
+_CLANG_GET_FILE_NAME.argtypes = [ctypes.c_void_p]
+_CLANG_GET_FILE_NAME.restype = cc._CXString
+
 _CLANG_TOKEN_KIND_MAP = (
     AST_KIND.punctuation,
     AST_KIND.keyword,

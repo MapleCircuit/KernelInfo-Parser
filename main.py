@@ -16,6 +16,7 @@ import contextlib
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 from core.DBLayout import (
     TABLES,
@@ -35,7 +36,7 @@ from core.config import (
     resolve_repo_path,
 )
 from core.ssh_tunnel import start_ssh_tunnel
-from db_engine import BaseDBEngine, close_engine_pools, ge, gt, pooled_engine
+from db_engine import BaseDBEngine, close_engine_pools, gt, pooled_engine
 from pipeline.backfill_steps import run_automatic_backfills, run_requested_backfills
 from pipeline.cli import arg_handling
 from pipeline.daemon import run_daemon_loop
@@ -53,7 +54,11 @@ from pipeline.git_sync import (
 from pipeline.mailing_list_steps import standalone_resolve_mailing_list
 from pipeline.multicore import _apply_db_server_tuning, _preflight_libclang
 from pipeline.repair import orchestrate_repair_pipeline
-from pipeline.scheduler import DistributedTaskScheduler
+from pipeline.scheduler import (
+    DistributedTaskScheduler,
+    are_parse_tasks_drained,
+    claim_master_with_fallback,
+)
 from pipeline.state import MF, gp, logger
 from pipeline import step_tasks
 from pipeline.step_tasks import local_step_capabilities
@@ -154,8 +159,8 @@ def _drain_master_aux_tasks(
     should_stop: object,
     heartbeat_daemon: object,
 ) -> int:
-    """Before a master shuts down, run the auxiliary tasks of its repository (CVE list, release statistics,
-    step follow-ups) that it can claim and no worker took, so a cluster without capable workers still gets them."""
+    """Run auxiliary tasks (CVE list, release statistics, step follow-ups) of a repository that this
+    master can claim and no worker took, so a cluster without capable workers still completes them."""
     sched = DistributedTaskScheduler(
         G.DB, network_id, node_id, role, heartbeat_timeout=lease_ttl, repo_name=repo_name,
         task_types=distributed.AUX_TASK_TYPES,
@@ -168,6 +173,308 @@ def _drain_master_aux_tasks(
     if ran:
         logger.info(COLOR.cyan(f"[Master] Ran {ran} auxiliary task(s) no worker had claimed."))
     return ran
+
+
+def _drain_master_aux_tasks_for_repos(
+    repo_entries: list[dict],
+    repo_meta_by_name: dict[str, tuple[str, int, int]],
+    fallback_repo_name: str,
+    fallback_repo_path: str,
+    fallback_network_id: int,
+    fallback_repo_id: int,
+    node_id: str,
+    role: str,
+    lease_ttl: int,
+    should_stop: object,
+    heartbeat_daemon: object,
+) -> int:
+    """Drain claimable auxiliary tasks across the master's primary and configured local repositories."""
+    targets: list[tuple[int, str, str, int]] = [
+        (int(fallback_network_id), str(fallback_repo_name), str(fallback_repo_path), int(fallback_repo_id))
+    ]
+    seen_names = {str(fallback_repo_name)}
+    for entry in repo_entries:
+        if isinstance(entry, dict) and entry.get("enabled") is False:
+            continue
+        r_path = str(resolve_repo_path(entry)) if entry.get("path") else fallback_repo_path
+        r_name = str(entry.get("name") or Path(r_path).name or "linux")
+        if r_name in seen_names or not _is_git_repo_dir(r_path):
+            continue
+        seen_names.add(r_name)
+        meta_path, meta_net, meta_rid = repo_meta_by_name.get(
+            r_name, (r_path, fallback_network_id, fallback_repo_id)
+        )
+        targets.append((int(meta_net), r_name, str(meta_path), int(meta_rid)))
+
+    total_ran = 0
+    for net_id, r_name, r_path, r_id in targets:
+        if callable(should_stop) and should_stop():
+            break
+        total_ran += _drain_master_aux_tasks(
+            net_id, node_id, role, r_name, r_path, r_id, lease_ttl, should_stop, heartbeat_daemon
+        )
+    return total_ran
+
+
+def _build_worker_nets(
+    network_id: int,
+    repo_meta_by_name: dict[str, tuple[str, int, int]],
+) -> list[int]:
+    """Return deduplicated network IDs starting with primary `network_id` across local repositories."""
+    nets: list[int] = [int(network_id)]
+    for _rp, net_id, _rid in repo_meta_by_name.values():
+        if int(net_id) not in nets:
+            nets.append(int(net_id))
+    return nets
+
+
+def _build_worker_schedulers(
+    worker_nets: list[int],
+    node_id: str,
+    role: str,
+    lease_ttl: int,
+    *,
+    max_priority: int = distributed.PRIORITY_WORKER_MAX,
+    task_types: tuple[str, ...] | None = None,
+) -> list[DistributedTaskScheduler]:
+    """Build per-network `DistributedTaskScheduler` instances using shared worker capability filtering."""
+    return [
+        DistributedTaskScheduler(
+            G.DB,
+            net_id,
+            node_id,
+            role,
+            heartbeat_timeout=lease_ttl,
+            max_priority=max_priority,
+            task_types=task_types,
+        )
+        for net_id in worker_nets
+    ]
+
+
+def _wait_for_poll(stop_event: threading.Event, seconds: float) -> bool:
+    """Wait up to `seconds` for `stop_event` (returns True when stop was requested)."""
+    if seconds <= 0:
+        return stop_event.is_set()
+    return stop_event.wait(seconds)
+
+
+def _resolve_mainline_bridge_base(
+    version_states: dict[str, tuple[int, str]],
+    network_id: int,
+    repo_id: int,
+    repo_name: str,
+) -> tuple[int, str]:
+    """Resolve completed history tip `(commit_id, ref_name)` for initial mainline bridge commits."""
+    for hist_ref in ("v2.6.12-rc1", "history/master"):
+        if hist_ref in version_states and version_states[hist_ref][1] == "done":
+            return int(version_states[hist_ref][0]), hist_ref
+    with G.DB() as db:
+        if db is None:
+            return 0, ""
+        for hist_ref in ("v2.6.12-rc1", "history/master"):
+            cid = _resolve_base_commit_id_for_task(db, network_id, repo_id, repo_name, hist_ref, 0)
+            if cid > 0 and ingest_state.get_status(db, network_id, cid) == ingest_state.INGEST_DONE:
+                return cid, hist_ref
+    return 0, ""
+
+
+def _execute_distributed_task(
+    task: dict,
+    active_scheduler: DistributedTaskScheduler,
+    *,
+    role_label: str,
+    node_id: str,
+    role: str,
+    repo_path: str,
+    network_id: int,
+    repo_id: int,
+    fallback_repo_name: str,
+    repo_meta_by_name: dict[str, tuple[str, int, int]],
+    auto_git_sync: bool,
+    repo_entries: list[dict],
+    cap_include_rc: bool,
+    poll_interval: int,
+    stop_event: threading.Event,
+    heartbeat_daemon: object,
+    current: dict,
+    released_missing: set[int],
+    version_states: dict[str, tuple[int, str]] | None = None,
+    release_missing_stops: bool = False,
+    on_repo_updated: object = None,
+    raise_on_systemic: bool = False,
+) -> str:
+    """Execute one claimed `distributed_tasks` row (auxiliary step, pre-parse, or version update).
+
+    Returns `'ok'`, `'missing_ref'`, `'stop'`, `'deadline'`, `'systemic_error'`, or `'failed'`.
+    """
+    t_id = int(task["task_id"])
+    t_type = str(task.get("task_type") or "stable")
+    ref_name = str(task["ref_name"])
+    b_name = str(task.get("base_ref_name") or "")
+    b_cid = int(task.get("base_commit_id") or 0)
+    cid = int(task.get("commit_id") or 0)
+    track_name = str(task.get("track_name") or "") or None
+    t_repo_name = str(task.get("repo_name") or "")
+    task_repo_path, task_net_id, task_repo_id = repo_meta_by_name.get(
+        t_repo_name, (repo_path, network_id, repo_id)
+    )
+
+    aux_step = step_tasks.step_for_task_type(t_type)
+    is_repo_task = aux_step is not None and aux_step.scope == step_tasks.SCOPE_REPO
+    if (
+        not is_repo_task
+        and _is_git_repo_dir(task_repo_path)
+        and not verify_local_ref_exists(task_repo_path, ref_name)
+    ):
+        logger.warning(COLOR.yellow(
+            f"[{role_label}] Ref '{ref_name}' not found locally in '{task_repo_path}'; releasing task {t_id}."
+        ))
+        retry_delay = min(30, poll_interval) if (not release_missing_stops and t_id in released_missing) else 0
+        with G.DB() as db:
+            active_scheduler.release(
+                t_id, f"Ref '{ref_name}' missing in local mirror", retry_delay=retry_delay, db=db
+            )
+        updated_local = False
+        if auto_git_sync:
+            sync_res = sync_git_repository(task_repo_path, raise_on_error=False)
+            updated_local = bool(sync_res.updated)
+            with G.DB() as db:
+                _register_node_capabilities(
+                    db, node_id, network_id, role, repo_entries, repo_path, cap_include_rc,
+                    repo_meta_by_name=repo_meta_by_name,
+                )
+            if updated_local and callable(on_repo_updated):
+                on_repo_updated()
+        elif t_id not in released_missing:
+            with G.DB() as db:
+                _register_node_capabilities(
+                    db, node_id, network_id, role, repo_entries, repo_path, cap_include_rc,
+                    repo_meta_by_name=repo_meta_by_name,
+                )
+        if t_id in released_missing and not updated_local:
+            if release_missing_stops:
+                return "stop"
+            if _wait_for_poll(stop_event, min(5.0, float(poll_interval))):
+                return "stop"
+        released_missing.add(t_id)
+        return "missing_ref"
+
+    if t_type in distributed.VERSION_TASK_TYPES and b_name and b_cid <= 0:
+        with G.DB() as db:
+            b_cid = _resolve_base_commit_id_for_task(
+                db, task_net_id, task_repo_id, t_repo_name or fallback_repo_name, b_name, b_cid
+            )
+
+    gp.VID = 0
+    gp._active_task_id = None
+    gp._active_dist_task_id = t_id
+    current["ref"] = ref_name
+    if heartbeat_daemon is not None:
+        heartbeat_daemon.set_active(cid, dist_task_id=t_id)
+    logger.info(COLOR.green(
+        f"[{role_label}] Processing distributed task {t_id} (priority={task.get('priority', '?')}, "
+        f"{t_type}: '{ref_name}', track: '{track_name}', repo: '{t_repo_name or 'default'}', "
+        f"base: '{b_name}', base_cid: {b_cid}, commit_id: {cid})."
+    ))
+    parse_finished = False
+    try:
+        if aux_step is not None:
+            # An independent step (pipeline/step_tasks.py): the version it belongs to is ingested
+            # already, so a failure is retried with backoff and never rolls anything back
+            resolve_git_network_and_repo(task_repo_path, repo_name=t_repo_name or None)
+            step_result = step_tasks.run_step_task(task, task_repo_path, task_repo_id)
+            parse_finished = True
+            if heartbeat_daemon is not None:
+                heartbeat_daemon.clear_active()
+            with G.DB() as db:
+                action = step_tasks.finish_step_task(active_scheduler, task, step_result, db=db)
+                if step_result.status in (step_tasks.STATUS_INCAPABLE, step_tasks.STATUS_DISABLED):
+                    _register_node_capabilities(
+                        db, node_id, network_id, role, repo_entries, repo_path, cap_include_rc,
+                        repo_meta_by_name=repo_meta_by_name,
+                    )
+            logger.info(
+                f"[{role_label}] Step task {t_id} ({t_type}: '{ref_name}') {step_result.status}"
+                f"{': ' + step_result.detail if step_result.detail else ''} -> {action}."
+            )
+            return "ok"
+        if t_type == distributed.TASK_TYPE_PREPARSE:
+            with git_repo_lock(task_repo_path, exclusive=False):
+                pp_summary = processing_unified_preparse(task_repo_path, task_repo_id, tags=[ref_name])
+            parse_finished = True
+            if heartbeat_daemon is not None:
+                heartbeat_daemon.clear_active()
+            step_tasks.queue_followups_safely(task, cid, step_tasks.preparse_outcomes(pp_summary))
+            ok = active_scheduler.complete(t_id, cid, ref_name=ref_name)
+            if not ok:
+                logger.warning(COLOR.yellow(
+                    f"[{role_label}] Distributed pre-parse task {t_id} claim was lost before completion."
+                ))
+            return "ok"
+
+        gp.Old_VID = b_cid if (b_name and b_cid > 0) else 0
+        gp.Old_Version_Name = b_name if (b_name and b_cid > 0) else EMPTY_TREE
+        if (ref_name.startswith("1da177") or ref_name in ("v2.6.12-rc2", "2.6.12-rc2")) and (
+            gp.Old_VID == 0 or not gp.Old_Version_Name or gp.Old_Version_Name == EMPTY_TREE
+        ):
+            bridge_cid, bridge_ref = _resolve_mainline_bridge_base(
+                version_states or {}, task_net_id, task_repo_id, t_repo_name or fallback_repo_name
+            )
+            if bridge_cid > 0 and bridge_ref:
+                gp.Old_VID = bridge_cid
+                gp.Old_Version_Name = bridge_ref
+                logger.info(
+                    f"[Mainline Bridge] Linking initial git commit '{ref_name}' incrementally to completed "
+                    f"history tip '{bridge_ref}' (commit_id {gp.Old_VID})."
+                )
+        completed = update(ref_name, repo_path=task_repo_path)
+        if completed is False:
+            logger.warning(COLOR.yellow(
+                f"[{role_label}] Halted '{ref_name}' on execution deadline; rolling back and releasing task {t_id}."
+            ))
+            with G.DB() as db:
+                _rollback_and_clean_ingest_state(db, task_net_id, getattr(gp, "VID", 0))
+                active_scheduler.release(t_id, "Execution deadline reached", db=db)
+            return "deadline"
+        parse_finished = True
+        if heartbeat_daemon is not None:
+            heartbeat_daemon.clear_active()
+        # Steps that failed or cannot run here become follow-up tasks; the version completes
+        step_tasks.queue_followups_safely(task, getattr(gp, "VID", cid))
+        ok = active_scheduler.complete(t_id, getattr(gp, "VID", cid), ref_name=ref_name)
+        if not ok:
+            logger.warning(COLOR.yellow(
+                f"[{role_label}] Distributed task {t_id} claim was lost/revoked before completion."
+            ))
+        return "ok"
+    except SystemicParseError as e:
+        with G.DB() as db:
+            _rollback_and_clean_ingest_state(db, task_net_id, getattr(gp, "VID", 0))
+            active_scheduler.release(t_id, f"Released by {node_id}: {e}", db=db)
+        if raise_on_systemic:
+            raise
+        logger.critical(COLOR.red(
+            f"[{role_label}] Stopping: '{ref_name}' failed with one error across most files, so every task "
+            "would fail the same way on this node. Fix the cause above and restart the worker."
+        ))
+        return "systemic_error"
+    except Exception as e:
+        if parse_finished:
+            logger.error(
+                f"[{role_label}] Failed finalizing distributed task {t_id} ('{ref_name}') after ingest: {e}",
+                exc_info=True,
+            )
+        else:
+            logger.error(f"[{role_label}] Failed distributed task {t_id} ('{ref_name}'): {e}", exc_info=True)
+            with G.DB() as db:
+                _rollback_and_clean_ingest_state(db, task_net_id, getattr(gp, "VID", 0))
+                active_scheduler.fail(t_id, str(e), db=db)
+        return "failed"
+    finally:
+        gp._active_dist_task_id = None
+        if heartbeat_daemon is not None:
+            heartbeat_daemon.clear_active()
 
 
 def _register_node_capabilities(
@@ -198,6 +505,7 @@ def _register_node_capabilities(
                 r_name,
                 include_pre_releases=include_pre_releases,
                 supports_preparse=True,
+                branch_filter=entry.get("branch_filter") if isinstance(entry, dict) else None,
             )
             if discovered:
                 # The independent steps this node runs for the repository (pipeline/step_tasks.py); a missing
@@ -422,7 +730,6 @@ def _run() -> None:
             logger.info(f"[CVE] The CVE list is current ({summary.get('records')} kernel records, HEAD {str(summary.get('head'))[:12]}).")
         cve_interval = int(getattr(args, "cve_interval", 0) or 0)
         if getattr(args, "cve", False) and cve_interval > 0:
-            import threading
             stop_ev = threading.Event()
             quit_listener = GracefulQuitListener(on_request=stop_ev.set)
             quit_listener.start()
@@ -653,11 +960,15 @@ def _run() -> None:
             )
 
         current = {"ref": None}
-        quit_listener = GracefulQuitListener(
-            on_request=lambda: logger.warning(COLOR.yellow(
+        worker_stop_event = threading.Event()
+
+        def _on_worker_quit() -> None:
+            worker_stop_event.set()
+            logger.warning(COLOR.yellow(
                 f"[Quit Requested] Finishing '{current['ref']}' before stopping. Press Ctrl+C to abort immediately."
             ))
-        )
+
+        quit_listener = GracefulQuitListener(on_request=_on_worker_quit)
         quit_listener.start()
         logger.info(COLOR.cyan(f"[Worker] Starting secondary worker parser loop (node: '{node_id}')..."))
         preferred_chain = None
@@ -665,25 +976,15 @@ def _run() -> None:
         gp._active_task_id = None
         gp._active_dist_task_id = None
         worker_exit_code = 0
-        worker_nets: list[int] = [int(network_id)]
-        for _rp, net_id, _rid in repo_meta_by_name.values():
-            if int(net_id) not in worker_nets:
-                worker_nets.append(int(net_id))
-        worker_schedulers = [
-            DistributedTaskScheduler(
-                G.DB,
-                net_id,
-                node_id,
-                role,
-                heartbeat_timeout=lease_ttl,
-                max_priority=distributed.PRIORITY_WORKER_MAX,
-            )
-            for net_id in worker_nets
-        ]
+        worker_nets = _build_worker_nets(network_id, repo_meta_by_name)
+        worker_schedulers = _build_worker_schedulers(
+            worker_nets, node_id, role, lease_ttl, max_priority=distributed.PRIORITY_WORKER_MAX
+        )
         last_git_sync = time.monotonic()
         released_missing_worker: set[int] = set()
+        worker_once = bool(getattr(args, "worker_once", False))
         try:
-            while not G.is_deadline_exceeded() and not quit_listener.requested.is_set():
+            while not G.is_deadline_exceeded() and not worker_stop_event.is_set() and not quit_listener.requested.is_set():
                 if auto_git_sync and (time.monotonic() - last_git_sync) >= git_update_interval and _is_git_repo_dir(repo_path):
                     last_git_sync = time.monotonic()
                     sync_res = sync_git_repository(repo_path, raise_on_error=False)
@@ -709,133 +1010,38 @@ def _run() -> None:
                         )
 
                 if task is not None and task.get("_queue") == "distributed_tasks":
-                    t_id = int(task["task_id"])
-                    t_type = str(task.get("task_type") or "stable")
-                    ref_name = str(task["ref_name"])
-                    b_name = str(task.get("base_ref_name") or "")
-                    b_cid = int(task.get("base_commit_id") or 0)
-                    cid = int(task.get("commit_id") or 0)
                     preferred_track = str(task.get("track_name") or "") or None
-                    t_repo_name = str(task.get("repo_name") or "")
-                    task_repo_path, task_net_id, task_repo_id = repo_meta_by_name.get(
-                        t_repo_name, (repo_path, network_id, repo_id)
+                    outcome = _execute_distributed_task(
+                        task,
+                        active_scheduler,
+                        role_label="Worker",
+                        node_id=node_id,
+                        role=role,
+                        repo_path=repo_path,
+                        network_id=network_id,
+                        repo_id=repo_id,
+                        fallback_repo_name=fallback_repo_name,
+                        repo_meta_by_name=repo_meta_by_name,
+                        auto_git_sync=auto_git_sync,
+                        repo_entries=repo_entries,
+                        cap_include_rc=cap_include_rc,
+                        poll_interval=poll_interval,
+                        stop_event=worker_stop_event,
+                        heartbeat_daemon=heartbeat_daemon,
+                        current=current,
+                        released_missing=released_missing_worker,
+                        version_states=version_states,
+                        release_missing_stops=worker_once,
+                        raise_on_systemic=False,
                     )
-
-                    aux_step = step_tasks.step_for_task_type(t_type)
-                    is_repo_task = aux_step is not None and aux_step.scope == step_tasks.SCOPE_REPO
-                    if (
-                        not is_repo_task
-                        and _is_git_repo_dir(task_repo_path)
-                        and not verify_local_ref_exists(task_repo_path, ref_name)
-                    ):
-                        logger.warning(COLOR.yellow(
-                            f"[Worker] Ref '{ref_name}' not found locally in '{task_repo_path}'; releasing task {t_id}."
-                        ))
-                        active_scheduler.release(t_id, f"Ref '{ref_name}' missing in local mirror")
-                        updated_local = False
-                        if auto_git_sync:
-                            sync_res = sync_git_repository(task_repo_path, raise_on_error=False)
-                            updated_local = bool(sync_res.updated)
-                            with G.DB() as db:
-                                _register_node_capabilities(
-                                    db, node_id, network_id, role, repo_entries, repo_path, cap_include_rc,
-                                    repo_meta_by_name=repo_meta_by_name,
-                                )
+                    if outcome == "missing_ref":
                         preferred_track = None
-                        if t_id in released_missing_worker and not updated_local:
-                            if getattr(args, "worker_once", False):
-                                break
-                            time.sleep(min(5.0, float(poll_interval)))
-                        released_missing_worker.add(t_id)
                         continue
-
-                    if t_type in distributed.VERSION_TASK_TYPES and b_name and b_cid <= 0:
-                        with G.DB() as db:
-                            b_cid = _resolve_base_commit_id_for_task(
-                                db, task_net_id, task_repo_id, t_repo_name or fallback_repo_name, b_name, b_cid
-                            )
-
-                    gp.VID = 0
-                    gp._active_task_id = None
-                    gp._active_dist_task_id = t_id
-                    current["ref"] = ref_name
-                    heartbeat_daemon.set_active(cid, dist_task_id=t_id)
-                    logger.info(COLOR.green(
-                        f"[Worker] Processing distributed task {t_id} ({t_type}: '{ref_name}', track: '{preferred_track}', "
-                        f"repo: '{t_repo_name or 'default'}', base: '{b_name}', base_cid: {b_cid}, commit_id: {cid})."
-                    ))
-                    parse_finished = False
-                    try:
-                        if aux_step is not None:
-                            # An independent step (pipeline/step_tasks.py): the version it belongs to is ingested
-                            # already, so a failure is retried with backoff and never rolls anything back
-                            resolve_git_network_and_repo(task_repo_path, repo_name=t_repo_name or None)
-                            step_result = step_tasks.run_step_task(task, task_repo_path, task_repo_id)
-                            parse_finished = True
-                            heartbeat_daemon.clear_active()
-                            with G.DB() as db:
-                                action = step_tasks.finish_step_task(active_scheduler, task, step_result, db=db)
-                                if step_result.status in (step_tasks.STATUS_INCAPABLE, step_tasks.STATUS_DISABLED):
-                                    _register_node_capabilities(
-                                        db, node_id, network_id, role, repo_entries, repo_path, cap_include_rc,
-                                        repo_meta_by_name=repo_meta_by_name,
-                                    )
-                            logger.info(
-                                f"[Worker] Step task {t_id} ({t_type}: '{ref_name}') {step_result.status}"
-                                f"{': ' + step_result.detail if step_result.detail else ''} -> {action}."
-                            )
-                        elif t_type == distributed.TASK_TYPE_PREPARSE:
-                            with git_repo_lock(task_repo_path, exclusive=False):
-                                pp_summary = processing_unified_preparse(task_repo_path, task_repo_id, tags=[ref_name])
-                            parse_finished = True
-                            heartbeat_daemon.clear_active()
-                            step_tasks.queue_followups_safely(task, cid, step_tasks.preparse_outcomes(pp_summary))
-                            ok = active_scheduler.complete(t_id, cid, ref_name=ref_name)
-                            if not ok:
-                                logger.warning(COLOR.yellow(f"[Worker] Distributed pre-parse task {t_id} claim was lost before completion."))
-                        else:
-                            gp.Old_VID = b_cid if (b_name and b_cid > 0) else 0
-                            gp.Old_Version_Name = b_name if (b_name and b_cid > 0) else EMPTY_TREE
-                            completed = update(ref_name, repo_path=task_repo_path)
-                            if completed is False:
-                                logger.warning(COLOR.yellow(
-                                    f"[Worker] Halted '{ref_name}' on execution deadline; rolling back and releasing task {t_id}."
-                                ))
-                                with G.DB() as db:
-                                    _rollback_and_clean_ingest_state(db, task_net_id, getattr(gp, "VID", 0))
-                                    active_scheduler.release(t_id, "Execution deadline reached", db=db)
-                                break
-                            parse_finished = True
-                            heartbeat_daemon.clear_active()
-                            # Steps that failed or cannot run here become follow-up tasks; the version completes
-                            step_tasks.queue_followups_safely(task, getattr(gp, "VID", cid))
-                            ok = active_scheduler.complete(t_id, getattr(gp, "VID", cid), ref_name=ref_name)
-                            if not ok:
-                                logger.warning(COLOR.yellow(f"[Worker] Distributed task {t_id} claim was lost/revoked before completion."))
-                    except SystemicParseError as e:
-                        with G.DB() as db:
-                            _rollback_and_clean_ingest_state(db, task_net_id, getattr(gp, "VID", 0))
-                            active_scheduler.release(t_id, f"Released by {node_id}: {e}", db=db)
-                        logger.critical(COLOR.red(
-                            f"[Worker] Stopping: '{ref_name}' failed with one error across most files, so every task "
-                            "would fail the same way on this node. Fix the cause above and restart the worker."
-                        ))
+                    if outcome in ("stop", "deadline"):
+                        break
+                    if outcome == "systemic_error":
                         worker_exit_code = 1
                         break
-                    except Exception as e:
-                        if parse_finished:
-                            logger.error(
-                                f"[Worker] Failed finalizing distributed task {t_id} ('{ref_name}') after ingest: {e}",
-                                exc_info=True,
-                            )
-                        else:
-                            logger.error(f"[Worker] Failed distributed task {t_id} ('{ref_name}'): {e}", exc_info=True)
-                            with G.DB() as db:
-                                _rollback_and_clean_ingest_state(db, task_net_id, getattr(gp, "VID", 0))
-                                active_scheduler.fail(t_id, str(e), db=db)
-                    finally:
-                        gp._active_dist_task_id = None
-                        heartbeat_daemon.clear_active()
                 elif task is not None:
                     t_id = task["task_id"]
                     ref_name = task["ref_name"]
@@ -933,6 +1139,9 @@ def _run() -> None:
         return
 
     master_repo_name = fallback_repo_name
+    master_start_ref = None
+    delegate_stable = True
+    master_delegate_branches_arg = None
     if role == distributed.ROLE_MASTER:
         # Release tags the chains are built from: the documented default list starts at v3.0, a run that
         # starts at an older release takes the list from there
@@ -944,7 +1153,9 @@ def _run() -> None:
             if len(from_start) > 1:
                 all_tags = from_start
         delegate_stable = bool(getattr(args, "delegate_stable", True))
-        branch_refs = distributed.delegated_branches(getattr(args, "delegate_branches", None), repo_path)
+        master_delegate_branches_arg = getattr(args, "delegate_branches", None)
+        branch_refs = distributed.delegated_branches(master_delegate_branches_arg, repo_path)
+        master_start_ref = target_refs[0] if (target_refs and not is_branch_pipeline) else None
         with G.DB() as db:
             _register_node_capabilities(
                 db, node_id, network_id, role, repo_entries, repo_path, cap_include_rc,
@@ -957,7 +1168,7 @@ def _run() -> None:
                     repo_id,
                     master_repo_name,
                     repo_path,
-                    start_ref=target_refs[0] if (target_refs and not is_branch_pipeline) else None,
+                    start_ref=master_start_ref,
                     include_pre_releases=cap_include_rc,
                     delegate_stable=delegate_stable,
                     delegate_branches=branch_refs,
@@ -977,8 +1188,8 @@ def _run() -> None:
         # release tag (core/distributed.py partition_master_refs)
         target_refs, delegated_refs = distributed.partition_master_refs(target_refs, all_tags, delegate_stable, branch_refs)
         logger.info(COLOR.cyan(
-            f"[Master] Parsing {len(target_refs)} mainline/trunk ref(s); {len(delegated_refs)} stable/next/branch "
-            f"ref(s) of this run are published as tasks for workers."
+            f"[Master] Prioritizing {len(target_refs)} mainline/trunk ref(s); {len(delegated_refs)} stable/next/branch "
+            f"ref(s) are published for workers and eligible for fallback."
         ))
 
     # Release statistics of every release tag (core/API.md section 10); --release-stats does only this
@@ -1061,6 +1272,13 @@ def _run() -> None:
         with G.DB() as db:
             version_states = ingest_state.fetch_repo_version_states(db, repo_id, network_id)
 
+    use_master_queue = (
+        role == distributed.ROLE_MASTER
+        and not is_branch_pipeline
+        and not bool(getattr(args, "ref", None))
+        and _is_git_repo_dir(repo_path)
+    )
+
     if is_branch_pipeline:
         unparsed_branches = [ref for ref in target_refs if version_states.get(ref, (0, "new"))[1] != "done"]
         if not unparsed_branches:
@@ -1096,12 +1314,12 @@ def _run() -> None:
             else:
                 break
 
-        if resume_idx == len(target_refs):
+        if resume_idx == len(target_refs) and not use_master_queue:
             logger.info(COLOR.green(f"[Release Pipeline] All {len(target_refs)} version(s) already completed in DB. Nothing to parse."))
             G.emergency_shutdown(0)
             return
 
-        if resume_idx > 0:
+        if resume_idx > 0 and resume_idx < len(target_refs):
             last_ref = target_refs[resume_idx - 1]
             last_cid = version_states[last_ref][0]
             gp.Old_VID = last_cid
@@ -1133,28 +1351,27 @@ def _run() -> None:
             target_refs = target_refs[resume_idx:]
 
     if dry_run:
-        logger.info(COLOR.cyan(f"[Release Pipeline - Dry Run] Would resume parsing at '{target_refs[0]}'. Halting without making changes."))
+        preview_ref = target_refs[0] if target_refs else "(queue)"
+        logger.info(COLOR.cyan(f"[Release Pipeline - Dry Run] Would resume parsing at '{preview_ref}'. Halting without making changes."))
         G.emergency_shutdown(0)
         return
 
     # Interactive terminals: pressing 'q' finishes the version being parsed, then quits
     current = {"ref": None}
-    quit_listener = GracefulQuitListener(
-        on_request=lambda: logger.warning(COLOR.yellow(
+    stop_event = threading.Event()
+
+    def _on_quit_requested() -> None:
+        stop_event.set()
+        logger.warning(COLOR.yellow(
             f"[Quit Requested] Finishing '{current['ref']}' before stopping; remaining versions are skipped. "
             "Press Ctrl+C to abort immediately."
         ))
-    )
+
+    quit_listener = GracefulQuitListener(on_request=_on_quit_requested)
     if quit_listener.start():
         logger.info(COLOR.cyan("[Release Pipeline] Press 'q' at any time to finish the current version and quit."))
 
     try:
-        use_master_queue = (
-            role == distributed.ROLE_MASTER
-            and not is_branch_pipeline
-            and not bool(getattr(args, "ref", None))
-            and _is_git_repo_dir(repo_path)
-        )
         if use_master_queue:
             master_scheduler = DistributedTaskScheduler(
                 G.DB,
@@ -1164,129 +1381,203 @@ def _run() -> None:
                 heartbeat_timeout=lease_ttl,
                 repo_name=master_repo_name,
                 min_priority=distributed.PRIORITY_MAIN,
+                task_types=distributed.VERSION_TASK_TYPES,
             )
-            claimed_count = 0
+            worker_nets = _build_worker_nets(network_id, repo_meta_by_name)
+            fallback_version_schedulers = _build_worker_schedulers(
+                worker_nets,
+                node_id,
+                role,
+                lease_ttl,
+                max_priority=distributed.PRIORITY_WORKER_MAX,
+                task_types=distributed.VERSION_TASK_TYPES,
+            )
+            fallback_preparse_schedulers = _build_worker_schedulers(
+                worker_nets,
+                node_id,
+                role,
+                lease_ttl,
+                max_priority=distributed.PRIORITY_WORKER_MAX,
+                task_types=(distributed.TASK_TYPE_PREPARSE,),
+            )
+            all_parse_schedulers = (
+                master_scheduler,
+                *fallback_version_schedulers,
+                *fallback_preparse_schedulers,
+            )
+
+            def _should_stop_master() -> bool:
+                return G.is_deadline_exceeded() or stop_event.is_set() or quit_listener.requested.is_set()
+
+            def _sync_master_queue() -> None:
+                if not _is_git_repo_dir(repo_path):
+                    return
+                with G.DB() as db:
+                    _register_node_capabilities(
+                        db, node_id, network_id, role, repo_entries, repo_path, cap_include_rc,
+                        repo_meta_by_name=repo_meta_by_name,
+                    )
+                    enq_res = sync_and_enqueue_repo_tasks(
+                        db,
+                        network_id,
+                        repo_id,
+                        master_repo_name,
+                        repo_path,
+                        start_ref=master_start_ref,
+                        include_pre_releases=cap_include_rc,
+                        delegate_stable=delegate_stable,
+                        delegate_branches=master_delegate_branches_arg,
+                        enqueue_main=True,
+                        enqueue_preparse=bool(kernel_repo),
+                        is_kernel=kernel_repo,
+                        repo_feature_lookup=feature_enabled,
+                        skip_repo_steps=_skipped_repo_steps(args),
+                    )
+                    if enq_res["enqueued"]:
+                        logger.info(COLOR.cyan(
+                            f"[Master] Queue sync published {enq_res['enqueued']} new/updated task(s) "
+                            f"for '{master_repo_name}'."
+                        ))
+
             refreshed_caps = False
             released_missing: set[int] = set()
-            while not G.is_deadline_exceeded() and not quit_listener.requested.is_set():
-                pending_main = 0
-                with G.DB() as db:
-                    task = master_scheduler.claim_next(db)
-                    if task is None:
-                        pending_main = db.count_rows(
-                            "distributed_tasks",
-                            {
-                                "network_id": network_id,
-                                "repo_name": master_repo_name,
-                                "status": "pending",
-                                "priority": ge(distributed.PRIORITY_MAIN),
-                            },
-                        )
-                if task is None and pending_main > 0 and not refreshed_caps:
-                    refreshed_caps = True
-                    if auto_git_sync:
-                        sync_git_repository(repo_path, raise_on_error=False)
-                    with G.DB() as db:
-                        _register_node_capabilities(
-                            db, node_id, network_id, role, repo_entries, repo_path, cap_include_rc,
-                            repo_meta_by_name=repo_meta_by_name,
-                        )
-                        task = master_scheduler.claim_next(db)
-                if task is None:
-                    if pending_main > 0:
-                        logger.warning(COLOR.yellow(
-                            f"[Master] Stopping after {claimed_count} task(s): {pending_main} pending "
-                            f"priority>={distributed.PRIORITY_MAIN} task(s) remain in distributed_tasks "
-                            f"for '{master_repo_name}' with unmatched capabilities or unmet base dependencies."
-                        ))
-                    break
+            preferred_track: str | None = None
+            last_git_sync = time.monotonic()
+            idle_logged = False
+            wait_seconds = (
+                max(1, int(poll_interval))
+                if isinstance(poll_interval, int) and poll_interval > 0
+                else distributed.DEFAULT_POLL_INTERVAL
+            )
 
-                claimed_count += 1
-                refreshed_caps = False
-                t_id = int(task["task_id"])
-                ref = str(task["ref_name"])
-                cid = int(task.get("commit_id") or 0)
-                if not verify_local_ref_exists(repo_path, ref):
-                    logger.warning(COLOR.yellow(
-                        f"[Master] Ref '{ref}' not found locally in '{repo_path}'; releasing task {t_id}."
-                    ))
-                    with G.DB() as db:
-                        master_scheduler.release(t_id, f"Ref '{ref}' missing in local mirror", db=db)
-                    if auto_git_sync:
-                        sync_git_repository(repo_path, raise_on_error=False)
-                    with G.DB() as db:
-                        _register_node_capabilities(
-                            db, node_id, network_id, role, repo_entries, repo_path, cap_include_rc,
-                            repo_meta_by_name=repo_meta_by_name,
-                        )
-                    if t_id in released_missing:
-                        logger.error(COLOR.red(
-                            f"[Master] Stopping: task {t_id} ('{ref}') still missing locally after capability refresh."
-                        ))
-                        break
-                    released_missing.add(t_id)
-                    continue
+            with distributed.graceful_shutdown_signals(stop_event):
+                while not _should_stop_master():
+                    if auto_git_sync and (time.monotonic() - last_git_sync) >= git_update_interval and _is_git_repo_dir(repo_path):
+                        last_git_sync = time.monotonic()
+                        sync_res = sync_git_repository(repo_path, raise_on_error=False)
+                        if sync_res.updated:
+                            refreshed_caps = False
+                            idle_logged = False
+                            _sync_master_queue()
 
-                b_name = str(task.get("base_ref_name") or "")
-                with G.DB() as db:
-                    b_cid = _resolve_base_commit_id_for_task(
-                        db, network_id, repo_id, master_repo_name, b_name, task.get("base_commit_id")
-                    )
-                gp.VID = 0
-                gp.Old_VID = b_cid if (b_name and b_cid > 0) else 0
-                gp.Old_Version_Name = b_name if (b_name and b_cid > 0) else EMPTY_TREE
-                current["ref"] = ref
-                gp._active_dist_task_id = t_id
-                if (ref.startswith("1da177") or ref in ("v2.6.12-rc2", "2.6.12-rc2")) and (
-                    gp.Old_VID == 0 or not gp.Old_Version_Name or gp.Old_Version_Name == EMPTY_TREE
-                ):
-                    for hist_ref in ("v2.6.12-rc1", "history/master"):
-                        if hist_ref in version_states and version_states[hist_ref][1] == "done":
-                            gp.Old_VID = version_states[hist_ref][0]
-                            gp.Old_Version_Name = hist_ref
-                            logger.info(
-                                f"[Mainline Bridge] Linking initial git commit '{ref}' incrementally to completed history tip '{hist_ref}' (commit_id {gp.Old_VID})."
+                    with G.DB() as db:
+                        task, active_scheduler, is_reserved = claim_master_with_fallback(
+                            db,
+                            master_scheduler,
+                            fallback_version_schedulers,
+                            fallback_preparse_schedulers,
+                            preferred_track=preferred_track,
+                        )
+                        if task is None and not refreshed_caps:
+                            has_pending_parse = db.row_exists(
+                                "distributed_tasks",
+                                {
+                                    "network_id": worker_nets,
+                                    "status": "pending",
+                                    "task_type": list(distributed.PARSE_TASK_TYPES),
+                                },
                             )
-                            break
-                if heartbeat_daemon is not None:
-                    heartbeat_daemon.set_active(cid, dist_task_id=t_id)
-                logger.info(COLOR.cyan(
-                    f"[Master] Claimed priority-{task.get('priority', 10)} task {t_id}: '{ref}' "
-                    f"(base: '{gp.Old_Version_Name}', base_cid: {gp.Old_VID})."
-                ))
-                parse_finished = False
-                try:
-                    completed = update(ref, repo_path=repo_path)
-                    if completed is False:
+                        else:
+                            has_pending_parse = False
+
+                    if task is None and has_pending_parse and not refreshed_caps:
+                        refreshed_caps = True
+                        if auto_git_sync and _is_git_repo_dir(repo_path):
+                            sync_res = sync_git_repository(repo_path, raise_on_error=False)
+                            if sync_res.updated:
+                                _sync_master_queue()
                         with G.DB() as db:
-                            _rollback_and_clean_ingest_state(db, network_id, getattr(gp, "VID", 0))
-                            master_scheduler.release(t_id, "Execution deadline reached", db=db)
-                        break
-                    parse_finished = True
-                    if heartbeat_daemon is not None:
-                        heartbeat_daemon.clear_active()
-                    step_tasks.queue_followups_safely(task, getattr(gp, "VID", cid))
-                    master_scheduler.complete(t_id, getattr(gp, "VID", cid), ref_name=ref)
-                except SystemicParseError as exc:
-                    with G.DB() as db:
-                        _rollback_and_clean_ingest_state(db, network_id, getattr(gp, "VID", 0))
-                        master_scheduler.release(t_id, f"Released by {node_id}: {exc}", db=db)
-                    raise
-                except Exception as exc:
-                    if parse_finished:
-                        logger.error(
-                            f"[Master] Failed finalizing completed task {t_id} ('{ref}') after ingest: {exc}",
-                            exc_info=True,
+                            _register_node_capabilities(
+                                db, node_id, network_id, role, repo_entries, repo_path, cap_include_rc,
+                                repo_meta_by_name=repo_meta_by_name,
+                            )
+                            task, active_scheduler, is_reserved = claim_master_with_fallback(
+                                db,
+                                master_scheduler,
+                                fallback_version_schedulers,
+                                fallback_preparse_schedulers,
+                                preferred_track=preferred_track,
+                            )
+
+                    if task is not None and active_scheduler is not None:
+                        idle_logged = False
+                        refreshed_caps = False
+                        if is_reserved or task.get("task_type") == distributed.TASK_TYPE_PREPARSE:
+                            preferred_track = None
+                        else:
+                            preferred_track = str(task.get("track_name") or "") or None
+                        outcome = _execute_distributed_task(
+                            task,
+                            active_scheduler,
+                            role_label="Master",
+                            node_id=node_id,
+                            role=role,
+                            repo_path=repo_path,
+                            network_id=network_id,
+                            repo_id=repo_id,
+                            fallback_repo_name=master_repo_name,
+                            repo_meta_by_name=repo_meta_by_name,
+                            auto_git_sync=auto_git_sync,
+                            repo_entries=repo_entries,
+                            cap_include_rc=cap_include_rc,
+                            poll_interval=poll_interval,
+                            stop_event=stop_event,
+                            heartbeat_daemon=heartbeat_daemon,
+                            current=current,
+                            released_missing=released_missing,
+                            version_states=version_states,
+                            release_missing_stops=False,
+                            on_repo_updated=_sync_master_queue,
+                            raise_on_systemic=True,
                         )
-                    else:
-                        with G.DB() as db:
-                            _rollback_and_clean_ingest_state(db, network_id, getattr(gp, "VID", 0))
-                            master_scheduler.fail(t_id, str(exc), db=db)
-                    raise
-                finally:
-                    gp._active_dist_task_id = None
-                    if heartbeat_daemon is not None:
-                        heartbeat_daemon.clear_active()
+                        if outcome == "missing_ref":
+                            preferred_track = None
+                            continue
+                        if outcome in ("stop", "deadline"):
+                            break
+                        continue
+
+                    preferred_track = None
+                    with G.DB() as db:
+                        parse_done = are_parse_tasks_drained(
+                            db,
+                            all_parse_schedulers,
+                            worker_timeout=lease_ttl,
+                            parse_task_types=distributed.PARSE_TASK_TYPES,
+                        )
+                    if parse_done:
+                        ran_aux = _drain_master_aux_tasks_for_repos(
+                            repo_entries,
+                            repo_meta_by_name,
+                            master_repo_name,
+                            repo_path,
+                            network_id,
+                            repo_id,
+                            node_id,
+                            role,
+                            lease_ttl,
+                            _should_stop_master,
+                            heartbeat_daemon,
+                        )
+                        if ran_aux:
+                            idle_logged = False
+                        if not idle_logged and not _should_stop_master():
+                            logger.info(COLOR.cyan(
+                                "[Master] All parse tasks complete; staying active in polling loop for new work..."
+                            ))
+                            idle_logged = True
+                    elif not idle_logged and not _should_stop_master():
+                        logger.info("[Master] Waiting on active workers or pending dependencies; polling...")
+                        idle_logged = True
+
+                    if _should_stop_master():
+                        break
+                    remaining = G.get_time_remaining()
+                    sleep_for = float(wait_seconds) if remaining is None else min(float(wait_seconds), max(0.0, remaining))
+                    if remaining is not None and sleep_for <= 0:
+                        break
+                    if _wait_for_poll(stop_event, sleep_for):
+                        break
         else:
             total_targets = len(target_refs)
             for ref_idx, ref in enumerate(target_refs):
@@ -1333,10 +1624,10 @@ def _run() -> None:
                 finally:
                     if heartbeat_daemon is not None:
                         heartbeat_daemon.clear_active()
-        if role == distributed.ROLE_MASTER and node_id:
+        if role == distributed.ROLE_MASTER and node_id and not use_master_queue:
             _drain_master_aux_tasks(
                 network_id, node_id, role, master_repo_name, repo_path, repo_id, lease_ttl,
-                lambda: G.is_deadline_exceeded() or quit_listener.requested.is_set(),
+                lambda: G.is_deadline_exceeded() or stop_event.is_set() or quit_listener.requested.is_set(),
                 heartbeat_daemon,
             )
     except MemoryError:

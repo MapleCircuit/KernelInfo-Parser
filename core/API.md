@@ -25,24 +25,24 @@ agents.
   - 5.4. Subsystem Verification & Regression Suite (`unit_test/test_table_handling.py`) [L912-L934]
   - 5.5. Test Runner CLI (`python3 main.py -u`, `unit_test/runner.py`) [L935-L958]
 - 6. End-to-End Inter-Module Execution Lifecycle [L959-L1106]
-- 7. Configuration & SSH Port Forwarding Subsystem (`core/config.py` & `core/ssh_tunnel.py`) [L1107-L1543]
-  - 7.1. Unified Configuration Hierarchy [L1109-L1242]
-  - 7.1.1. Repository Auto-Detection & Selection [L1243-L1308]
-  - 7.2. SSH Tunnel Manager (`SSHTunnelManager`) [L1309-L1378]
-  - 7.3. Interactive Terminal User Interface (TUI) Configuration Subsystem (`core/tui/`) [L1379-L1428]
-  - 7.4. Cross-Chunk Deduplication & Multiprocessing Fork Safety [L1429-L1543]
-- 8. Mailing List Commit Resolver Subsystem (`parser/mailing_list/`) [L1544-L1820]
-  - 8.1. High-Level Architecture [L1546-L1589]
-  - 8.2. Relational Schema Mapping (Table 43: `m_commit_email`) [L1590-L1615]
-  - 8.3. Public-Inbox Storage & Micro-Daemon (`ml_store.py` & `ml_server.py`) [L1616-L1820]
-- 9. CVE List Ingestion (`parser/cve/`) [L1821-L1877]
-- 10. Release Statistics (`parser/git_ast/release_stats.py`) [L1878-L1947]
-- 11. Distributed Multi-Computer Parsing (`core/distributed.py`) [L1948-L2097]
-  - 11.1. Operational Modes, DB Queue & Singleton Security [L1956-L1987]
-  - 11.2. Concurrency Guarantees & ID Block Leasing [L1988-L2032]
-  - 11.3. Surgical Range-Isolated Crash Recovery [L2033-L2080]
-  - 11.4. Independent Steps as Auxiliary Tasks (`pipeline/step_tasks.py`) [L2081-L2097]
-- 12. Backfills of Derived Tables (`core/backfills.py`) [L2098-L2145]
+- 7. Configuration & SSH Port Forwarding Subsystem (`core/config.py` & `core/ssh_tunnel.py`) [L1107-L1545]
+  - 7.1. Unified Configuration Hierarchy [L1109-L1244]
+  - 7.1.1. Repository Auto-Detection & Selection [L1245-L1310]
+  - 7.2. SSH Tunnel Manager (`SSHTunnelManager`) [L1311-L1380]
+  - 7.3. Interactive Terminal User Interface (TUI) Configuration Subsystem (`core/tui/`) [L1381-L1430]
+  - 7.4. Cross-Chunk Deduplication & Multiprocessing Fork Safety [L1431-L1545]
+- 8. Mailing List Commit Resolver Subsystem (`parser/mailing_list/`) [L1546-L1822]
+  - 8.1. High-Level Architecture [L1548-L1591]
+  - 8.2. Relational Schema Mapping (Table 43: `m_commit_email`) [L1592-L1617]
+  - 8.3. Public-Inbox Storage & Micro-Daemon (`ml_store.py` & `ml_server.py`) [L1618-L1822]
+- 9. CVE List Ingestion (`parser/cve/`) [L1823-L1879]
+- 10. Release Statistics (`parser/git_ast/release_stats.py`) [L1880-L1949]
+- 11. Distributed Multi-Computer Parsing (`core/distributed.py`) [L1950-L2099]
+  - 11.1. Operational Modes, DB Queue & Singleton Security [L1958-L1989]
+  - 11.2. Concurrency Guarantees & ID Block Leasing [L1990-L2034]
+  - 11.3. Surgical Range-Isolated Crash Recovery [L2035-L2082]
+  - 11.4. Independent Steps as Auxiliary Tasks (`pipeline/step_tasks.py`) [L2083-L2099]
+- 12. Backfills of Derived Tables (`core/backfills.py`) [L2100-L2147]
 <!-- toc:end -->
 
 ---
@@ -1170,6 +1170,8 @@ Main Process (STEP 6.1+: Post-Processing Subsystems) TableEngine (G.TE)         
     a retry round, capped by `worker_batch_timeout_s`; 0 keeps `worker_batch_timeout_s`)
     (`table_engine`, `memory_mode`, `mem_max`: memory guard ceiling in GB, `--mm` overrides it, 0 disables the guard, `hugepages`, `preload_flush_mb`: MB of preloaded
     rows held on the heap before they are packed into a shared-memory segment, env `PRELOAD_FLUSH_MB`;
+    `preload_workers`: default 4, env `PRELOAD_WORKERS`, forked workers used for multi-core parallel preload
+    of large `te_cached` tables;
     `cache_max_table_mb`: ceiling (MB) on the size of one TE-cached table, a bigger one is read straight from
     the database instead of being cached, 0 for no ceiling, env `CACHE_MAX_TABLE_MB`, flag
     `--cache-max-table-mb`) and `symbol_layout` (`"tag"`, default: symbol rows stored once per tag; `"blob"`:
@@ -1956,7 +1958,7 @@ strict local capability matching, and singleton PID lock exclusivity.
 ### 11.1. Operational Modes, DB Queue & Singleton Security
 - **Operational Roles (`--role` / `parser.distributed.role`)**:
   - `standalone` (default when `parser.distributed.enabled = false`): Single-machine multi-core execution with no cluster coordination.
-  - `master`: Singleton high-performance lead node. Acquires an exclusive PID lock (`SingletonProcessLock`) and singleton `m_parse_node` registration, optionally synchronizes local Git mirrors via `git remote update --prune`, registers per-network local capabilities, publishes prioritized tasks exclusively into `distributed_tasks` via `sync_and_enqueue_repo_tasks()` (including the repository-level CVE list and release statistics tasks, §11.4), and pulls highest-priority tasks (`priority >= 10`) via `DistributedTaskScheduler`, resolving `Old_VID` / `Old_Version_Name` from each claimed task's completed base. Before it exits, it runs the auxiliary tasks of its repository it can claim and no worker took (`_drain_master_aux_tasks()`).
+  - `master`: Singleton high-performance lead node. Acquires an exclusive PID lock (`SingletonProcessLock`) and singleton `m_parse_node` registration, optionally synchronizes local Git mirrors via `git remote update --prune`, registers per-network local capabilities, publishes prioritized tasks exclusively into `distributed_tasks` via `sync_and_enqueue_repo_tasks()` (including the repository-level CVE list and release statistics tasks, §11.4), and runs a persistent coordination and parse loop via `claim_master_with_fallback()`: on each cycle it checks ready master-reserved tasks (`priority >= PRIORITY_MAIN`) first, falls back to worker-eligible parse tasks (`VERSION_TASK_TYPES`, then `preparse`, `priority <= PRIORITY_WORKER_MAX`) enforcing the same `distributed_worker_capabilities` and local-ref checks as workers, and re-prioritizes reserved tasks on every subsequent cycle. Once all parse work across its networks completes (`are_parse_tasks_drained()`), it drains claimable auxiliary tasks (`_drain_master_aux_tasks()`) without exiting and stays alive in a daemon-like polling loop (`poll_interval`, periodic `git_auto_update` with delta task publishing, and zombie sweep) until explicit shutdown (`GracefulQuitListener`, `SIGINT`/`SIGTERM`, or execution deadline).
   - `worker`: Distributed execution node. Synchronizes local Git mirrors, inspects and registers local per-network repo/track/ordinal capabilities in `distributed_worker_capabilities`, verifies local ref availability, and claims compatible non-main tasks (`priority <= PRIORITY_WORKER_MAX = 9`: repository-level CVE / release statistics tasks first, then stable chains, branches, `next`, step follow-ups, and `preparse`) via capability-joined SQL queries. Workers fall back to the legacy `m_parse_task` table only when `distributed_tasks` contains zero rows for the primary network.
   - `daemon` (`pipeline/daemon.py`): Singleton continuous background coordinator and Git watcher. Acquires an exclusive PID lock and singleton `m_parse_node` registration, periodically runs `flock`-protected `git remote update --prune`, detects new upstream tags, commits, and moved branches against `core/ingest_state.py` (`fetch_repo_ref_hashes()`), sweeps expired zombie tasks, and publishes prioritized delta updates into `distributed_tasks` without invoking heavy file parsing (`update()` or `_preflight_libclang()`).
 - **Pure-DB Task Queue (`distributed_tasks`)**:
@@ -2092,7 +2094,7 @@ strict local capability matching, and singleton PID lock exclusivity.
 - **Partial success of a version task**: `update()` resets `gp.step_outcomes`; Step 6.5 (`inline_step_gate("mailing_list")`: a distributed node without the capability skips the step without opening a client) and the KAPI tail record their outcome, a `preparse` task maps its per-tag errors (`kapi:` to `kapi`, the rest to `insights`, `preparse_outcomes()`). Only `incapable` and `failed` outcomes of version-scope steps become follow-ups: the worker (or master) publishes them with `queue_followups_safely()` before completing the version task, so dependent versions unlock as usual. A follow-up copies the version's `repo_id`, `repo_name`, `ref_name`, `track_name`, `target_sha`, `commit_id`, `base_ref_name`, `base_commit_id`, and `seq_order`, and takes the step's task type, `PRIORITY_FOLLOWUP`, and `required_capability`; the unique key deduplicates it. A disabled or skipped step publishes nothing. A standalone run logs the steps it ingested a version without (`summarize_standalone_failures()`).
 - **Repository-level tasks**: `sync_and_enqueue_repo_tasks(repo_feature_lookup=...)` (master and daemon; `--no-cve` / `--no-release-stats` leave a step out) publishes `repo_cve` and `repo_release_stats` (`ref_name = "@repo"`, no `track_name`, `PRIORITY_REPO`) through `enqueue_repo_tasks()`. Their `target_sha` is `repo_fingerprint()`: a digest of the repository's tags, plus for the CVE list the enqueuing node's clone HEAD and the `cve.task_interval` period (default 86400 s); a row is written only when missing or its fingerprint moved (a claimed row is left to its owner), so a completed task reopens only on change.
 - **Capabilities**: `local_step_capabilities()` advertises a step for a repository when it is enabled in the node's configuration and its probe passes (`_register_node_capabilities()` attaches them as `steps`; `register_worker_capabilities()` replaces the node's `distributed_worker_step_caps` rows). Missing a capability never keeps a node from claiming version tasks; it only keeps it from claiming that step's tasks.
-- **Execution**: the worker loop runs a claimed auxiliary task with `run_step_task()` (re-checking the feature and capability) and settles it with `finish_step_task()`: `ok` / `skipped` complete it (no dependent `base_commit_id` backfill), `failed` records a retry with exponential backoff (`retry_delay()`: 60 s doubling, capped at 3600 s; terminal `"failed"` after the step's `max_attempts`), `deferred` / `incapable` / `disabled` release it with backoff (and the node re-registers its capabilities). Repository tasks skip the local ref check. A master, before exiting, drains the auxiliary tasks of its repository it can claim (`drain_aux_tasks()`), so a cluster without capable workers still gets them.
+- **Execution**: the worker loop runs a claimed auxiliary task with `run_step_task()` (re-checking the feature and capability) and settles it with `finish_step_task()`: `ok` / `skipped` complete it (no dependent `base_commit_id` backfill), `failed` records a retry with exponential backoff (`retry_delay()`: 60 s doubling, capped at 3600 s; terminal `"failed"` after the step's `max_attempts`), `deferred` / `incapable` / `disabled` release it with backoff (and the node re-registers its capabilities). Repository tasks skip the local ref check. Once all reserved and fallback parse work completes (`are_parse_tasks_drained()`), the master drains the auxiliary tasks of its local repositories it can claim (`drain_aux_tasks()`) without terminating, so a cluster without capable workers still gets them even across idle-to-active cycles.
 - **Recovery rules**: auxiliary tasks never roll back or complete a version on zombie recovery (§11.1), never start or join a failure cascade (`_cascade_failed_dependents()` only follows version tasks), never satisfy a base dependency, and are not completed by `finish_version_ingest()` (which closes same-ref pending version tasks only).
 
 ## 12. Backfills of Derived Tables (`core/backfills.py`)

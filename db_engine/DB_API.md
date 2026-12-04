@@ -11,24 +11,24 @@ inserts/upserts, parallel table commits, declarative query specifications, and D
   - Neutral Errors (`db_engine/errors.py`) [L83-L110]
   - Capability Flags [L111-L126]
   - Core Drivers & Subsystem Components [L127-L149]
-- 2. Core Method Specifications [L150-L666]
+- 2. Core Method Specifications [L150-L684]
   - 2.1. Lifecycle, Session & Health [L152-L260]
-  - 2.2. Sequence Tracking & Single-Row CRUD [L261-L321]
-  - 2.3. Multi-Table Relational Views [L322-L331]
-  - 2.4. Batch Insert, Upsert & Parallel Commits [L332-L370]
-  - 2.5. DDL & Index Management [L371-L412]
-  - 2.6. Declarative Query Specification Primitives (`db_engine/spec.py`) [L413-L463]
-  - 2.7. Spec Read Primitives [L464-L491]
-  - 2.8. Spec Write Primitives [L492-L508]
-  - 2.9. Catalog & Server Introspection [L509-L524]
-  - 2.10. Schema Maintenance & View Registry (`db_engine/views.py`) [L525-L541]
-  - 2.11. Pipeline Intent Methods [L542-L559]
-  - 2.12. Webapp Read Session & Query Primitives (`db_engine/pool.py`) [L560-L585]
-  - 2.13. Embedded SQLite Store (`db_engine/sqlite_store.py`) [L586-L597]
-  - 2.14. Foreign SQLite Reader (`db_engine/foreign.py`) [L598-L605]
-  - 2.15. SQLiteDB (`db_engine/sqlite_db.py`) [L606-L666]
-- 3. Factory Resolver (`get_db_engine`) [L667-L688]
-- 4. Subsystem Verification & Regression Suite (`unit_test/test_db_engine.py`) [L689-L715]
+  - 2.2. Sequence Tracking & Single-Row CRUD [L261-L339]
+  - 2.3. Multi-Table Relational Views [L340-L349]
+  - 2.4. Batch Insert, Upsert & Parallel Commits [L350-L388]
+  - 2.5. DDL & Index Management [L389-L430]
+  - 2.6. Declarative Query Specification Primitives (`db_engine/spec.py`) [L431-L481]
+  - 2.7. Spec Read Primitives [L482-L509]
+  - 2.8. Spec Write Primitives [L510-L526]
+  - 2.9. Catalog & Server Introspection [L527-L542]
+  - 2.10. Schema Maintenance & View Registry (`db_engine/views.py`) [L543-L559]
+  - 2.11. Pipeline Intent Methods [L560-L577]
+  - 2.12. Webapp Read Session & Query Primitives (`db_engine/pool.py`) [L578-L603]
+  - 2.13. Embedded SQLite Store (`db_engine/sqlite_store.py`) [L604-L615]
+  - 2.14. Foreign SQLite Reader (`db_engine/foreign.py`) [L616-L623]
+  - 2.15. SQLiteDB (`db_engine/sqlite_db.py`) [L624-L684]
+- 3. Factory Resolver (`get_db_engine`) [L685-L706]
+- 4. Subsystem Verification & Regression Suite (`unit_test/test_db_engine.py`) [L707-L733]
 <!-- toc:end -->
 
 ---
@@ -286,15 +286,33 @@ Other class attributes: `dialect` (`"mariadb"` / `"sqlite"`, the `sql_render` di
   None, chunk_size: int = 100_000) -> Iterator[list[tuple[SafeDataType, ...]]]`**
   - Streams `select_preload()` records in bounded-memory chunks of at most `chunk_size` rows with identical
     column projection, binary-to-`bytes` normalization, and `min_vid` filtering semantics.
-  - `MariaDB`, `SQLiteDB`, and `MockDB` paginate via discrete primary-key keyset queries (`ORDER BY <pk> ASC
-    LIMIT ?` with `(<pk>) > (<last_pk>)`, appending omitted PK columns internally when `cached_columns`
-    excludes them and slicing back to `cached_columns` before yielding; tables without a primary key fall back
-    to `LIMIT/OFFSET`). Discrete keyset pages keep the connection idle during `TECachedDB` huge-page packing
-    and GC pauses (avoiding unbuffered cursor `read_timeout` / `net_write_timeout` drops and unread-result
-    conflicts over SSH tunnels), retry individual pages via `_read()` on transient connection drops, and yield
-    strictly ascending disjoint PK ranges for $O(\log K)$ multi-segment routing.
+  - `MariaDB` checks non-integer-PK tables without a version predicate (such as `m_ast_hash`, keyed by random
+    `BINARY(16)` `hash` with a live foreign-key index on `ast_id`) for a non-nullable indexed integer column
+    covering the requested projection (`_find_covering_int_range_col()`), and streams discrete bounded integer
+    ranges (`WHERE col >= lo AND col <= hi`, with `MIN(col)` gap-skipping and adaptive range sizing, no
+    `ORDER BY`) so InnoDB reads sequentially via `Using index` without random clustered-B-tree I/O.
+  - Otherwise, `MariaDB`, `SQLiteDB`, and `MockDB` paginate via discrete primary-key keyset queries (`ORDER
+    BY <pk> ASC LIMIT ?` with `(<pk>) > (<last_pk>)`, appending omitted PK columns internally when
+    `cached_columns` excludes them and slicing back to `cached_columns` before yielding; tables without a
+    primary key fall back to `LIMIT/OFFSET`). Discrete pages keep the connection idle during `TECachedDB`
+    huge-page packing and GC pauses (avoiding unbuffered cursor `read_timeout` / `net_write_timeout` drops
+    and unread-result conflicts over SSH tunnels), retry individual pages via `_read()` on transient
+    connection drops, and yield strictly ascending disjoint PK ranges for $O(\log K)$ multi-segment routing
+    when ordered by PK.
   - The base default slices `select_preload()` into `chunk_size` batches (and `MockDB` subclasses that
     override `select_preload()` route through it so test doubles keep working).
+- **`preload_range_bounds(table: Table, cached_columns: tuple[int, ...] | None = None, min_vid: int | None =
+  None) -> tuple[int, int, int] | None`**
+  - Returns `(col_idx, min_val, max_val)` over a non-nullable indexed integer column (either a leading
+    integer primary key column or a covering secondary integer index when no version predicate applies) for
+    multi-core parallel preload partitioning, or `None` when empty or unsupported.
+- **`select_preload_range(table: Table, col_idx: int, min_val: int, max_val: int, cached_columns:
+  tuple[int, ...] | None = None, min_vid: int | None = None, chunk_size: int = 100_000) ->
+  Iterator[list[tuple[SafeDataType, ...]]]`**
+  - Streams rows of `table` satisfying `min_val <= col_idx <= max_val` (and `min_vid` when applicable) in
+    chunks of at most `chunk_size` rows in `cached_columns` order. `MariaDB` and `SQLiteDB` paginate single
+    integer PK ranges via bounded PK keyset queries and composite/secondary ranges via adaptive bounded
+    range queries without `ORDER BY`.
 
 - **`select_in(table: Table, col_idx: int, values: Sequence[SafeDataType]) -> list[tuple[SafeDataType,
   ...]]`**

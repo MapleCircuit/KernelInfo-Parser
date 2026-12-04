@@ -1903,12 +1903,81 @@ class TestGitSyncAndDaemon(unittest.TestCase):
 
 
 class TestMainDistributedRouting(unittest.TestCase):
-    """Verify Master incremental base propagation, exclusive distributed_tasks publishing, and Worker capability strictness."""
+    """Verify Master priority+fallback, persistent idle loop, finalization sequencing, and Worker capability strictness."""
+
+    def _init_git_repo(self, repo, tags: list[str]) -> dict[str, str]:
+        import subprocess
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        subprocess.run(["git", "init", "--initial-branch=master", str(repo)], check=True, capture_output=True)
+        for idx, tag in enumerate(tags):
+            (repo / "f.c").write_text(f"int f(void) {{ return {idx}; }}\n")
+            subprocess.run(["git", "-C", str(repo), "add", "f.c"], check=True, env=env, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", tag], check=True, env=env, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "tag", tag], check=True, env=env, capture_output=True)
+        return env
+
+    def _make_master_args(self, repo, lock_dir, **overrides):
+        mock_args = mock.MagicMock()
+        mock_args.role = "master"
+        mock_args.worker_id = "test-master"
+        mock_args.repo = str(repo)
+        mock_args.ref = None
+        mock_args.single_version = False
+        mock_args.include_pre_releases = True
+        mock_args.delegate_stable = True
+        mock_args.delegate_branches = []
+        mock_args.branches = False
+        mock_args.mem_max = 0.0
+        mock_args.lock_dir = str(lock_dir)
+        mock_args.force_singleton = False
+        mock_args.poll_interval = 60
+        mock_args.git_update_interval = 300
+        mock_args.no_git_update = True
+        mock_args.git_auto_update = False
+        mock_args.backfill = None
+        for flag in ("reset", "Drop", "cve", "clean_temp", "resolve_ml", "detect_repos", "release_stats", "preparse", "no_cve", "no_release_stats", "repair", "dry_run"):
+            setattr(mock_args, flag, False)
+        for k, v in overrides.items():
+            setattr(mock_args, k, v)
+        return mock_args
+
+    @staticmethod
+    def _master_patches(mock_args, repo_entry, extra_patches=()):
+        import contextlib
+        stack = contextlib.ExitStack()
+        patches = [
+            mock.patch("main.arg_handling", return_value=mock_args),
+            mock.patch("main.get_repository", return_value=repo_entry),
+            mock.patch("main.setup_memory_limit"),
+            mock.patch("main._apply_db_server_tuning"),
+            mock.patch("main._preflight_libclang"),
+            mock.patch("main.ensure_db_instance"),
+            mock.patch("main.ensure_db_views"),
+            mock.patch("main.ensure_declared_indexes"),
+            mock.patch("main.refresh_person_identities"),
+            mock.patch("main.processing_cve_list"),
+            mock.patch("main.processing_release_stats"),
+            mock.patch("main.processing_cve_releases"),
+            mock.patch("main.run_requested_backfills", return_value=False),
+            mock.patch("main.run_automatic_backfills"),
+            mock.patch("main.get_mailing_list_config", return_value={"enabled": False}),
+            mock.patch("main.resolve_git_network_and_repo", return_value=(1, 1)),
+            *extra_patches,
+        ]
+        for p in patches:
+            stack.enter_context(p)
+        return stack
 
     def test_master_queue_sets_incremental_base_and_skips_legacy_table(self) -> None:
-        import subprocess
-        import tempfile
         from pathlib import Path
+        import tempfile
+
         from main import G, gp, main
         from pipeline.git_ingest import EMPTY_TREE
 
@@ -1918,31 +1987,30 @@ class TestMainDistributedRouting(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "linux"
             lock_dir = Path(tmp) / "locks"
-            subprocess.run(["git", "init", "--initial-branch=master", str(repo)], check=True, capture_output=True)
-            env = {
-                **os.environ,
-                "GIT_AUTHOR_NAME": "Test",
-                "GIT_AUTHOR_EMAIL": "t@example.com",
-                "GIT_COMMITTER_NAME": "Test",
-                "GIT_COMMITTER_EMAIL": "t@example.com",
-            }
-            for idx, tag in enumerate(["0.01", "0.10", "v3.0", "v3.0.1"]):
-                (repo / "f.c").write_text(f"int f(void) {{ return {idx}; }}\n")
-                subprocess.run(["git", "-C", str(repo), "add", "f.c"], check=True, env=env, capture_output=True)
-                subprocess.run(["git", "-C", str(repo), "commit", "-m", tag], check=True, env=env, capture_output=True)
-                subprocess.run(["git", "-C", str(repo), "tag", tag], check=True, env=env, capture_output=True)
+            self._init_git_repo(repo, ["0.01", "0.10", "v3.0", "v3.0.1"])
 
             db = DistDB(full_schema=True)
+            events: list[tuple] = []
             seen_updates: list[tuple[str, int, str]] = []
             for patcher in (mock.patch("pipeline.step_tasks.probe_step", return_value=(True, "")),):
                 patcher.start()
                 self.addCleanup(patcher.stop)
-            run_patch = mock.patch("pipeline.step_tasks.run_step_task", return_value=StepResult(STATUS_OK))
+
+            def fake_run_step(task, repo_path, repo_id):
+                events.append(("aux", task["task_type"]))
+                return StepResult(STATUS_OK)
+
+            run_patch = mock.patch("pipeline.step_tasks.run_step_task", side_effect=fake_run_step)
             run_step = run_patch.start()
             self.addCleanup(run_patch.stop)
 
+            def fake_preparse(repo_path, repo_id, tags=None, **_kw):
+                events.append(("preparse", tuple(tags or ())))
+                return {"state": "updated", "errors": []}
+
             def fake_update(ref_name: str, repo_path=None) -> bool:
                 seen_updates.append((ref_name, gp.Old_VID, gp.Old_Version_Name))
+                events.append(("update", ref_name))
                 cid = 100 + len(seen_updates)
                 gp.VID = cid
                 gp.Version_Name = ref_name
@@ -1955,44 +2023,26 @@ class TestMainDistributedRouting(unittest.TestCase):
                 ingest_state.set_status(db, 1, cid, ingest_state.INGEST_DONE)
                 return True
 
-            mock_args = mock.MagicMock()
-            mock_args.role = "master"
-            mock_args.worker_id = "test-master"
-            mock_args.repo = str(repo)
-            mock_args.ref = None
-            mock_args.single_version = False
-            mock_args.include_pre_releases = True
-            mock_args.delegate_stable = True
-            mock_args.delegate_branches = []
-            mock_args.branches = False
-            mock_args.mem_max = 0.0
-            mock_args.lock_dir = str(lock_dir)
-            mock_args.force_singleton = False
-            mock_args.poll_interval = 60
-            mock_args.git_update_interval = 300
-            mock_args.no_git_update = True
-            mock_args.git_auto_update = False
-            mock_args.backfill = None
-            for flag in ("reset", "Drop", "cve", "clean_temp", "resolve_ml", "detect_repos", "release_stats", "preparse", "no_cve", "no_release_stats", "repair", "dry_run"):
-                setattr(mock_args, flag, False)
+            idle_waits = 0
 
-            with mock.patch("main.arg_handling", return_value=mock_args), \
-                 mock.patch("main.get_repository", return_value={"name": "linux", "path": str(repo), "start_ref": "0.01", "project": "linux", "enabled": True}), \
-                 mock.patch("main.setup_memory_limit"), \
-                 mock.patch("main._apply_db_server_tuning"), \
-                 mock.patch("main._preflight_libclang"), \
-                 mock.patch("main.ensure_db_instance"), \
-                 mock.patch("main.ensure_db_views"), \
-                 mock.patch("main.ensure_declared_indexes"), \
-                 mock.patch("main.refresh_person_identities"), \
-                 mock.patch("main.processing_cve_list"), \
-                 mock.patch("main.processing_release_stats"), \
-                 mock.patch("main.processing_cve_releases"), \
-                 mock.patch("main.run_requested_backfills", return_value=False), \
-                 mock.patch("main.run_automatic_backfills"), \
-                 mock.patch("main.get_mailing_list_config", return_value={"enabled": False}), \
-                 mock.patch("main.resolve_git_network_and_repo", return_value=(1, 1)), \
-                 mock.patch("main.update", side_effect=fake_update):
+            def fake_wait(stop_event, seconds: float) -> bool:
+                nonlocal idle_waits
+                idle_waits += 1
+                events.append(("idle_wait", seconds))
+                stop_event.set()
+                return True
+
+            mock_args = self._make_master_args(repo, lock_dir)
+            repo_entry = {"name": "linux", "path": str(repo), "start_ref": "0.01", "project": "linux", "enabled": True}
+            with self._master_patches(
+                mock_args,
+                repo_entry,
+                extra_patches=(
+                    mock.patch("main.processing_unified_preparse", side_effect=fake_preparse),
+                    mock.patch("main._wait_for_poll", side_effect=fake_wait),
+                    mock.patch("main.update", side_effect=fake_update),
+                ),
+            ):
                 G.DB = lambda: mock.MagicMock(__enter__=lambda s: db, __exit__=lambda s, e, t, b: None)
                 try:
                     with self.assertRaises(SystemExit) as ctx:
@@ -2001,14 +2051,248 @@ class TestMainDistributedRouting(unittest.TestCase):
                 finally:
                     G.distributed_role, G.distributed, G.node_id, G.DB, gp.VID, gp.Old_VID, gp.Old_Version_Name = saved
 
-            self.assertEqual(seen_updates, [("0.01", 0, EMPTY_TREE), ("0.10", 101, "0.01"), ("v3.0", 102, "0.10")])
+            self.assertEqual(
+                seen_updates,
+                [("0.01", 0, EMPTY_TREE), ("0.10", 101, "0.01"), ("v3.0", 102, "0.10"), ("v3.0.1", 103, "v3.0")],
+            )
             self.assertEqual(db.count_rows("m_parse_task"), 0, "Master must publish exclusively to distributed_tasks")
-            # The CVE list and release statistics are published as repository tasks, not run inline; with no
-            # worker to take them, the master runs them before it exits
+            update_end = max(i for i, ev in enumerate(events) if ev[0] == "update")
+            preparse_end = max(i for i, ev in enumerate(events) if ev[0] == "preparse")
+            aux_start = min(i for i, ev in enumerate(events) if ev[0] == "aux")
+            self.assertLess(update_end, preparse_end)
+            self.assertLess(preparse_end, aux_start)
+            self.assertEqual(idle_waits, 1, "Master must enter idle poll after aux finalization instead of exiting")
             repo_tasks = {t["task_type"]: t["status"] for t in db.dist_tasks if t["ref_name"] == distributed.REPO_TASK_REF}
             self.assertEqual(repo_tasks, {distributed.TASK_TYPE_REPO_CVE: "completed",
                                           distributed.TASK_TYPE_REPO_RELEASE_STATS: "completed"})
             self.assertEqual(run_step.call_count, 2)
+
+    def test_master_reprioritizes_newly_ready_reserved_task_before_fallback(self) -> None:
+        """On each claim cycle Master checks reserved tasks first, re-prioritizing newly ready reserved work over fallback."""
+        from pathlib import Path
+        import tempfile
+
+        from main import G, gp, main
+
+        saved = (getattr(G, "distributed_role", None), getattr(G, "distributed", False), getattr(G, "node_id", None), G.DB,
+                 getattr(gp, "VID", 0), getattr(gp, "Old_VID", 0), getattr(gp, "Old_Version_Name", None))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "linux"
+            lock_dir = Path(tmp) / "locks"
+            self._init_git_repo(repo, ["0.01", "v3.0", "v3.0.1", "v3.0.2", "v3.1"])
+
+            db = DistDB(full_schema=True)
+            seen_refs: list[str] = []
+            aux_calls: list[str] = []
+
+            def fake_update(ref_name: str, repo_path=None) -> bool:
+                seen_refs.append(ref_name)
+                cid = 200 + len(seen_refs)
+                gp.VID = cid
+                gp.Version_Name = ref_name
+                db.insert_rows(
+                    "m_commit",
+                    ["commit_id", "network_id", "commit_hash", "author_id", "author_date", "committer_id", "committer_date", "subject", "message"],
+                    [(cid, 1, bytes([len(seen_refs)]) * 20, 1, 0, 1, 0, ref_name, "")],
+                )
+                db.insert_rows("m_git_ref", ["ref_id", "repo_id", "ref_type", "ref_name", "commit_id"], [(len(seen_refs), 1, 1, ref_name, cid)])
+                ingest_state.set_status(db, 1, cid, ingest_state.INGEST_DONE)
+                if ref_name == "v3.0.1":
+                    db.update_rows("distributed_tasks", {"available_ts": 0}, {"ref_name": "v3.1", "task_type": "main"})
+                return True
+
+            def fake_wait(stop_event, _seconds: float) -> bool:
+                stop_event.set()
+                return True
+
+            from pipeline.git_sync import sync_and_enqueue_repo_tasks as real_sync
+
+            def delayed_v31_sync(*args, **kwargs):
+                res = real_sync(*args, **kwargs)
+                db.update_rows(
+                    "distributed_tasks",
+                    {"available_ts": int(time.time()) + 3600},
+                    {"ref_name": "v3.1", "task_type": "main"},
+                )
+                return res
+
+            mock_args = self._make_master_args(repo, lock_dir)
+            repo_entry = {"name": "linux", "path": str(repo), "start_ref": "0.01", "project": "linux", "enabled": True}
+            with self._master_patches(
+                mock_args,
+                repo_entry,
+                extra_patches=(
+                    mock.patch("main.processing_unified_preparse", return_value={"state": "skipped", "errors": []}),
+                    mock.patch("main.sync_and_enqueue_repo_tasks", side_effect=delayed_v31_sync),
+                    mock.patch("pipeline.step_tasks.probe_step", return_value=(True, "")),
+                    mock.patch("pipeline.step_tasks.run_step_task", side_effect=lambda t, *_: aux_calls.append(t["task_type"]) or StepResult(STATUS_OK)),
+                    mock.patch("main._wait_for_poll", side_effect=fake_wait),
+                    mock.patch("main.update", side_effect=fake_update),
+                ),
+            ):
+                G.DB = lambda: mock.MagicMock(__enter__=lambda s: db, __exit__=lambda s, e, t, b: None)
+                try:
+                    with self.assertRaises(SystemExit) as ctx:
+                        main()
+                    self.assertEqual(ctx.exception.code, 0)
+                finally:
+                    G.distributed_role, G.distributed, G.node_id, G.DB, gp.VID, gp.Old_VID, gp.Old_Version_Name = saved
+
+            self.assertEqual(seen_refs, ["0.01", "v3.0", "v3.0.1", "v3.1", "v3.0.2"])
+            self.assertEqual(len(aux_calls), 2)
+
+    def test_master_stays_alive_idle_picks_up_new_work_and_stops_on_signal(self) -> None:
+        """Even when all initial versions are done, Master stays polling, picks up new work, and stops cleanly on SIGTERM."""
+        from pathlib import Path
+        import signal
+        import subprocess
+        import tempfile
+
+        from main import G, gp, main
+        from pipeline.git_sync import (
+            discover_local_repo_capabilities,
+            sync_and_enqueue_repo_tasks,
+        )
+
+        saved = (getattr(G, "distributed_role", None), getattr(G, "distributed", False), getattr(G, "node_id", None), G.DB,
+                 getattr(gp, "VID", 0), getattr(gp, "Old_VID", 0), getattr(gp, "Old_Version_Name", None))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "linux"
+            lock_dir = Path(tmp) / "locks"
+            env = self._init_git_repo(repo, ["v3.0", "v3.0.1"])
+
+            db = DistDB(full_schema=True)
+            for idx, tag in enumerate(["v3.0", "v3.0.1"], start=1):
+                sha = subprocess.check_output(
+                    ["git", "-C", str(repo), "rev-parse", f"{tag}^{{commit}}"], text=True
+                ).strip()
+                db.insert_rows(
+                    "m_commit",
+                    ["commit_id", "network_id", "commit_hash", "author_id", "author_date", "committer_id", "committer_date", "subject", "message"],
+                    [(idx, 1, bytes.fromhex(sha), 1, 0, 1, 0, tag, "")],
+                )
+                db.insert_rows("m_git_ref", ["ref_id", "repo_id", "ref_type", "ref_name", "commit_id"], [(idx, 1, 1, tag, idx)])
+                ingest_state.set_status(db, 1, idx, ingest_state.INGEST_DONE)
+
+            seen_updates: list[str] = []
+            aux_runs: list[str] = []
+            idle_cycles = 0
+
+            def fake_update(ref_name: str, repo_path=None) -> bool:
+                seen_updates.append(ref_name)
+                cid = 300 + len(seen_updates)
+                gp.VID = cid
+                gp.Version_Name = ref_name
+                sha = subprocess.check_output(
+                    ["git", "-C", str(repo), "rev-parse", f"{ref_name}^{{commit}}"], text=True
+                ).strip()
+                db.insert_rows(
+                    "m_commit",
+                    ["commit_id", "network_id", "commit_hash", "author_id", "author_date", "committer_id", "committer_date", "subject", "message"],
+                    [(cid, 1, bytes.fromhex(sha), 1, 0, 1, 0, ref_name, "")],
+                )
+                db.insert_rows("m_git_ref", ["ref_id", "repo_id", "ref_type", "ref_name", "commit_id"], [(10 + len(seen_updates), 1, 1, ref_name, cid)])
+                ingest_state.set_status(db, 1, cid, ingest_state.INGEST_DONE)
+                return True
+
+            def fake_wait(stop_event, _seconds: float) -> bool:
+                nonlocal idle_cycles
+                idle_cycles += 1
+                if idle_cycles == 1:
+                    # Add new tags while Master is idle and enqueue them as Daemon would
+                    for val, tag in enumerate(("v3.1", "v3.1.1"), start=10):
+                        (repo / "f.c").write_text(f"int f(void) {{ return {val}; }}\n")
+                        subprocess.run(["git", "-C", str(repo), "add", "f.c"], check=True, env=env, capture_output=True)
+                        subprocess.run(["git", "-C", str(repo), "commit", "-m", tag], check=True, env=env, capture_output=True)
+                        subprocess.run(["git", "-C", str(repo), "tag", tag], check=True, env=env, capture_output=True)
+                    caps = discover_local_repo_capabilities(repo, 1, "linux", include_pre_releases=True)
+                    db.register_worker_capabilities(G.node_id, 1, caps, role=distributed.ROLE_MASTER)
+                    sync_and_enqueue_repo_tasks(
+                        db, 1, 1, "linux", repo, start_ref="v3.0", delegate_stable=True, delegate_branches=[],
+                        enqueue_main=True, enqueue_preparse=False, is_kernel=True,
+                        repo_feature_lookup=lambda f: f in ("cve", "commits"),
+                    )
+                    return False
+                handler = signal.getsignal(signal.SIGTERM)
+                handler(signal.SIGTERM, None)
+                return True
+
+            mock_args = self._make_master_args(repo, lock_dir)
+            repo_entry = {"name": "linux", "path": str(repo), "start_ref": "v3.0", "project": "linux", "enabled": True}
+            with self._master_patches(
+                mock_args,
+                repo_entry,
+                extra_patches=(
+                    mock.patch("main.processing_unified_preparse", return_value={"state": "skipped", "errors": []}),
+                    mock.patch("pipeline.step_tasks.probe_step", return_value=(True, "")),
+                    mock.patch("pipeline.step_tasks.run_step_task", side_effect=lambda t, *_: aux_runs.append(t["task_type"]) or StepResult(STATUS_OK)),
+                    mock.patch("main._wait_for_poll", side_effect=fake_wait),
+                    mock.patch("main.update", side_effect=fake_update),
+                ),
+            ):
+                G.DB = lambda: mock.MagicMock(__enter__=lambda s: db, __exit__=lambda s, e, t, b: None)
+                try:
+                    with self.assertRaises(SystemExit) as ctx:
+                        main()
+                    self.assertEqual(ctx.exception.code, 0)
+                finally:
+                    G.distributed_role, G.distributed, G.node_id, G.DB, gp.VID, gp.Old_VID, gp.Old_Version_Name = saved
+
+            self.assertEqual(idle_cycles, 2)
+            self.assertEqual(seen_updates, ["v3.1", "v3.1.1"])
+            self.assertIn(distributed.TASK_TYPE_REPO_CVE, aux_runs)
+            self.assertEqual(db.count_rows("m_parse_node"), 0, "Master must unregister on SIGTERM exit")
+            self.assertEqual(list(lock_dir.glob("*.lock")), [], "Singleton lock must be released on exit")
+
+    def test_master_finalization_waits_for_active_worker_before_draining_aux(self) -> None:
+        """Master must not run auxiliary finalization while a worker still holds an active parse task."""
+        from pipeline.scheduler import DistributedTaskScheduler, are_parse_tasks_drained
+
+        db = DistDB(full_schema=True)
+        now = int(time.time())
+        db.enqueue_distributed_tasks([
+            (1, 1, "linux", "main", "mainline", "v3.0", "a" * 40, 10, "", 0, 10, 1, "completed", now, now),
+            (1, 1, "linux", "stable", "stable:v3.0", "v3.0.1", "b" * 40, 0, "v3.0", 10, 5, 1, "claimed", now, now),
+            (1, 1, "linux", "stable", "stable:v3.0", "v3.0.2", "c" * 40, 0, "v3.0.1", 0, 5, 2, "pending", now, now),
+        ])
+        db.update_rows("distributed_tasks", {"worker_id": "worker-1", "heartbeat_ts": now}, {"ref_name": "v3.0.1"})
+        db.add_nodes({"node_id": "worker-1", "role": distributed.ROLE_WORKER, "heartbeat_at": now})
+
+        master_sched = DistributedTaskScheduler(
+            lambda: db, 1, "master-1", distributed.ROLE_MASTER, min_priority=distributed.PRIORITY_MAIN,
+            task_types=distributed.VERSION_TASK_TYPES,
+        )
+        fallback_sched = DistributedTaskScheduler(
+            lambda: db, 1, "master-1", distributed.ROLE_MASTER, max_priority=distributed.PRIORITY_WORKER_MAX,
+            task_types=distributed.VERSION_TASK_TYPES,
+        )
+        master_sched.register_capabilities([{"repo_name": "linux", "track_name": "*"}], db=db)
+
+        self.assertFalse(are_parse_tasks_drained(db, [master_sched, fallback_sched], now=now))
+        self.assertTrue(db.complete_distributed_task(2, 11, worker_id="worker-1", ref_name="v3.0.1", now=now))
+        self.assertFalse(are_parse_tasks_drained(db, [master_sched, fallback_sched], now=now))
+
+        t = fallback_sched.claim_next(db=db, now=now)
+        self.assertIsNotNone(t)
+        self.assertEqual(t["ref_name"], "v3.0.2")
+        self.assertTrue(fallback_sched.complete(t["task_id"], 12, ref_name="v3.0.2", db=db, now=now))
+        self.assertTrue(are_parse_tasks_drained(db, [master_sched, fallback_sched], now=now))
+
+    def test_graceful_shutdown_signals_sets_stop_event_and_restores_handlers(self) -> None:
+        import signal
+        import threading
+
+        ev = threading.Event()
+        prev_int = signal.getsignal(signal.SIGINT)
+        prev_term = signal.getsignal(signal.SIGTERM)
+        with distributed.graceful_shutdown_signals(ev):
+            self.assertFalse(ev.is_set())
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            self.assertTrue(ev.is_set())
+        self.assertIs(signal.getsignal(signal.SIGINT), prev_int)
+        self.assertIs(signal.getsignal(signal.SIGTERM), prev_term)
 
     def test_worker_does_not_bypass_capabilities_via_legacy_queue(self) -> None:
         import subprocess

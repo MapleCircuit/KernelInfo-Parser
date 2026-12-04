@@ -229,6 +229,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "hugepages": "auto",
         # MB of preloaded rows held on the heap before they are packed into a shared-memory segment
         "preload_flush_mb": 512,
+        # Forked workers used to preload large TE-cached tables in parallel across cores (0/1 disables)
+        "preload_workers": 4,
         # Ceiling (MB) on the size of one TE-cached table; a bigger one is read straight from the
         # database instead of being cached (0: no ceiling)
         "cache_max_table_mb": 0,
@@ -901,6 +903,11 @@ def load_config(config_path: str | Path | None = None) -> dict[str, dict[str, An
         parser_sec["preload_flush_mb"] = _coerce_int(env_p_flush, 512)
     else:
         parser_sec["preload_flush_mb"] = _coerce_int(parser_sec.get("preload_flush_mb"), 512)
+
+    if env_p_workers := _get_user_env("PRELOAD_WORKERS"):
+        parser_sec["preload_workers"] = max(0, _coerce_int(env_p_workers, 4))
+    else:
+        parser_sec["preload_workers"] = max(0, _coerce_int(parser_sec.get("preload_workers"), 4))
 
     env_batch_timeout = _get_user_env("WORKER_BATCH_TIMEOUT_S")
     parser_sec["worker_batch_timeout_s"] = max(0, _coerce_int(

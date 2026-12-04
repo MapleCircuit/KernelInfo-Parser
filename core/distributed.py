@@ -1,9 +1,10 @@
 """core/distributed.py - Opt-In Multi-Computer Distributed Parsing Coordination.
 
-Coordinates Master and Secondary (Worker) parser instances sharing a MariaDB database:
-- Master parses mainline/master and populates delegable tasks (stable releases, past branches).
-- Secondary Workers lease eligible tasks, parse them sequentially per chain, and update heartbeats.
-- Heartbeat daemon renews leases and node registration.
+Coordinates Master, Secondary (Worker), and Daemon parser instances sharing a database:
+- Master prioritizes master-reserved mainline/trunk versions, falls back to worker-eligible versions,
+  drains auxiliary tasks once parse work completes, and polls continuously until explicit shutdown.
+- Secondary Workers lease eligible tasks, parse them sequentially per track, and update heartbeats.
+- Heartbeat daemon renews leases, node registration, and singleton lock timestamps.
 - Range-based rollback and lease expiration recovery clean up crashed nodes without affecting peers.
 """
 from __future__ import annotations
@@ -13,7 +14,8 @@ import fcntl
 import json
 import logging
 import os
-from collections.abc import Iterable, Mapping, Sequence
+import signal
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import socket
@@ -63,6 +65,7 @@ TASK_TYPE_NEXT = "next"
 TASK_TYPE_BRANCH = "branch"
 TASK_TYPE_PREPARSE = "preparse"
 VERSION_TASK_TYPES = (TASK_TYPE_MAIN, TASK_TYPE_STABLE, TASK_TYPE_NEXT, TASK_TYPE_BRANCH)
+PARSE_TASK_TYPES = VERSION_TASK_TYPES + (TASK_TYPE_PREPARSE,)
 TASK_TYPE_STEP_MAILING_LIST = "step_mailing_list"
 TASK_TYPE_STEP_KAPI = "step_kapi"
 TASK_TYPE_STEP_INSIGHTS = "step_insights"
@@ -141,6 +144,57 @@ def resolve_poll_settings(dist_cfg: Any) -> dict[str, Any]:
         ),
         "lock_dir": str(_resolve_lock_dir(cfg.get("lock_dir"))),
     }
+
+
+@contextlib.contextmanager
+def graceful_shutdown_signals(
+    stop_event: threading.Event,
+    *,
+    on_signal: Callable[[int], None] | None = None,
+) -> Iterator[None]:
+    """Install `SIGINT`/`SIGTERM` handlers on the main thread that set `stop_event` and restore on exit.
+
+    A first `SIGINT` or any `SIGTERM` triggers a graceful stop via `stop_event`; a second `SIGINT` after
+    `stop_event` is already set delegates to the previous `SIGINT` handler (or raises `KeyboardInterrupt`).
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    prev_sigint = None
+    prev_sigterm = None
+    installed = False
+
+    def _handle_signal(signum: int, frame: Any) -> None:
+        already_stopping = stop_event.is_set()
+        stop_event.set()
+        if on_signal is not None:
+            with contextlib.suppress(Exception):
+                on_signal(signum)
+        if signum == signal.SIGINT and already_stopping:
+            if callable(prev_sigint) and prev_sigint not in (signal.SIG_IGN, signal.SIG_DFL):
+                prev_sigint(signum, frame)
+            else:
+                raise KeyboardInterrupt
+
+    try:
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGINT, _handle_signal)
+        signal.signal(signal.SIGTERM, _handle_signal)
+        installed = True
+    except (OSError, ValueError):
+        installed = False
+
+    try:
+        yield
+    finally:
+        if installed:
+            with contextlib.suppress(OSError, ValueError):
+                if prev_sigint is not None:
+                    signal.signal(signal.SIGINT, prev_sigint)
+                if prev_sigterm is not None:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 class SingletonRoleConflictError(RuntimeError):

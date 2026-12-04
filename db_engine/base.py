@@ -645,6 +645,76 @@ class BaseDBEngine(ABC):
         for i in range(0, len(rows), chunk_size):
             yield rows[i : i + chunk_size]
 
+    def preload_range_bounds(
+        self,
+        table: Table,
+        cached_columns: tuple[int, ...] | None = None,
+        min_vid: int | None = None,
+    ) -> tuple[int, int, int] | None:
+        """Return `(col_idx, min_val, max_val)` for parallel integer-range preloading, or None if unavailable.
+
+        Args:
+            table (Table): Target Table schema instance.
+            cached_columns (tuple[int, ...] | None): Optional 0-indexed column positions the caller keeps.
+            min_vid (int | None): Optional minimum active version ID for version-scoped tables.
+
+        Returns:
+            tuple[int, int, int] | None: `(col_idx, min_val, max_val)` over a non-nullable indexed integer
+                column suitable for disjoint `[lo, hi]` partitioning, or None when empty or unsupported.
+        """
+        return None
+
+    def select_preload_range(
+        self,
+        table: Table,
+        col_idx: int,
+        min_val: int,
+        max_val: int,
+        cached_columns: tuple[int, ...] | None = None,
+        min_vid: int | None = None,
+        chunk_size: int = 100_000,
+    ) -> Iterator[list[tuple[SafeDataType, ...]]]:
+        """Yield preload records of `table` whose integer column `col_idx` satisfies `min_val <= col <= max_val`.
+
+        Args:
+            table (Table): Target Table schema instance.
+            col_idx (int): 0-indexed integer range column returned by `preload_range_bounds()`.
+            min_val (int): Inclusive lower bound for `col_idx`.
+            max_val (int): Inclusive upper bound for `col_idx`.
+            cached_columns (tuple[int, ...] | None): Optional 0-indexed column positions to yield.
+            min_vid (int | None): Optional minimum active version ID for version-scoped tables.
+            chunk_size (int): Maximum number of rows per yielded chunk (must be >= 1).
+
+        Yields:
+            list[tuple[SafeDataType, ...]]: Non-empty chunks of matching rows in `cached_columns` order.
+        """
+        if chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+        if min_val > max_val:
+            return
+        out_cols = (
+            tuple(cached_columns)
+            if cached_columns is not None and len(cached_columns) < table.length
+            else tuple(range(table.length))
+        )
+        fetch_cols = list(out_cols)
+        if col_idx not in fetch_cols:
+            fetch_cols.append(col_idx)
+        col_pos = fetch_cols.index(col_idx)
+        need_slice = len(fetch_cols) > len(out_cols)
+        rows = self.select_preload(
+            table,
+            cached_columns=tuple(fetch_cols) if len(fetch_cols) < table.length else None,
+            min_vid=min_vid,
+        )
+        filtered = [
+            row[: len(out_cols)] if need_slice else row
+            for row in rows
+            if row[col_pos] is not None and min_val <= int(row[col_pos]) <= max_val
+        ]
+        for i in range(0, len(filtered), chunk_size):
+            yield filtered[i : i + chunk_size]
+
 
     def table_size(
         self,
