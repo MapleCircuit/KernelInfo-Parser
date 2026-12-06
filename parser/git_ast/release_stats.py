@@ -986,7 +986,7 @@ def compute_tag_insights(
     matcher: Any,
     insights_cfg: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Compute merge-window pulls and subsystem health metrics for a final mainline release."""
+    """Compute merge-window pulls and subsystem health metrics for a mainline release or `-rc` segment."""
     span = [sha] + ([f"^{prev_sha}"] if prev_sha else [])
     cfg = insights_cfg or {}
     catchall_section = str(cfg.get("catchall_section", "THE REST") or "THE REST")

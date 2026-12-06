@@ -1374,6 +1374,51 @@ class TestAiApiEndpoints(unittest.TestCase):
             self.assertEqual(r_icve.json()["repo"], "linux")
             self.assertEqual(r_icve.json()["total"], 1)
 
+        # Merge window REST API: final release, unreleased -rc cycle, filtering, and validation errors
+        mw_payload = {
+            "release": "v7.4",
+            "prev": "v7.3",
+            "source": "git",
+            "rc1": "v7.4-rc1",
+            "rc1_day": 14.0,
+            "in_progress": True,
+            "cycle_target": "v7.4",
+            "start_tag": "v7.3",
+            "end_tag": "v7.4-rc3",
+            "latest_rc": "v7.4-rc3",
+            "rc_tags": ["v7.4-rc1", "v7.4-rc2", "v7.4-rc3"],
+            "pulls": [
+                {"merge": "1" * 40, "parents": ["0" * 40, "2" * 40], "date": 1700200000, "day": 18.0,
+                 "after_rc1": True, "subject": "Merge tag 'kgdb-rc3'", "source_url": "", "ref": "kgdb-rc3",
+                 "sender": "Jason Wessel", "commits": 4, "dirs": [], "section": {"sec_id": 1, "name": "KGDB"},
+                 "thread": None, "body": ""},
+                {"merge": "2" * 40, "parents": ["0" * 40, "3" * 40], "date": 1700100000, "day": 3.0,
+                 "after_rc1": False, "subject": "Merge tag 'vfs-rc1'", "source_url": "", "ref": "vfs-rc1",
+                 "sender": "Al Viro", "commits": 12, "dirs": [], "section": {"sec_id": 2, "name": "VFS"},
+                 "thread": None, "body": ""},
+            ],
+            "totals": {"pulls": 2, "commits": 16, "before_rc1": 1, "by_day": [{"day": 3, "commits": 12}, {"day": 18, "commits": 4}]},
+        }
+        with patch("webapp.backend.services.insights_service.merge_window", return_value={"state": "done", "result": mw_payload}) as m_mw:
+            r_mw = self.client.get("/api/v1/insights/merge-window?version=v7.4-rc2&after_rc1=true", headers=self.auth)
+            self.assertEqual(r_mw.status_code, 200)
+            m_mw.assert_called_once_with("v7.4-rc2", wait=2.0)
+            b_mw = r_mw.json()
+            self.assertEqual(b_mw["repo"], "linux")
+            self.assertTrue(b_mw["in_progress"])
+            self.assertEqual(b_mw["cycle_target"], "v7.4")
+            self.assertEqual(b_mw["end_tag"], "v7.4-rc3")
+            self.assertEqual(b_mw["total"], 1)
+            self.assertEqual(b_mw["pulls"][0]["ref"], "kgdb-rc3")
+
+        from fastapi import HTTPException as FastHttpException
+        from webapp.backend.services import insights_service as ins_svc
+
+        with patch("webapp.backend.services.insights_service.merge_window", side_effect=FastHttpException(status_code=400, detail=ins_svc.MERGE_WINDOW_VALIDATION_DETAIL)):
+            r_mw_bad = self.client.get("/api/v1/insights/merge-window?version=v3.0.1", headers=self.auth)
+            self.assertEqual(r_mw_bad.status_code, 400)
+            self.assertIn("unreleased cycle", r_mw_bad.json()["detail"])
+
         # 3. Watch changes & branch tags
         r_watch = self.client.post(
             "/api/v1/watch/changes",

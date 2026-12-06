@@ -94,6 +94,7 @@ from api.routers.history import (
 from api.routers.insights import (
     WatchChangesRequest,
     check_watched_changes,
+    get_merge_window,
     get_release_cve_report,
     get_stable_backport_gaps,
     get_subsystem_health,
@@ -233,6 +234,7 @@ __all__ = [
     "get_mail_thread",
     "get_maintainer_person",
     "get_man_diff",
+    "get_merge_window",
     "get_nodemap_canvas",
     "get_nodemap_source",
     "get_nodemap_struct",

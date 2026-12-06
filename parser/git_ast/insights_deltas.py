@@ -409,7 +409,7 @@ def extract_release_deltas_from_git(
 
     cur_parsed = parse_tag(tag)
     is_stable = bool(cur_parsed and cur_parsed["kind"] == "stable")
-    is_final_mainline = bool(cur_parsed and cur_parsed["kind"] == "mainline" and cur_parsed["final"])
+    is_mainline = bool(cur_parsed and cur_parsed["kind"] == "mainline")
     series_track = series_track_for(tag)[:64]
     series_ord = series_ord_for(tag)
     parent_tag_str = (parent_tag or "")[:64]
@@ -433,7 +433,7 @@ def extract_release_deltas_from_git(
         file_sec_cache,
     )
 
-    want_pulls = bool(compute_pulls and cfg.get("merge_window", True) and (cur_parsed is None or is_final_mainline))
+    want_pulls = bool(compute_pulls and cfg.get("merge_window", True) and (cur_parsed is None or is_mainline))
     merge_counts, merges, changed_files_map = _parse_merge_pass(
         repo,
         span,

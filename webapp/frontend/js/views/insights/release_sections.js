@@ -8,7 +8,7 @@ import { escapeHtml } from "../../components/modal.js";
 import { showPersonModal } from "../../components/person_modal.js";
 import { registerInsightsSection } from "./insights_view.js";
 import { parseChips, toTsv } from "../sections/section_model.js";
-import { compareReleases } from "../sections/release_order.js";
+import { compareReleases, parseTag } from "../sections/release_order.js";
 import { barChartSvg, hbarsHtml, kpiHtml, sparklineSvg } from "../../utils/svg_charts.js";
 import { hasFeature, isManPagesRepo, projectOf, repoInsights } from "../../utils/projects.js";
 
@@ -224,16 +224,21 @@ registerInsightsSection({
       return {
         rows: [],
         emptyText: tag
-          ? "A merge window belongs to a final release (vX.Y), not an -rc or stable tag."
+          ? "Merge windows are available for final releases (vX.Y) and -rc tags of an unreleased cycle, not historical -rc or stable tags."
           : "No release tag found for this revision.",
-        note: tag ? `${tag} has no final release tag` : "",
+        note: tag ? `${tag} is not a final release or unreleased -rc tag` : "",
       };
     }
     const client = ctx.api || api;
     const verKey = client._vk ? client._vk(ctx.release) : ctx.release;
-    const r = await client.getInsights(ctx.release, "merge-window", { ...ctx, cacheKey: `mwin_${verKey}`, networkFirst: ctx.release === "latest" });
+    const isInProgressTag = Boolean(ctx.resolved?.in_progress || parseTag(ctx.release)?.pre);
+    const r = await client.getInsights(ctx.release, "merge-window", {
+      ...ctx,
+      cacheKey: `mwin_${verKey}`,
+      networkFirst: ctx.release === "latest" || isInProgressTag,
+    });
     const slot = sectionSlot(this, ctx);
-    slot.targetRev = r.branch || r.head || ctx.release;
+    slot.targetRev = r.branch || r.head || r.end_tag || ctx.release;
     const pts = (r.totals?.by_day || []).map((d) => ({ x: d.day, value: d.commits, label: `day ${d.day}` }));
     const dayVals = [...pts.map((d) => d.x), ...(r.pulls || []).filter((p) => p.day != null).map((p) => Math.trunc(p.day))];
     slot.chart = pts.length ? {
@@ -242,10 +247,21 @@ registerInsightsSection({
       x1: Math.max(0, ...dayVals),
       rc1Marker: r.rc1_day != null ? { x: r.rc1_day, label: r.rc1 } : null,
     } : null;
-    const summaryHtml = kpiHtml([[n(r.totals?.pulls), "pulls"], [n(r.totals?.commits), "commits pulled"], [n(r.totals?.before_rc1), "before rc1"], [r.rc1_day == null ? "—" : `day ${r.rc1_day}`, r.rc1 || "rc1"]])
+    const endTag = r.end_tag || r.latest_rc || r.release;
+    const cycleLabel = r.cycle_target || r.release;
+    const inProgressBanner = r.in_progress && !r.branch
+      ? `<div class="sv-sub"><span class="sv-tag info">in-progress cycle</span> ${escapeHtml(cycleLabel)} through ${escapeHtml(endTag)}</div>`
+      : "";
+    const summaryHtml = inProgressBanner
+      + kpiHtml([[n(r.totals?.pulls), "pulls"], [n(r.totals?.commits), "commits pulled"], [n(r.totals?.before_rc1), "before rc1"], [r.rc1_day == null ? "—" : `day ${r.rc1_day}`, r.rc1 || "rc1"]])
       + `<div class="sv-chart-wrap">${renderMergeChart(slot.chart, null)}</div>`;
-    const endLabel = r.branch ? `${r.branch} (unreleased)` : r.release;
-    const source = r.release === "latest" ? "unreleased cycle · computed from Git" : (r.source === "database" ? "from the parser's release statistics" : "computed from Git");
+    const endLabel = r.branch ? `${r.branch} (unreleased)` : endTag;
+    const baseSource = r.release === "latest"
+      ? "unreleased cycle · computed from Git"
+      : (r.source === "database" ? "from the parser's release statistics" : "computed from Git");
+    const source = r.in_progress && !r.branch
+      ? `in-progress ${cycleLabel} cycle (through ${endLabel}) · ${baseSource}`
+      : baseSource;
     return { rows: r.pulls || [], summaryHtml, note: `${r.prev || "?"}..${endLabel} · ${source}` };
   },
   rowKey: (p) => p.merge,

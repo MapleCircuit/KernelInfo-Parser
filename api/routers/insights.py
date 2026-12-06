@@ -1,4 +1,4 @@
-"""api/routers/insights.py - Stable backport gaps, subsystem health, release CVE reports, and watch change checks."""
+"""api/routers/insights.py - Stable backport gaps, merge windows, subsystem health, release CVE reports, and watch change checks."""
 from __future__ import annotations
 
 from typing import Annotated, Any
@@ -88,6 +88,74 @@ def get_stable_backport_gaps(
         }
 
     return _with_repo(job_answer(stable_service.missing_report(target, wait=2.0), _shape_missing))
+
+
+@router.get("/insights/merge-window", dependencies=[Depends(require_feature("insights", "commits"))])
+def get_merge_window(
+    version: Annotated[
+        str | None,
+        Query(
+            max_length=256,
+            description="Final release tag (`vX.Y`, `<prefix>X.Y`), any `-rc` tag of an unreleased cycle, or `latest` (defaults to latest indexed mainline release).",
+        ),
+    ] = None,
+    q: Annotated[
+        str,
+        Query(max_length=256, description="Filter pulls by subject, sender, ref, source URL, or subsystem name."),
+    ] = "",
+    section: Annotated[
+        str,
+        Query(max_length=256, description="Filter pulls to matching MAINTAINERS subsystem names."),
+    ] = "",
+    after_rc1: Annotated[
+        bool | None,
+        Query(description="Filter pulls by timing relative to `-rc1` (`true` = after rc1, `false` = before rc1)."),
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> Any:
+    """Merge-window pull requests for a release cycle (`vX.Y`, any `-rc` of an unreleased cycle, or `latest`)."""
+    ver = resolve_version(version)
+    needle = q.strip().lower()
+    sec_needle = section.strip().lower()
+
+    def _shape(r: dict[str, Any]) -> dict[str, Any]:
+        pulls = list(r.get("pulls") or [])
+        if needle:
+            pulls = [
+                p
+                for p in pulls
+                if needle
+                in " ".join(
+                    (
+                        str(p.get("subject") or ""),
+                        str(p.get("sender") or ""),
+                        str(p.get("ref") or ""),
+                        str(p.get("source_url") or ""),
+                        str((p.get("section") or {}).get("name") or ""),
+                    )
+                ).lower()
+            ]
+        if sec_needle:
+            pulls = [
+                p
+                for p in pulls
+                if sec_needle in str((p.get("section") or {}).get("name") or "").lower()
+            ]
+        if after_rc1 is not None:
+            pulls = [p for p in pulls if bool(p.get("after_rc1")) is after_rc1]
+        page, total, truncated = paginate_items(pulls, limit, offset)
+        return {
+            "repo": get_active_repo_name(),
+            **{k: v for k, v in r.items() if k != "pulls"},
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "truncated": truncated,
+            "pulls": page,
+        }
+
+    return _with_repo(job_answer(insights_service.merge_window(ver, wait=2.0), _shape))
 
 
 @router.get("/insights/subsystems", dependencies=[Depends(require_feature("insights", "maintainers"))])

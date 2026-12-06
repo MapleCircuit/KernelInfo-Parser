@@ -151,9 +151,13 @@ test("insights sections resolve header tags, commits, and latest without sv-rele
 
     const unreleasedRc = { rev: "v7.4-rc2", tag: "v7.4-rc2", exact: true, latest: true, final: null, series: "v7.4" };
     assert.equal(resolveSectionRelease("release-stats", unreleasedRc), "v7.4-rc2");
-    assert.equal(resolveSectionRelease("merge-window", unreleasedRc), "latest");
+    assert.equal(resolveSectionRelease("merge-window", unreleasedRc), "v7.4-rc2");
     assert.equal(resolveSectionRelease("subsystems", unreleasedRc), "v7.4-rc2");
     assert.equal(resolveSectionRelease("security", unreleasedRc), "v7.4-rc2");
+
+    // Even when latest_branch() does not carry the -rc, in_progress resolves to the -rc tag
+    const unreleasedRcNotOnLatest = { rev: "v7.4-rc2", tag: "v7.4-rc2", exact: true, latest: false, final: null, series: "v7.4", in_progress: true, cycle_target: "v7.4", latest_rc: "v7.4-rc3" };
+    assert.equal(resolveSectionRelease("merge-window", unreleasedRcNotOnLatest), "v7.4-rc2");
 
     const commitInRelease = { rev: "a".repeat(40), tag: "v3.0", exact: false, latest: false, final: "v3.0", series: "v3.0" };
     for (const id of ["release-stats", "merge-window", "subsystems", "stable", "security"]) {
@@ -240,7 +244,37 @@ test("insights sections resolve header tags, commits, and latest without sv-rele
 
     const mwUnavailable = await mwSec.fetchList({ release: "", resolved: { tag: "v3.1-rc1" } });
     assert.deepEqual(mwUnavailable.rows, []);
-    assert.ok(mwUnavailable.emptyText.includes("final release"));
+    assert.ok(mwUnavailable.emptyText.includes("final releases (vX.Y) and -rc tags of an unreleased cycle"));
+    assert.ok(mwUnavailable.note.includes("v3.1-rc1"));
+
+    // Unreleased -rc cycle displays in-progress cycle badge/subtitle and full cycle range through latest -rc
+    const mwRcRes = await mwSec.fetchList({
+      release: "v7.4-rc2",
+      resolved: { tag: "v7.4-rc2", final: null, in_progress: true, cycle_target: "v7.4", latest_rc: "v7.4-rc3" },
+      api: {
+        async getInsights(ver, _path, opts) {
+          assert.equal(ver, "v7.4-rc2");
+          assert.equal(opts.networkFirst, true);
+          return {
+            release: "v7.4",
+            prev: "v7.3",
+            source: "git",
+            in_progress: true,
+            cycle_target: "v7.4",
+            start_tag: "v7.3",
+            end_tag: "v7.4-rc3",
+            latest_rc: "v7.4-rc3",
+            rc1: "v7.4-rc1",
+            rc1_day: 14,
+            pulls: [],
+            totals: { pulls: 0, commits: 0, before_rc1: 0, by_day: [] },
+          };
+        },
+      },
+    });
+    assert.ok(mwRcRes.summaryHtml.includes("in-progress cycle"));
+    assert.ok(mwRcRes.summaryHtml.includes("v7.4 through v7.4-rc3"));
+    assert.equal(mwRcRes.note, "v7.3..v7.4-rc3 · in-progress v7.4 cycle (through v7.4-rc3) · computed from Git");
 
     const stableSec = insightsSections().find((s) => s.id === "stable");
     const stableUnavail = await stableSec.fetchList({
@@ -315,6 +349,43 @@ test("insights sections resolve header tags, commits, and latest without sv-rele
     await view.render(containerEl, { id: "tab-ins-1", type: "insights", view: "release-stats", version: "v3.0" });
     await flush();
     assert.equal(els[".sv-detected"].hidden, true);
+
+    // Switching between -rc tags of the same unreleased cycle renders consistently without stale error states
+    view.api = {
+      async resolveInsightsTag(rev) {
+        if (rev === "v7.4-rc1" || rev === "v7.4-rc2") {
+          return { rev, sha: "c".repeat(40), tag: rev, exact: true, latest: false, source: "tag", final: null, series: "v7.4", in_progress: true, cycle_target: "v7.4", latest_rc: "v7.4-rc3" };
+        }
+        return { rev, sha: "d".repeat(40), tag: rev, exact: true, latest: false, source: "tag", final: null, series: "v3.1", in_progress: false };
+      },
+      async getInsights() {
+        return {
+          release: "v7.4", prev: "v7.3", source: "database", in_progress: true, cycle_target: "v7.4",
+          start_tag: "v7.3", end_tag: "v7.4-rc3", latest_rc: "v7.4-rc3", rc1: "v7.4-rc1", rc1_day: 14,
+          pulls: [{ merge: "e".repeat(40), parents: ["1".repeat(40), "2".repeat(40)], day: 5, after_rc1: false, commits: 4, sender: "Dev", ref: "for-linus", subject: "Merge tag", section: null }],
+          totals: { pulls: 1, commits: 4, before_rc1: 1, by_day: [{ day: 5, commits: 4 }] },
+        };
+      },
+      async getVersionsCached() { return { versions: ["v7.3"] }; },
+      async request() { return { series: [] }; },
+    };
+    await view.render(containerEl, { id: "tab-ins-2", type: "insights", view: "merge-window", version: "v3.1-rc1" });
+    await flush();
+    assert.ok(els[".sv-status"].innerHTML.includes("final releases (vX.Y) and -rc tags of an unreleased cycle"));
+
+    await view.render(containerEl, { id: "tab-ins-2", type: "insights", view: "merge-window", version: "v7.4-rc2" });
+    await flush();
+    assert.equal(els[".sv-detected"].hidden, false);
+    assert.equal(els[".sv-detected"].textContent, "v7.4 (through v7.4-rc3)");
+    assert.ok(els[".sv-summary"].innerHTML.includes("in-progress cycle"));
+    assert.ok(els[".sv-status"].innerHTML.includes("v7.3..v7.4-rc3"));
+    assert.ok(!els[".sv-status"].innerHTML.includes("Could not load"));
+
+    await view.render(containerEl, { id: "tab-ins-2", type: "insights", view: "merge-window", version: "v7.4-rc1" });
+    await flush();
+    assert.equal(els[".sv-detected"].textContent, "v7.4 (through v7.4-rc3)");
+    assert.ok(els[".sv-summary"].innerHTML.includes("v7.4 through v7.4-rc3"));
+    assert.ok(els[".sv-status"].innerHTML.includes("v7.3..v7.4-rc3"));
     view.dispose();
   } finally {
     state.openTab = realOpenTab;

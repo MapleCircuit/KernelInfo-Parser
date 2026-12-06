@@ -317,7 +317,7 @@ Git trees are enumerated via `git ls-tree -r {version}` into 20-byte SHA-1 diges
     foo-1.10.1`; kernel tags before prefixed ones, prefixes alphabetically), `previous_in()` (within the tag's
     family), `final_of()` (a prefixed release candidate leads to the final tag of its series whatever its
     spelling: `man-pages-6.0-rc1` → `man-pages-6.00`), `series_name()` (a name parsing back to the series:
-    `v3.1`, `v2.6.39`, `man-pages-6.4`), and `release_ranges(tags)` — every release tag with its segment base
+    `v3.1`, `v2.6.39`, `man-pages-6.4`), `cycle_rc_tags()`, `latest_rc_of()`, `cycle_base_of()`, `is_unreleased_rc()`, `resolve_merge_window_cycle()` (resolving final releases and any `-rc` of an unreleased mainline cycle to `{target, start_tag, end_tag, latest_rc, rc_tags, in_progress}`, while returning `None` for historical `-rc` and stable tags), and `release_ranges(tags)` — every release tag with its segment base
     (previous tag of its chain: the mainline of its family with release candidates, or its stable series) and
     its report range base (`previous_in()`), in one linear pass; every family has chains of its own.
 - **Release statistics** (`release_stats.py`): summarizes every release tag into `m_release_segment`,

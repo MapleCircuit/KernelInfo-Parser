@@ -40,6 +40,7 @@ from parser.git_ast.git_commit_parser import iter_trailers
 from parser.git_ast.git_types import CommitRole
 from parser.git_ast.release_order import (
     KERNEL_FAMILY,
+    cycle_rc_tags,
     family_of,
     final_of,
     parse_tag,
@@ -47,6 +48,7 @@ from parser.git_ast.release_order import (
     release_key,
     release_ranges,
     release_tag_names,
+    resolve_merge_window_cycle,
     series_name,
 )
 from webapp.backend.config import RepoScopedCache, get_active_repo_name, get_repo_dir
@@ -797,6 +799,30 @@ def is_latest_cycle_tag(tag: str) -> bool:
     return _tag_in_latest_cycle(tag, tags[tag])
 
 
+def merge_window_cycle(tag: str) -> dict[str, Any] | None:
+    """Resolve `tag` (or `'latest'`) to its merge-window cycle metadata, or None if ineligible.
+
+    Final releases (`vX.Y`, `<prefix>X.Y`, `next-YYYYMMDD`) resolve to their own cycle (`in_progress: False`).
+    Any `-rc` tag of an unreleased mainline cycle (`final_of` is None) resolves to the entire in-progress cycle
+    from `start_tag` through `end_tag` (the latest available `-rc` tag in that cycle). Historical `-rc` tags
+    (whose final release already exists) and stable updates (`vX.Y.Z`) return None.
+    """
+    if tag == LATEST_RELEASE:
+        info = latest_info()
+        rc_last = info.get("rc_last")
+        p = parse_tag(rc_last) if rc_last else None
+        tags = list(tag_commits())
+        return {
+            "target": series_name(p["series"]) if p else None,
+            "start_tag": info.get("prev"),
+            "end_tag": info.get("branch") or LATEST_RELEASE,
+            "latest_rc": rc_last,
+            "rc_tags": cycle_rc_tags(rc_last, tags) if rc_last else [],
+            "in_progress": True,
+        }
+    return resolve_merge_window_cycle(tag, list(tag_commits()))
+
+
 def release_cycle(tag: str) -> dict[str, Any] | None:
     """The release a release candidate (or 'latest' past its first -rc) belongs to, for Insights release stats:
     {release, final, prospective, base, base_sha, head, head_sha, rc, rc_count, commit_scope}, or None for any
@@ -854,6 +880,8 @@ def resolve_release_tag(rev: str) -> dict[str, Any]:
         info = latest_info()
         tags = tag_commits()
         tag = nearest_ancestor_tag(info["sha"]) or info["prev"]
+        rc_last = info.get("rc_last")
+        rc_p = parse_tag(rc_last) if rc_last else None
         return {
             "rev": rev,
             "sha": info["sha"],
@@ -863,13 +891,18 @@ def resolve_release_tag(rev: str) -> dict[str, Any]:
             "source": "latest",
             "final": None,
             "series": _series_tag_for(info["prev"] or tag, tags),
+            "in_progress": True,
+            "cycle_target": series_name(rc_p["series"]) if rc_p else None,
+            "latest_rc": rc_last,
         }
 
     tags = tag_commits()
+    all_tag_names = list(tags)
     if rev in tags:
         sha = tags[rev]
         final = _final_for(rev, tags)
         is_latest = final is None and is_latest_cycle_tag(rev)
+        mw_cycle = resolve_merge_window_cycle(rev, all_tag_names) if final is None else None
         return {
             "rev": rev,
             "sha": sha,
@@ -879,6 +912,9 @@ def resolve_release_tag(rev: str) -> dict[str, Any]:
             "source": "tag",
             "final": final,
             "series": _series_tag_for(rev, tags),
+            "in_progress": bool(mw_cycle and mw_cycle.get("in_progress")),
+            "cycle_target": mw_cycle["target"] if mw_cycle else final,
+            "latest_rc": mw_cycle["latest_rc"] if mw_cycle else None,
         }
 
     sha = resolve_sha(rev)
@@ -890,6 +926,7 @@ def resolve_release_tag(rev: str) -> dict[str, Any]:
         tag = _pick_best_tag(exact_tags)
         final = _final_for(tag, tags)
         is_latest = bool(final is None and tag and (parse_tag(tag) or {}).get("pre") and _tag_in_latest_cycle(tag, sha))
+        mw_cycle = resolve_merge_window_cycle(tag, all_tag_names) if (tag and final is None) else None
         return {
             "rev": rev,
             "sha": sha,
@@ -899,11 +936,16 @@ def resolve_release_tag(rev: str) -> dict[str, Any]:
             "source": "exact_sha",
             "final": final,
             "series": _series_tag_for(tag, tags),
+            "in_progress": bool(mw_cycle and mw_cycle.get("in_progress")),
+            "cycle_target": mw_cycle["target"] if mw_cycle else final,
+            "latest_rc": mw_cycle["latest_rc"] if mw_cycle else None,
         }
 
     cont = first_containing(sha, allow_slow=False)
     if cont.get("released"):
         tag = cont.get("first_release") or cont.get("first_tag") or cont.get("first_stable")
+        final = _final_for(tag, tags)
+        mw_cycle = resolve_merge_window_cycle(tag, all_tag_names) if (tag and final is None) else None
         return {
             "rev": rev,
             "sha": sha,
@@ -911,13 +953,20 @@ def resolve_release_tag(rev: str) -> dict[str, Any]:
             "exact": False,
             "latest": False,
             "source": "release_index",
-            "final": _final_for(tag, tags),
+            "final": final,
             "series": _series_tag_for(tag, tags),
+            "in_progress": bool(mw_cycle and mw_cycle.get("in_progress")),
+            "cycle_target": mw_cycle["target"] if mw_cycle else final,
+            "latest_rc": mw_cycle["latest_rc"] if mw_cycle else None,
         }
 
     tag = nearest_ancestor_tag(sha)
     info = _safe_latest_info()
     is_latest = _is_in_latest_cycle(sha, info, tags)
+    final = _final_for(tag, tags)
+    mw_cycle = resolve_merge_window_cycle(tag, all_tag_names) if (tag and final is None) else None
+    rc_last = info.get("rc_last") if (is_latest and info) else (mw_cycle["latest_rc"] if mw_cycle else None)
+    rc_p = parse_tag(rc_last) if rc_last else None
     return {
         "rev": rev,
         "sha": sha,
@@ -925,8 +974,11 @@ def resolve_release_tag(rev: str) -> dict[str, Any]:
         "exact": False,
         "latest": is_latest,
         "source": "ancestor" if tag else "none",
-        "final": _final_for(tag, tags),
+        "final": final,
         "series": _series_tag_for(tag, tags),
+        "in_progress": bool(is_latest or (mw_cycle and mw_cycle.get("in_progress"))),
+        "cycle_target": (series_name(rc_p["series"]) if rc_p else None) if is_latest else (mw_cycle["target"] if mw_cycle else final),
+        "latest_rc": rc_last,
     }
 
 

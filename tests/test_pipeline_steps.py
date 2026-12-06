@@ -1067,6 +1067,44 @@ class TestUnifiedPreparseCLIAndOrchestration(unittest.TestCase):
         self.assertEqual(again["work_items"], 0)
         self.assertEqual(again["skipped_current"], 3)
 
+        # Unreleased -rc tags (v3.2-rc1, v3.2-rc2 without v3.2) are also pre-parsed for Insights pulls
+        subprocess.run(["git", "-C", repo, "checkout", "-q", "-b", "rc-side"], check=True, env=env)
+        with open(os.path.join(repo, "fs/rw.c"), "a", encoding="utf-8") as fh:
+            fh.write("int extra_rc(void) { return 1; }\n")
+        subprocess.run(["git", "-C", repo, "add", "-A"], check=True, env=env)
+        subprocess.run(["git", "-C", repo, "commit", "-q", "-m", "rc1 side"], check=True, env=env)
+        subprocess.run(["git", "-C", repo, "checkout", "-q", "master"], check=True, env=env)
+        subprocess.run(["git", "-C", repo, "merge", "-q", "--no-ff", "-m", "Merge branch 'rc-side'", "rc-side"], check=True, env=env)
+        subprocess.run(["git", "-C", repo, "tag", "v3.2-rc1"], check=True, env=env)
+        subprocess.run(["git", "-C", repo, "checkout", "-q", "-b", "rc2-side"], check=True, env=env)
+        with open(os.path.join(repo, "fs/rw.c"), "a", encoding="utf-8") as fh:
+            fh.write("int extra_rc2(void) { return 2; }\n")
+        subprocess.run(["git", "-C", repo, "add", "-A"], check=True, env=env)
+        subprocess.run(["git", "-C", repo, "commit", "-q", "-m", "rc2 side"], check=True, env=env)
+        subprocess.run(["git", "-C", repo, "checkout", "-q", "master"], check=True, env=env)
+        subprocess.run(["git", "-C", repo, "merge", "-q", "--no-ff", "-m", "Merge branch 'rc2-side'", "rc2-side"], check=True, env=env)
+        subprocess.run(["git", "-C", repo, "tag", "v3.2-rc2"], check=True, env=env)
+
+        with mock.patch.object(G, "DB", _ctx), \
+                mock.patch.object(ext, "feature_enabled", return_value=True), \
+                mock.patch.object(ext, "get_repository", return_value=None):
+            rc_summary = ext.processing_unified_preparse(repo, 1, workers=2)
+        self.assertEqual(rc_summary["state"], "updated")
+        self.assertEqual(rc_summary["insights_built"], 2)
+        self.assertEqual(rc_summary["api_built"], 0)
+        from db_engine.spec import Join
+
+        rc_pulls = {
+            row[0]: row[1]
+            for row in db.select_rows(
+                ("m_release_pull", "p"),
+                ["s.tag", "p.subject"],
+                joins=[Join(("m_release_segment", "s"), {"s.segment_id": "p.segment_id"})],
+            )
+        }
+        self.assertEqual(rc_pulls.get("v3.2-rc1"), "Merge branch 'rc-side'")
+        self.assertEqual(rc_pulls.get("v3.2-rc2"), "Merge branch 'rc2-side'")
+
     def test_main_dispatches_preparse_mode_without_libclang_preflight(self) -> None:
         import argparse
         import tempfile as tf

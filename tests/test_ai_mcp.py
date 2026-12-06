@@ -1242,6 +1242,56 @@ class TestMcpTools(_McpFixture):
             core_config.reset_config()
             core_config.init_config(self.cfg_path)
 
+    def test_get_merge_window_mcp_parity_and_validation(self) -> None:
+        from webapp.backend.services import insights_service as ins_svc, release_service as rs_svc
+
+        g = lambda *a: _rest_tests._git(self.linux_dir, *a)
+        g("checkout", "-q", "-b", "rc1-feat")
+        (self.linux_dir / "kernel/foo.c").write_text("int foo_rc1 = 1;\n", encoding="utf-8")
+        g("add", "kernel/foo.c")
+        g("commit", "-q", "-m", "rc1 feat")
+        g("checkout", "-q", "master")
+        g("merge", "-q", "--no-ff", "-m", "Merge tag 'foo-rc1'\n\nPull foo from Alice Dev:\n  rc1\n", "rc1-feat")
+        g("tag", "v3.1-rc1")
+
+        g("checkout", "-q", "-b", "rc2-feat")
+        (self.linux_dir / "kernel/foo.c").write_text("int foo_rc2 = 2;\n", encoding="utf-8")
+        g("add", "kernel/foo.c")
+        g("commit", "-q", "-m", "rc2 feat")
+        g("checkout", "-q", "master")
+        g("merge", "-q", "--no-ff", "-m", "Merge tag 'foo-rc2'\n\nPull foo2 from Alice Dev:\n  rc2\n", "rc2-feat")
+        g("tag", "v3.1-rc2")
+        g("tag", "v3.0.1", "v3.0")
+        rs_svc.clear_caches()
+        self.addCleanup(rs_svc.clear_caches)
+
+        with patch.object(ins_svc, "_job", lambda name, fn, ck, wait: {"state": "done", "result": fn(lambda *a, **k: None)}):
+            rest_r = self.client.get("/api/v1/insights/merge-window?version=v3.1-rc1", headers=self.auth)
+            self.assertEqual(rest_r.status_code, 200, rest_r.text)
+            rest_body = rest_r.json()
+            mcp_res = self.assertToolOk(self.call("get_merge_window", {"version": "v3.1-rc1"}))
+            self.assertEqual(mcp_res, rest_body)
+            self.assertTrue(mcp_res["in_progress"])
+            self.assertEqual(mcp_res["cycle_target"], "v3.1")
+            self.assertEqual(mcp_res["start_tag"], "v3.0")
+            self.assertEqual(mcp_res["end_tag"], "v3.1-rc2")
+            self.assertEqual(mcp_res["latest_rc"], "v3.1-rc2")
+            self.assertEqual([p["ref"] for p in mcp_res["pulls"]], ["foo-rc2", "foo-rc1"])
+
+            # Stable tag rejected with 400
+            err_stable = self.assertToolError(self.call("get_merge_window", {"version": "v3.0.1"}), 400)
+            self.assertIn("unreleased cycle", err_stable["detail"])
+
+            # Tagging final v3.1 turns v3.1-rc1 into a historical -rc (rejected with 400)
+            g("tag", "v3.1", "v3.1-rc2")
+            rs_svc.clear_caches()
+            err_hist = self.assertToolError(self.call("get_merge_window", {"version": "v3.1-rc1"}), 400)
+            self.assertIn("unreleased cycle", err_hist["detail"])
+            ok_final = self.assertToolOk(self.call("get_merge_window", {"version": "v3.1"}))
+            self.assertFalse(ok_final["in_progress"])
+            self.assertEqual(ok_final["release"], "v3.1")
+            self.assertEqual(ok_final["end_tag"], "v3.1")
+
 
 class TestMcpSecurity(unittest.TestCase):
     def setUp(self) -> None:

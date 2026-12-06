@@ -21,7 +21,9 @@ from fastapi import HTTPException
 from db_engine.spec import Agg, Join, NotExists, Value, gt
 from parser.git_ast.git_types import CommitRole
 from parser.git_ast.release_order import (
+    cycle_rc_tags,
     release_ranges,
+    series_name,
     series_ord_for,
     series_track_for,
 )
@@ -1156,7 +1158,19 @@ def _batch_pull_changed_files(span: list[str]) -> dict[str, list[str]]:
     return batch_files
 
 
-def compute_merge_window(tag: str, progress: Callable | None = None, *, latest: dict[str, Any] | None = None) -> dict[str, Any]:
+MERGE_WINDOW_VALIDATION_DETAIL = (
+    "Merge windows are available for final releases (vX.Y, <prefix>X.Y) "
+    "and -rc tags of an unreleased cycle, not historical -rc or stable tags."
+)
+
+
+def compute_merge_window(
+    tag: str,
+    progress: Callable | None = None,
+    *,
+    latest: dict[str, Any] | None = None,
+    cycle: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     info = (latest or rs.latest_info()) if tag == rs.LATEST_RELEASE else None
     if info is not None:
         prev, sha = info["prev_sha"], info["sha"]
@@ -1165,16 +1179,56 @@ def compute_merge_window(tag: str, progress: Callable | None = None, *, latest: 
         rc1_sha = info["rc1_sha"]
         prev_name = info["prev"]
         maint_rev = sha
+        out_release = tag
+        rc_last = info.get("rc_last")
+        rc_p = rs.parse_tag(rc_last) if rc_last else None
+        all_tags = list(rs.tag_commits())
+        cycle_meta = {
+            "in_progress": True,
+            "cycle_target": series_name(rc_p["series"]) if rc_p else None,
+            "start_tag": prev_name,
+            "end_tag": info["branch"] or tag,
+            "latest_rc": rc_last,
+            "rc_tags": cycle_rc_tags(rc_last, all_tags) if rc_last else [],
+        }
     else:
-        prev, sha = rs.range_of(tag)
-        merges = rs.merges_now(tag)
         tags = rs.tag_commits()
-        p = rs.parse_tag(tag)
+        cycle = cycle or rs.merge_window_cycle(tag)
+        if cycle and cycle["in_progress"]:
+            end_tag = cycle["end_tag"]
+            prev_name = cycle["start_tag"]
+            prev = tags.get(prev_name) if prev_name else None
+            sha = tags[end_tag]
+            merges = rs.merges_now(end_tag, range_override=(prev, sha))
+            p = rs.parse_tag(end_tag)
+            maint_rev = end_tag
+            out_release = cycle["target"]
+            cycle_meta = {
+                "in_progress": True,
+                "cycle_target": cycle["target"],
+                "start_tag": prev_name,
+                "end_tag": end_tag,
+                "latest_rc": cycle["latest_rc"],
+                "rc_tags": cycle["rc_tags"],
+            }
+        else:
+            prev, sha = rs.range_of(tag)
+            merges = rs.merges_now(tag)
+            p = rs.parse_tag(tag)
+            prev_name = rs.previous(tag)
+            maint_rev = tag
+            out_release = tag
+            cycle_meta = {
+                "in_progress": False,
+                "cycle_target": cycle["target"] if cycle else tag,
+                "start_tag": prev_name,
+                "end_tag": tag,
+                "latest_rc": cycle["latest_rc"] if cycle else None,
+                "rc_tags": cycle["rc_tags"] if cycle else [],
+            }
         milestone_rc = int(_insights_cfg().get("milestone_rc", 1))
         rc1 = next((t for t in tags if (q := rs.parse_tag(t)) and q["series"] == p["series"] and q["pre"] == milestone_rc), None) if milestone_rc > 0 else None
         rc1_sha = tags.get(rc1) if rc1 else None
-        prev_name = rs.previous(tag)
-        maint_rev = tag
     td = rs.tag_dates()
     if prev_name and prev_name in td and td[prev_name]:
         start = td[prev_name]
@@ -1276,7 +1330,8 @@ def compute_merge_window(tag: str, progress: Callable | None = None, *, latest: 
         if pl["day"] is not None:
             by_day[int(pl["day"])] += pl["commits"]
     out = {
-        "release": tag, "prev": prev_name, "source": "git", "rc1": rc1, "rc1_day": round((rc1_at - start) / 86400, 1) if rc1_at and start else None,
+        "release": out_release, "prev": prev_name, "source": "git", "rc1": rc1, "rc1_day": round((rc1_at - start) / 86400, 1) if rc1_at and start else None,
+        **cycle_meta,
         "pulls": pulls,
         "totals": {"pulls": len(pulls), "commits": sum(x["commits"] for x in pulls),
                    "before_rc1": sum(1 for x in pulls if not x["after_rc1"]),
@@ -1288,7 +1343,11 @@ def compute_merge_window(tag: str, progress: Callable | None = None, *, latest: 
     return out
 
 
-def db_merge_window(tag: str) -> dict[str, Any] | None:
+def _is_empty_pull_sentinel(row: dict[str, Any]) -> bool:
+    return int(row["pull_idx"]) == 65535 or bytes(row["merge_hash"]) == b"\x00" * 20
+
+
+def db_merge_window(tag: str, *, cycle: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """The merge-window report from m_release_pull (read only), or None when unparsed or format differs."""
     if tag == rs.LATEST_RELEASE:
         return None
@@ -1297,21 +1356,69 @@ def db_merge_window(tag: str) -> dict[str, Any] | None:
         from webapp.backend.database.pool import get_reader
 
         tags = rs.tag_commits()
-        prev_name = rs.previous(tag)
+        cycle = cycle or rs.merge_window_cycle(tag)
+        if cycle is None:
+            return None
+        in_progress = bool(cycle["in_progress"])
+        prev_name = cycle["start_tag"]
+        end_tag = cycle["end_tag"]
+        out_release = cycle["target"]
         with get_reader() as cur:
             repo_id = get_active_repo_id(cur)
-            segs = cur.release_segments(repo_id=repo_id, tags=[tag])
-            seg = segs[0] if segs else None
-            if not seg:
-                return None
-            if bytes(seg["tag_hash"]).hex() != tags.get(tag):
-                return None
-            if _text(seg["diff_base_tag"]) != (prev_name or ""):
-                return None
-            segment_id = int(seg["segment_id"])
-            rows = cur.release_pulls(segment_id)
-            if not rows or any(int(r["format"]) != MW_FORMAT for r in rows):
-                return None
+            if in_progress:
+                rc_tags = list(cycle["rc_tags"])
+                if not rc_tags:
+                    return None
+                segs = cur.release_segments(repo_id=repo_id, tags=rc_tags)
+                seg_by_tag = {_text(s["tag"]): s for s in segs}
+                segment_ids: list[int] = []
+                for idx, rc_t in enumerate(rc_tags):
+                    seg = seg_by_tag.get(rc_t)
+                    if not seg:
+                        return None
+                    if bytes(seg["tag_hash"]).hex() != tags.get(rc_t):
+                        return None
+                    expected_base = (prev_name or "") if idx == 0 else rc_tags[idx - 1]
+                    if _text(seg["diff_base_tag"]) != expected_base:
+                        return None
+                    segment_ids.append(int(seg["segment_id"]))
+                all_rows = cur.release_pulls(segment_ids)
+                rows_by_sid: dict[int, list[dict[str, Any]]] = defaultdict(list)
+                for r in all_rows:
+                    rows_by_sid[int(r["segment_id"])].append(r)
+                for sid in segment_ids:
+                    seg_rows = rows_by_sid.get(sid)
+                    if not seg_rows or any(int(r["format"]) != MW_FORMAT for r in seg_rows):
+                        return None
+                rows: list[dict[str, Any]] = []
+                seen_merges: set[bytes] = set()
+                for sid in reversed(segment_ids):
+                    for r in rows_by_sid[sid]:
+                        if _is_empty_pull_sentinel(r):
+                            continue
+                        mh = bytes(r["merge_hash"])
+                        if mh in seen_merges:
+                            continue
+                        seen_merges.add(mh)
+                        rows.append(r)
+                maint_tag = end_tag
+            else:
+                segs = cur.release_segments(repo_id=repo_id, tags=[tag])
+                seg = segs[0] if segs else None
+                if not seg:
+                    return None
+                if bytes(seg["tag_hash"]).hex() != tags.get(tag):
+                    return None
+                if _text(seg["diff_base_tag"]) != (prev_name or ""):
+                    return None
+                segment_id = int(seg["segment_id"])
+                seg_rows = cur.release_pulls(segment_id)
+                if not seg_rows or any(int(r["format"]) != MW_FORMAT for r in seg_rows):
+                    return None
+                rows = [] if (len(seg_rows) == 1 and _is_empty_pull_sentinel(seg_rows[0])) else [
+                    r for r in seg_rows if not _is_empty_pull_sentinel(r)
+                ]
+                maint_tag = tag
 
             td = rs.tag_dates()
             if prev_name and prev_name in td and td[prev_name]:
@@ -1322,7 +1429,7 @@ def db_merge_window(tag: str) -> dict[str, Any] | None:
                 start = int(start_s) if start_s.isdigit() else 0
 
             milestone_rc = int(_insights_cfg().get("milestone_rc", 1))
-            p = rs.parse_tag(tag)
+            p = rs.parse_tag(maint_tag)
             rc1 = next((t for t in tags if (q := rs.parse_tag(t)) and q["series"] == p["series"] and q["pre"] == milestone_rc), None) if milestone_rc > 0 else None
             rc1_sha = tags.get(rc1) if rc1 else None
             if rc1 and rc1 in td and td[rc1]:
@@ -1331,7 +1438,7 @@ def db_merge_window(tag: str) -> dict[str, Any] | None:
                 rc1_s = (rs._git(["log", "-1", "--format=%ct", rc1_sha], timeout=10) or "").strip() if rc1_sha else ""
                 rc1_at = int(rc1_s) if rc1_s.isdigit() else None
 
-            if len(rows) == 1 and (int(rows[0]["pull_idx"]) == 65535 or bytes(rows[0]["merge_hash"]) == b"\x00" * 20):
+            if not rows:
                 pulls = []
             else:
                 from webapp.backend.services.commit_facts import commit_ids
@@ -1341,14 +1448,14 @@ def db_merge_window(tag: str) -> dict[str, Any] | None:
                 sec_name_to_id: dict[str, int] = {}
                 if any(_text(r["sec_name"]) and int(r["sec_id"] or 0) == 0 for r in rows):
                     try:
-                        if cur.row_exists("m_git_ref", {"repo_id": repo_id, "ref_name": tag}):
+                        if cur.row_exists("m_git_ref", {"repo_id": repo_id, "ref_name": maint_tag}):
                             from webapp.backend.services.maintainer_service import (
                                 MaintainerService,
                             )
-                            m_sections, _ = MaintainerService().get_maintainer_data(tag)
+                            m_sections, _ = MaintainerService().get_maintainer_data(maint_tag)
                             sec_name_to_id = {s.name: s.sec_id for s in m_sections if getattr(s, "sec_id", None) is not None}
                     except Exception as exc:  # noqa: BLE001
-                        logger.debug("Maintainer section lookup for %s failed: %s", tag, exc)
+                        logger.debug("Maintainer section lookup for %s failed: %s", maint_tag, exc)
 
                 pulls = []
                 for r in rows:
@@ -1401,11 +1508,17 @@ def db_merge_window(tag: str) -> dict[str, Any] | None:
                     by_day[int(pl["day"])] += pl["commits"]
 
             return {
-                "release": tag,
+                "release": out_release,
                 "prev": prev_name,
                 "source": "database",
                 "rc1": rc1,
                 "rc1_day": round((rc1_at - start) / 86400, 1) if rc1_at and start else None,
+                "in_progress": in_progress,
+                "cycle_target": cycle["target"],
+                "start_tag": prev_name,
+                "end_tag": end_tag,
+                "latest_rc": cycle["latest_rc"],
+                "rc_tags": cycle["rc_tags"],
                 "pulls": pulls,
                 "totals": {
                     "pulls": len(pulls),
@@ -1458,22 +1571,26 @@ def _pull_threads(commit_ids: list[int]) -> dict[int, dict[str, Any]]:
 
 
 def merge_window(tag: str, wait: float = 0.0) -> dict[str, Any]:
-    # An -rc of the unreleased cycle has no final release yet: its merge window is the 'latest' one
-    if rs.is_latest_cycle_tag(tag):
-        tag = rs.LATEST_RELEASE
     _check_release(tag)
     if tag == rs.LATEST_RELEASE:
         info = rs.latest_info()
         ck = f"{get_active_repo_name()}|mw|{MW_FORMAT}|latest|{info['prev_sha'] or '-'}|{info['sha']}|{info['rc1'] or '-'}"
         return _job(f"insights:{ck}", lambda p, _info=info: compute_merge_window(tag, p, latest=_info), ck, wait)
-    if not rs.parse_tag(tag)["final"]:
-        raise HTTPException(status_code=400, detail="A merge window belongs to a release (vX.Y, <prefix>X.Y), not to an -rc or a stable update.")
-    hit = db_merge_window(tag)
+    cycle = rs.merge_window_cycle(tag)
+    if cycle is None:
+        raise HTTPException(status_code=400, detail=MERGE_WINDOW_VALIDATION_DETAIL)
+    hit = db_merge_window(tag, cycle=cycle)
     if hit is not None:
         return {"state": "done", "result": hit}
-    sha = rs.tag_commits()[tag]
-    ck = f"{get_active_repo_name()}|mw|{MW_FORMAT}|{sha}"
-    return _job(f"insights:{ck}", lambda p: compute_merge_window(tag, p), ck, wait)
+    tags = rs.tag_commits()
+    if cycle["in_progress"]:
+        start_sha = tags.get(cycle["start_tag"]) if cycle["start_tag"] else None
+        end_sha = tags[cycle["end_tag"]]
+        ck = f"{get_active_repo_name()}|mw|{MW_FORMAT}|rc|{cycle['target']}|{start_sha or '-'}|{end_sha}|{cycle['end_tag']}"
+    else:
+        sha = tags[tag]
+        ck = f"{get_active_repo_name()}|mw|{MW_FORMAT}|{sha}"
+    return _job(f"insights:{ck}", lambda p, _c=cycle: compute_merge_window(tag, p, cycle=_c), ck, wait)
 
 
 # ------------------------------------------------------------------------------- H7 subsystem health

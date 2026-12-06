@@ -42,6 +42,53 @@ class TestReleaseRanges(unittest.TestCase):
         for r in release_ranges(self.TAGS):
             self.assertEqual(r["range_base"], previous_in(r["tag"], self.TAGS), r["tag"])
 
+    def test_merge_window_cycle_helpers(self) -> None:
+        from parser.git_ast.release_order import (
+            cycle_base_of,
+            cycle_rc_tags,
+            is_unreleased_rc,
+            latest_rc_of,
+            resolve_merge_window_cycle,
+        )
+
+        tags = ["v7.2", "v7.3-rc1", "v7.3", "v7.3.1", "v7.4-rc1", "v7.4-rc2", "v7.4-rc3"]
+        self.assertEqual(cycle_rc_tags("v7.4-rc2", tags), ["v7.4-rc1", "v7.4-rc2", "v7.4-rc3"])
+        self.assertEqual(latest_rc_of("v7.4-rc1", tags), "v7.4-rc3")
+        self.assertEqual(cycle_base_of("v7.4-rc2", tags), "v7.3")
+        self.assertTrue(is_unreleased_rc("v7.4-rc2", tags))
+        self.assertFalse(is_unreleased_rc("v7.3-rc1", tags))
+        self.assertFalse(is_unreleased_rc("v7.3.1", tags))
+        self.assertFalse(is_unreleased_rc("v7.3", tags))
+
+        # Any -rc of the unreleased cycle resolves to the full cycle through the latest -rc
+        for rc in ("v7.4-rc1", "v7.4-rc2", "v7.4-rc3"):
+            self.assertEqual(
+                resolve_merge_window_cycle(rc, tags),
+                {
+                    "target": "v7.4",
+                    "start_tag": "v7.3",
+                    "end_tag": "v7.4-rc3",
+                    "latest_rc": "v7.4-rc3",
+                    "rc_tags": ["v7.4-rc1", "v7.4-rc2", "v7.4-rc3"],
+                    "in_progress": True,
+                },
+            )
+
+        # Final release stays non-in-progress; historical -rc and stable tags are rejected (None)
+        self.assertEqual(
+            resolve_merge_window_cycle("v7.3", tags),
+            {
+                "target": "v7.3",
+                "start_tag": "v7.2",
+                "end_tag": "v7.3",
+                "latest_rc": "v7.3-rc1",
+                "rc_tags": ["v7.3-rc1"],
+                "in_progress": False,
+            },
+        )
+        self.assertIsNone(resolve_merge_window_cycle("v7.3-rc1", tags))
+        self.assertIsNone(resolve_merge_window_cycle("v7.3.1", tags))
+
 
 class TestManPagesTags(unittest.TestCase):
     """man-pages release tags (`man-pages-X.Y[.Z][-rcN]`) are one prefixed family: numeric order (zero-padded
@@ -429,6 +476,31 @@ class TestIngest(unittest.TestCase):
 
         # Check incremental after maintainers ingestion
         self.assertEqual(rst.ingest_insights(self.db, self.dir, repo_id=1)["state"], "current")
+
+    def test_ingest_insights_populates_unreleased_rc_cycle_pulls(self) -> None:
+        self.git("checkout", "-q", "master")
+        self.git("checkout", "-q", "-b", "rc1_branch")
+        self.commit("Ann B", "ann@x.org", "rc1 feature", "a.c", "1\n2\nrc1\n")
+        self.git("checkout", "-q", "master")
+        self.git("merge", "-q", "--no-ff", "-m", "Merge branch 'rc1_branch'", "rc1_branch")
+        self.git("tag", "v3.2-rc1")
+
+        self.git("checkout", "-q", "-b", "rc2_branch")
+        self.commit("Neo N", "neo@n.org", "rc2 fix", "b.c", "rc2\n")
+        self.git("checkout", "-q", "master")
+        self.git("merge", "-q", "--no-ff", "-m", "Merge branch 'rc2_branch'", "rc2_branch")
+        self.git("tag", "v3.2-rc2")
+
+        summary = rst.ingest(self.db, self.dir, repo_id=1, workers=2)
+        self.assertEqual(summary["state"], "updated")
+
+        pull_rows = [tuple(r) for r in self.db.select_rows(
+            ("m_release_pull", "p"), ["s.tag", "p.subject", "p.format"],
+            joins=self.tag_join("p"),
+        )]
+        by_tag = {t: (subj, fmt) for t, subj, fmt in pull_rows}
+        self.assertEqual(by_tag.get("v3.2-rc1"), ("Merge branch 'rc1_branch'", rst.MW_FORMAT))
+        self.assertEqual(by_tag.get("v3.2-rc2"), ("Merge branch 'rc2_branch'", rst.MW_FORMAT))
 
 
 class TestInsightsHelpers(unittest.TestCase):

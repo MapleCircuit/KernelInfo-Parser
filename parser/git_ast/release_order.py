@@ -206,6 +206,84 @@ def final_of(tag: str, tags: set[str]) -> str | None:
     return name if name in tags else None
 
 
+def cycle_rc_tags(tag: str, tags: Iterable[str]) -> list[str]:
+    """Return all `-rc`/`-pre` tags in `tags` belonging to the mainline series of `tag`, in `release_key` order."""
+    p = parse_tag(tag)
+    if p is None or p["kind"] != "mainline":
+        return []
+    out = [
+        t for t in set(tags)
+        if (q := parse_tag(t)) is not None and q["kind"] == "mainline" and q["series"] == p["series"] and q["pre"] > 0
+    ]
+    return sorted(out, key=release_key)
+
+
+def latest_rc_of(tag: str, tags: Iterable[str]) -> str | None:
+    """Return the latest `-rc`/`-pre` tag of `tag`'s mainline series in `tags`, or None."""
+    rcs = cycle_rc_tags(tag, tags)
+    return rcs[-1] if rcs else None
+
+
+def cycle_base_of(tag: str, tags: Iterable[str]) -> str | None:
+    """Return the previous final release before `tag`'s mainline series in the same family, or None."""
+    p = parse_tag(tag)
+    if p is None or p["kind"] != "mainline":
+        return None
+    finals = [
+        t for t in set(tags)
+        if (q := parse_tag(t)) is not None and q["final"] and q["family"] == p["family"] and q["series"] < p["series"]
+    ]
+    return max(finals, key=release_key) if finals else None
+
+
+def is_unreleased_rc(tag: str, tags: Iterable[str]) -> bool:
+    """True when `tag` is a mainline `-rc`/`-pre` tag in `tags` whose final release does not exist yet."""
+    tag_set = set(tags)
+    if tag not in tag_set:
+        return False
+    p = parse_tag(tag)
+    if p is None or p["kind"] != "mainline" or not p["pre"]:
+        return False
+    return final_of(tag, tag_set) is None
+
+
+def resolve_merge_window_cycle(tag: str, tags: Iterable[str]) -> dict[str, Any] | None:
+    """Resolve `tag` to its merge-window cycle over `tags`, or None if ineligible.
+
+    Final releases (`vX.Y`, `<prefix>X.Y`, `next-YYYYMMDD`) resolve to their own cycle. Any `-rc`/`-pre`
+    tag of an unreleased mainline cycle (`final_of` is None) resolves to the entire in-progress cycle
+    from the previous final release through the latest available `-rc` tag of that cycle. Historical `-rc`
+    tags (whose final release already exists) and stable updates (`vX.Y.Z`) return None.
+    """
+    tag_set = set(tags)
+    if tag not in tag_set:
+        return None
+    p = parse_tag(tag)
+    if p is None:
+        return None
+    if p["final"]:
+        rc_tags = cycle_rc_tags(tag, tag_set) if p["kind"] == "mainline" else []
+        return {
+            "target": tag,
+            "start_tag": previous_in(tag, tag_set),
+            "end_tag": tag,
+            "latest_rc": rc_tags[-1] if rc_tags else None,
+            "rc_tags": rc_tags,
+            "in_progress": False,
+        }
+    if p["kind"] == "mainline" and p["pre"] > 0 and final_of(tag, tag_set) is None:
+        rc_tags = cycle_rc_tags(tag, tag_set)
+        return {
+            "target": series_name(p["series"]),
+            "start_tag": cycle_base_of(tag, tag_set),
+            "end_tag": rc_tags[-1],
+            "latest_rc": rc_tags[-1],
+            "rc_tags": rc_tags,
+            "in_progress": True,
+        }
+    return None
+
+
 def release_ranges(tags: Iterable[str]) -> list[dict[str, Any]]:
     """Every release tag of `tags` in `release_key` order with the two ranges that end at it:
 

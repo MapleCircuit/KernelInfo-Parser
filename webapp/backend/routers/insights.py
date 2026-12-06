@@ -108,8 +108,9 @@ def get_release_stats_series(
 
 @router.get("/{version_name}/merge-window", dependencies=[Depends(require_feature("commits"))])
 def get_merge_window(version_name: str) -> Any:
-    """The pulls merged for a release (H5): per first-parent merge its source tree, ref, sender, commit
-    count, top directories, MAINTAINERS section, [GIT PULL] thread and merge-window day; commits per day."""
+    """The pulls merged for a release cycle (H5: final release, unreleased `-rc` cycle through latest `-rc`,
+    or `latest`): per first-parent merge its source tree, ref, sender, commit count, top directories,
+    MAINTAINERS section, [GIT PULL] thread and merge-window day; commits per day."""
     from webapp.backend.services.insights_service import merge_window
     safe_rev(version_name)
     return job_answer(merge_window(version_name, wait=2.0))

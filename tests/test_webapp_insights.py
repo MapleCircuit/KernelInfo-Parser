@@ -956,16 +956,158 @@ F:\t*/
             self.assertEqual(info2["rc1"], "v7.4-rc1")
             self.assertEqual(info2["rc_count"], 1)
 
-            # An -rc of the unreleased cycle is detected up front: its merge window is the 'latest' one
+            # An -rc of the unreleased cycle resolves directly to its in-progress cycle
             self.assertTrue(rs.is_latest_cycle_tag("v7.4-rc1"))
             self.assertFalse(rs.is_latest_cycle_tag("v7.3"))
             self.assertFalse(rs.is_latest_cycle_tag("latest"))
             self.assertFalse(rs.is_latest_cycle_tag("v9.9-rc1"))
-            self.assertTrue(rs.resolve_release_tag("v7.4-rc1")["latest"])
+            resolved_rc1 = rs.resolve_release_tag("v7.4-rc1")
+            self.assertTrue(resolved_rc1["latest"])
+            self.assertTrue(resolved_rc1["in_progress"])
+            self.assertEqual(resolved_rc1["cycle_target"], "v7.4")
+            self.assertEqual(resolved_rc1["latest_rc"], "v7.4-rc1")
             with mock.patch.object(ins, "_job", lambda name, fn, ck, wait: {"state": "done", "result": ck}):
                 ck = ins.merge_window("v7.4-rc1")["result"]
             self.assertIn("|mw|", ck)
-            self.assertIn("|latest|", ck)
+            self.assertIn("|rc|v7.4|", ck)
+
+    def test_unreleased_rc_cycle_merge_window_covers_full_cycle_git_db_and_router(self) -> None:
+        """Selecting any -rc of an unreleased cycle returns the entire cycle through the latest -rc."""
+        import shutil
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from parser.git_ast import release_stats as rst
+        from tests.db_fixtures import make_db, patch_reader
+        from webapp.backend.routers import insights as insights_router
+        from webapp.backend.services.jobs import JobManager
+
+        if not shutil.which("git"):
+            raise unittest.SkipTest("git is not installed")
+        tmp = Path(tempfile.mkdtemp(prefix="ki_rc_mw_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def g_as(name: str, email: str, *args: str) -> str:
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+                "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email,
+                "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+            }
+            return subprocess.run(["git", "-C", str(tmp), *args], check=True, capture_output=True, text=True, env=env).stdout
+
+        g_as("Linus Torvalds", "torvalds@example.com", "init", "-q", "-b", "master")
+        (tmp / "MAINTAINERS").write_text(
+            "Maintainers List\n----------------\n\n"
+            "KGDB\nM:\tJason Wessel <jason.wessel@windriver.com>\nF:\tkernel/debug/\n"
+            "VFS\nM:\tAl Viro <viro@zeniv.linux.org.uk>\nF:\tfs/\n"
+        )
+        (tmp / "kernel/debug").mkdir(parents=True)
+        (tmp / "kernel/debug/core.c").write_text("int a = 0;\n")
+        (tmp / "fs").mkdir(parents=True)
+        (tmp / "fs/namei.c").write_text("int b = 0;\n")
+        g_as("Linus Torvalds", "torvalds@example.com", "add", "-A")
+        g_as("Linus Torvalds", "torvalds@example.com", "commit", "-q", "-m", "v7.3 base")
+        g_as("Linus Torvalds", "torvalds@example.com", "tag", "v7.3")
+
+        # Historical released cycle v7.3.1 (stable) and v7.3-rc1 (historical -rc) -> must be rejected
+        g_as("Linus Torvalds", "torvalds@example.com", "tag", "v7.3-rc1", "v7.3")
+        g_as("Linus Torvalds", "torvalds@example.com", "checkout", "-q", "-b", "stable-7.3", "v7.3")
+        (tmp / "fs/namei.c").write_text("int b = 99;\n")
+        g_as("Linus Torvalds", "torvalds@example.com", "add", "-A")
+        g_as("Linus Torvalds", "torvalds@example.com", "commit", "-q", "-m", "stable 7.3.1")
+        g_as("Linus Torvalds", "torvalds@example.com", "tag", "v7.3.1")
+        g_as("Linus Torvalds", "torvalds@example.com", "checkout", "-q", "master")
+
+        # Unreleased v7.4 cycle: pull before rc1, pull before rc2, pull before rc3
+        for idx, (branch, path, content, rc_tag) in enumerate((
+            ("kgdb-rc1", "kernel/debug/core.c", "int a = 1;\n", "v7.4-rc1"),
+            ("vfs-rc2", "fs/namei.c", "int b = 1;\n", "v7.4-rc2"),
+            ("kgdb-rc3", "kernel/debug/core.c", "int a = 2;\n", "v7.4-rc3"),
+        ), start=1):
+            g_as("Jason Wessel", "jw@example.com", "checkout", "-q", "-b", branch)
+            (tmp / path).write_text(content)
+            g_as("Jason Wessel", "jw@example.com", "add", "-A")
+            g_as("Jason Wessel", "jw@example.com", "commit", "-q", "-m", f"work {rc_tag}")
+            g_as("Linus Torvalds", "torvalds@example.com", "checkout", "-q", "master")
+            g_as("Linus Torvalds", "torvalds@example.com", "merge", "-q", "--no-ff", "-m",
+                 f"Merge tag '{branch}-tag'\n\nPull {branch} from Jason Wessel:\n  {branch}\n", branch)
+            g_as("Linus Torvalds", "torvalds@example.com", "tag", rc_tag)
+
+        # Keep master behind at v7.3 to verify -rc resolution does NOT depend on latest_branch() containing -rc
+        g_as("Linus Torvalds", "torvalds@example.com", "reset", "--hard", "v7.3")
+
+        db = make_db("sqlite", tables=D.TABLES)
+        self.addCleanup(db.close)
+        repo_meta = {"name": tmp.name, "repo_dir": str(tmp), "default_branch": "master"}
+
+        app = FastAPI()
+        app.include_router(insights_router.router)
+        client = TestClient(app)
+
+        with patch_reader(db), \
+                mock.patch.object(rs, "get_repo_dir", lambda: tmp), \
+                mock.patch.object(ins, "get_repo_dir", lambda: tmp), \
+                mock.patch("webapp.backend.config.get_active_repository", lambda: repo_meta), \
+                mock.patch("webapp.backend.config.repo_feature_enabled", return_value=True), \
+                mock.patch("webapp.backend.database.helpers.get_active_repo_id", lambda cur: 1), \
+                mock.patch.object(rs, "_PASS_DISK", _NoDisk()), \
+                mock.patch.object(ins, "_DISK", _NoDisk()), \
+                mock.patch.object(ins, "jobs", JobManager(workers=1)), \
+                mock.patch("webapp.backend.services.commit_facts.commit_ids", return_value={}), \
+                mock.patch("webapp.backend.services.maintainer_service.MaintainerService.get_maintainer_data", side_effect=RuntimeError("unparsed")):
+            rs.clear_caches()
+            self.addCleanup(rs.clear_caches)
+
+            # 1. Git path: any -rc (rc1, rc2, rc3) resolves to the full v7.3..v7.4-rc3 cycle
+            mw_rc2 = ins.merge_window("v7.4-rc2", wait=5.0)["result"]
+            mw_rc1 = ins.merge_window("v7.4-rc1", wait=5.0)["result"]
+            mw_rc3 = ins.merge_window("v7.4-rc3", wait=5.0)["result"]
+            self.assertEqual(mw_rc2["source"], "git")
+            self.assertEqual(mw_rc2["release"], "v7.4")
+            self.assertTrue(mw_rc2["in_progress"])
+            self.assertEqual(mw_rc2["cycle_target"], "v7.4")
+            self.assertEqual(mw_rc2["start_tag"], "v7.3")
+            self.assertEqual(mw_rc2["end_tag"], "v7.4-rc3")
+            self.assertEqual(mw_rc2["latest_rc"], "v7.4-rc3")
+            self.assertEqual(mw_rc2["rc_tags"], ["v7.4-rc1", "v7.4-rc2", "v7.4-rc3"])
+            self.assertEqual(mw_rc2["totals"]["pulls"], 3)
+            self.assertEqual([p["ref"] for p in mw_rc2["pulls"]], ["kgdb-rc3-tag", "vfs-rc2-tag", "kgdb-rc1-tag"])
+            self.assertEqual(mw_rc1, mw_rc2)
+            self.assertEqual(mw_rc3, mw_rc2)
+
+            # Resolve endpoint marks unreleased -rc as in_progress even when master is behind
+            resolved = rs.resolve_release_tag("v7.4-rc2")
+            self.assertTrue(resolved["in_progress"])
+            self.assertEqual(resolved["cycle_target"], "v7.4")
+            self.assertEqual(resolved["latest_rc"], "v7.4-rc3")
+
+            # Historical -rc and stable tags are rejected with updated error message
+            for bad_tag in ("v7.3-rc1", "v7.3.1"):
+                r_bad = client.get(f"/webapi/insights/{bad_tag}/merge-window")
+                self.assertEqual(r_bad.status_code, 400)
+                self.assertIn("unreleased cycle", r_bad.json()["detail"])
+
+            # 2. DB path: ingest release stats + insights and verify DB parity for v7.4-rc2
+            rst.ingest(db, tmp, repo_id=1, workers=1)
+            db_mw = ins.merge_window("v7.4-rc2", wait=5.0)["result"]
+            self.assertEqual(db_mw["source"], "database")
+            self.assertEqual(db_mw["release"], "v7.4")
+            self.assertTrue(db_mw["in_progress"])
+            self.assertEqual(db_mw["end_tag"], "v7.4-rc3")
+            self.assertEqual(db_mw["totals"], mw_rc2["totals"])
+            self.assertEqual([p["merge"] for p in db_mw["pulls"]], [p["merge"] for p in mw_rc2["pulls"]])
+
+            # Router HTTP 200 on v7.4-rc2
+            r_ok = client.get("/webapi/insights/v7.4-rc2/merge-window")
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertEqual(r_ok.json()["end_tag"], "v7.4-rc3")
+            self.assertEqual(r_ok.json()["totals"]["pulls"], 3)
 
     def test_release_cycle_prospective_stats_of_unreleased_candidates_and_latest(self) -> None:
         """An -rc whose final release is not tagged (and 'latest' past its first -rc) offers the prospective

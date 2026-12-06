@@ -17,7 +17,7 @@ from typing import Any
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from parser import facts_ingest
-from parser.git_ast.release_order import parse_tag, release_key, release_ranges, series_ord_for
+from parser.git_ast.release_order import final_of, parse_tag, release_key, release_ranges, series_ord_for
 from pipeline.git_ingest import refresh_person_identities
 from pipeline.git_network import feature_enabled
 from pipeline.multicore import preparse_worker_count, run_unified_preparse_pool
@@ -875,11 +875,16 @@ def processing_unified_preparse(
         skipped_current = 0
         api_skipped_no_commit = 0
 
+        all_tags_set = set(all_tags)
         for tag in candidate_tags:
             sha = tag_shas[tag]
             rng = range_by_tag.get(tag)
             parsed = parse_tag(tag)
             is_final_main = bool(parsed and parsed["kind"] == "mainline" and parsed["final"])
+            is_unreleased_rc = bool(
+                parsed and parsed["kind"] == "mainline" and parsed["pre"] > 0 and final_of(tag, all_tags_set) is None
+            )
+            want_pulls = is_final_main or is_unreleased_rc
             sid = seg_id_by_tag.get(tag)
             cid = api_commit_ids.get(tag)
             want_parent = delta_parent_map.get(tag) or ""
@@ -889,12 +894,12 @@ def processing_unified_preparse(
             if tag in sub_tags:
                 sub_row_done = (tag in stored_subsys) and (stored_subsys.get(tag) == want_parent)
                 pulls_ok = (
-                    (not is_final_main)
+                    (not want_pulls)
                     or ("m_release_pull" not in existing_tables)
                     or (sid is not None and sid in pull_done_sids and sid in health_done_sids)
                 )
                 need_sub = force or not sub_row_done
-                need_pulls = is_final_main and (force or not pulls_ok)
+                need_pulls = want_pulls and (force or not pulls_ok)
 
             need_st = False
             if tag in st_tags:

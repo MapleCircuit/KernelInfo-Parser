@@ -122,6 +122,7 @@ _ENDPOINT_CATALOG: list[dict[str, Any]] = [
     {"method": "GET", "path": "/api/v1/mail/merged", "feature": "mail", "summary": "Mainline commits and first releases a patch or series became"},
     # Insights & Watch (api/routers/insights.py)
     {"method": "GET", "path": "/api/v1/insights/stable", "feature": "stable", "summary": "Stable series catalog, series summary metrics, and missing stable backport gaps"},
+    {"method": "GET", "path": "/api/v1/insights/merge-window", "feature": "commits", "summary": "Merge-window pull requests for a release cycle (final, unreleased -rc, or latest)"},
     {"method": "GET", "path": "/api/v1/insights/subsystems", "feature": "maintainers", "summary": "MAINTAINERS subsystem health metrics, review coverage, bus factor, and risk flags"},
     {"method": "GET", "path": "/api/v1/insights/cves", "feature": "cve", "summary": "Release CVE security report filtered by state and CVSS threshold"},
     {"method": "POST", "path": "/api/v1/watch/changes", "feature": None, "mcp": True, "read_only": True, "summary": "Stateless read-only change check between two revisions for watched files, dirs, symbols, Kconfig, or sections"},

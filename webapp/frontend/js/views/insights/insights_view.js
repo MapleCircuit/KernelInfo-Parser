@@ -33,8 +33,12 @@ export function resolveSectionRelease(sectionId, resolved, fallbackVersion = "")
     return fallbackVersion || "";
   }
   if (sectionId === "merge-window") {
-    if (resolved.rev === "latest" || (resolved.latest && (!resolved.exact || !resolved.final))) return "latest";
-    return resolved.final || "";
+    if (resolved.rev === "latest" || (resolved.latest && !resolved.exact)) return "latest";
+    if (resolved.final) return resolved.final;
+    if (resolved.in_progress || (resolved.latest && resolved.tag && parseTag(resolved.tag)?.pre)) {
+      return resolved.tag || "latest";
+    }
+    return "";
   }
   if (sectionId === "stable") {
     return resolved.series || resolved.final || resolved.tag || "";
@@ -91,9 +95,17 @@ export class InsightsView extends SectionedView {
     const res = this.resolved;
     const target = resolveSectionRelease(this.section?.id, res, this.version);
     if (res && !res.exact && (target || res.tag)) {
-      const label = target === "latest" && res.tag ? `latest (${res.tag}+)` : `tag: ${target || res.tag}`;
+      const label = target === "latest" && res.tag
+        ? `latest (${res.tag}+)`
+        : (this.section?.id === "merge-window" && res.in_progress && res.cycle_target
+          ? `${res.cycle_target} (${res.latest_rc || target || res.tag})`
+          : `tag: ${target || res.tag}`);
       badge.textContent = label;
       badge.title = `Autodetected ${target || res.tag} for ${shortRef(this.version)}`;
+      badge.hidden = false;
+    } else if (this.section?.id === "merge-window" && res?.in_progress && res?.cycle_target && this.version !== "latest") {
+      badge.textContent = res.latest_rc ? `${res.cycle_target} (through ${res.latest_rc})` : `${res.cycle_target} (in progress)`;
+      badge.title = `Showing in-progress ${res.cycle_target} cycle through ${res.latest_rc || res.tag} for ${this.version}`;
       badge.hidden = false;
     } else if (res && res.exact && target && target !== this.version && this.version !== "latest") {
       badge.textContent = target === "latest" ? "latest" : `series: ${target}`;

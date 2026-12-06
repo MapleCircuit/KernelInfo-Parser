@@ -1803,7 +1803,7 @@ def resolve_preparse_tags(
     if feature_key not in PREPARSE_FEATURES:
         return []
 
-    from parser.git_ast.release_order import parse_tag, release_key
+    from parser.git_ast.release_order import final_of, parse_tag, release_key
 
     spec = resolve_repo_preparse(entry)[feature_key]
     available: list[str] = []
@@ -1819,6 +1819,7 @@ def resolve_preparse_tags(
     main_tags: list[str] = []
     stable_tags: list[str] = []
     rc_tags: list[str] = []
+    unreleased_rc_tags: list[str] = []
     for tag in available:
         parsed = parse_tag(tag)
         if parsed is None:
@@ -1829,18 +1830,26 @@ def resolve_preparse_tags(
             stable_tags.append(tag)
         elif parsed["pre"] > 0:
             rc_tags.append(tag)
+            if parsed["kind"] == "mainline" and final_of(tag, available_set) is None:
+                unreleased_rc_tags.append(tag)
 
     selected: set[str] = {t for t in spec["versions"] if t in available_set}
     mode = spec["mode"]
     if mode == "all_main":
         selected.update(main_tags)
+        if feature_key == "insights":
+            selected.update(unreleased_rc_tags)
     elif mode == "latest_n_main":
         latest_n = max(1, int(spec["latest_n"]))
         sorted_main = sorted(main_tags, key=release_key)
         selected.update(sorted_main[-latest_n:])
+        if feature_key == "insights":
+            selected.update(unreleased_rc_tags)
     elif mode == "groups":
         if spec["include_main"]:
             selected.update(main_tags)
+            if feature_key == "insights":
+                selected.update(unreleased_rc_tags)
         if spec["include_stable"]:
             selected.update(stable_tags)
         if spec["include_rc"]:
