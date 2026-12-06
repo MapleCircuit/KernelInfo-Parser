@@ -3,6 +3,7 @@
  * alignment guides, Alt+Drag clone-on-drag, Shift+Drag axis locking, and keyboard shortcuts.
  */
 import { api } from "../../api.js";
+import { state } from "../../state.js";
 import { contextMenu } from "../../components/context_menu.js";
 import { toast } from "../../components/toast.js";
 import { EMBED_MSG } from "../../utils/embed_mode.js";
@@ -21,6 +22,62 @@ const TYPE_EXPAND_MAX = 40;
 export const BLAME_CONFIRM_ABOVE = 20;
 
 const isTyping = (el) => Boolean(el && (el.closest?.("input, textarea, select, [contenteditable='true']")));
+const INTERNAL_PASTE_SUPPRESS_MS = 100;
+
+/** Whether `el` is inside an input, editable control, inline editor, or modal/dialog overlay. */
+export function isPasteInputTarget(el) {
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  if (el.closest?.("input, textarea, select, [contenteditable]:not([contenteditable='false']), .nm-inline-edit, .nm-search-bar, .ki-modal-backdrop, .palette-backdrop, [role='dialog']")) {
+    return true;
+  }
+  const tag = String(el.tagName || "").toUpperCase();
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+/** Whether `ctrl` is currently open, visible, and the active view eligible to receive canvas-level paste. */
+export function isActiveNodeMapPasteTarget(ctrl, eventTarget = null) {
+  if (!ctrl || ctrl.hidden || ctrl.tourExporting) return false;
+  if (!ctrl.containerEl?.isConnected || !ctrl.rootEl?.isConnected) return false;
+  if (ctrl.rootEl.closest?.(".tab-keepalive-host.is-parked, [hidden]")) return false;
+  const tabId = ctrl.tab?.id;
+  if (tabId && state.findTab?.(tabId)) {
+    const activeTab = state.getActiveTab?.();
+    if (activeTab && activeTab.id !== tabId && !ctrl.rootEl.contains?.(eventTarget)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Handle canvas-level `paste` events for JSON files or canvas JSON text payloads. */
+export function onPaste(ctrl, e) {
+  if (!e || !ctrl) return false;
+  if (!ctrl._handledPasteEvents) ctrl._handledPasteEvents = new WeakSet();
+  if (ctrl._handledPasteEvents.has(e)) return false;
+  ctrl._handledPasteEvents.add(e);
+  if (e.defaultPrevented) return false;
+  if (!isActiveNodeMapPasteTarget(ctrl, e.target)) return false;
+  if (ctrl._internalPasteAt && Date.now() - ctrl._internalPasteAt < INTERNAL_PASTE_SUPPRESS_MS) {
+    ctrl._internalPasteAt = 0;
+    return false;
+  }
+  ctrl._internalPasteAt = 0;
+  if (isPasteInputTarget(e.target) || isPasteInputTarget(globalThis.document?.activeElement)) return false;
+  if (globalThis.document?.querySelector?.(".ki-modal-backdrop, .palette-backdrop")) return false;
+
+  const cd = e.clipboardData;
+  if (!cd) return false;
+  const files = cd.files;
+  if (files && files.length > 0) {
+    e.preventDefault?.();
+    ctrl.importJSON?.(files[0]);
+    return true;
+  }
+  const text = typeof cd.getData === "function" ? cd.getData("text/plain") : "";
+  e.preventDefault?.();
+  return ctrl.importJSONText?.(text, { source: "clipboard" }) ?? false;
+}
 
 /** Whether the document holds a non-empty text selection inside `root` (copying it stays native). */
 export function hasTextSelection(root) {
@@ -563,7 +620,10 @@ export function onKeyDown(ctrl, e) {
     ctrl.copySelection();
   } else if (mod && (e.key === "v" || e.key === "V") && !e.shiftKey && !e.altKey) {
     if (hasTextSelection(ctrl.rootEl)) return;
-    if (ctrl.pasteClipboard()) e.preventDefault();
+    if (ctrl.pasteClipboard()) {
+      e.preventDefault();
+      ctrl._internalPasteAt = Date.now();
+    }
   } else if (mod && (e.key === "d" || e.key === "D") && !e.shiftKey && !e.altKey) {
     if (!ctrl.selected.size) return;
     e.preventDefault();
@@ -657,6 +717,7 @@ export function attachCanvasEvents(ctrl) {
     });
   }
   ctrl.rootEl.addEventListener("keydown", (e) => ctrl.onKeyDown(e));
+  ctrl.rootEl.addEventListener("paste", (e) => ctrl.onPaste(e));
   ctrl.rootEl.addEventListener("keyup", (e) => {
     if (e.key === " ") ctrl.spaceDown = false;
     if (String(e.key).startsWith("Arrow")) ctrl.history.close();
@@ -686,6 +747,10 @@ export function attachCanvasEvents(ctrl) {
       }
     };
     window.addEventListener("message", ctrl.onMessage);
+  }
+  if (!ctrl.onDocPaste && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    ctrl.onDocPaste = (e) => ctrl.onPaste(e);
+    document.addEventListener("paste", ctrl.onDocPaste);
   }
 }
 

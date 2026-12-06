@@ -341,7 +341,7 @@ export function renderInspector(ctrl) {
       <li>Ctrl+F searches across sub-maps; ? opens full keyboard &amp; gesture shortcuts</li>
       <li>Alt+Drag clones selection; Shift+Drag locks axis; F2 renames selected node</li>
       <li>Drag a side or struct field dot to connect; Shift+dblclick adds a bend</li>
-      <li>Ctrl+C / Ctrl+V copy &amp; paste across tabs; Ctrl+D duplicates; Ctrl+Z/Y undo/redo</li>
+      <li>Ctrl+C / Ctrl+V copy &amp; paste nodes (or paste canvas JSON / .json file to import); Ctrl+D duplicates; Ctrl+Z/Y undo/redo</li>
       <li>Drag a tab from a tab strip onto the canvas to copy it in (Shift: as a live tab)</li>
     </ul>`;
   }

@@ -1492,3 +1492,328 @@ test("openLibraryDialog discards stale overlapping refresh responses and skips d
     assert.equal(modalBody.innerHTML, "");
   }
 });
+
+test("clipboard import: normalizeImportText strips whitespace and wrapping Markdown code fences", async () => {
+  const { normalizeImportText } = await import("../js/views/nodemap/nodemap_persistence.js");
+  assert.equal(normalizeImportText('  {"a":1}  '), '{"a":1}');
+  assert.equal(normalizeImportText('```json\n{"a":1}\n```'), '{"a":1}');
+  assert.equal(normalizeImportText('  ```JSON\r\n{\n  "a": 1\n}\r\n```  '), '{\n  "a": 1\n}');
+  assert.equal(normalizeImportText('```\n{"a":1}\n```'), '{"a":1}');
+  assert.equal(normalizeImportText('```json {"a":1}```'), '{"a":1}');
+  assert.equal(normalizeImportText('```{"a":1}```'), '{"a":1}');
+  assert.equal(normalizeImportText('```json\n```'), "");
+  assert.equal(normalizeImportText("   \n\t "), "");
+  assert.equal(normalizeImportText('```json\n{"note":"has ``` inside"}\n```'), '{"note":"has ``` inside"}');
+});
+
+test("clipboard import: toolbar button, Async Clipboard API, error handling, and fallback paste modal", async () => {
+  const { toast } = await import("../js/components/toast.js");
+  const { importFromClipboard } = await import("../js/views/nodemap/nodemap_persistence.js");
+  const { openClipboardImportModal, SHORTCUT_SECTIONS } = await import("../js/views/nodemap/nodemap_dialogs.js");
+
+  const origError = toast.error;
+  const origSuccess = toast.success;
+  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const errors = [];
+  const successes = [];
+  toast.error = (m) => errors.push(m);
+  toast.success = (m) => successes.push(m);
+
+  const setClipboard = (clipboardObj) => {
+    Object.defineProperty(globalThis, "navigator", {
+      value: { ...(origNavDesc?.value || {}), clipboard: clipboardObj },
+      configurable: true,
+    });
+  };
+
+  try {
+    const { c } = controller({ id: "clip-btn-1", type: "nodemap", version: "v3.0", repo: "" });
+    withViewport(c);
+    c.commit({ save: false });
+
+    // Toolbar HTML places Paste JSON button right alongside Import and shortcuts list documents it
+    const html = c.chromeHtml();
+    assert.match(html, /data-tb="import"[^>]*>Import<\/button>\s*<button[^>]*data-tb="import-clipboard"/);
+    assert.ok(SHORTCUT_SECTIONS.some((sec) => sec.items.some(([k, d]) => /Ctrl\+V/i.test(k) && /canvas JSON/i.test(d))));
+
+    // Toolbar click delegation invokes importFromClipboard()
+    let clickHandler = null;
+    const tbEl = { addEventListener: (ev, fn) => { if (ev === "click") clickHandler = fn; }, querySelector: () => null };
+    const fileInputEl = { value: "", onchange: null };
+    c.rootEl = {
+      querySelector: (sel) => (sel === ".nodemap-toolbar" ? tbEl : sel === ".nm-file-input" ? fileInputEl : null),
+      classList: { toggle() {}, add() {}, remove() {} },
+    };
+    c.wrapEl = { classList: { toggle() {}, add() {}, remove() {} } };
+    let importClipCalls = 0;
+    const realImportFromClip = c.importFromClipboard.bind(c);
+    c.importFromClipboard = () => { importClipCalls += 1; return realImportFromClip(); };
+    setClipboard({ readText: async () => "   " });
+    c.attachToolbar();
+    await clickHandler({ target: { closest: () => ({ dataset: { tb: "import-clipboard" }, getBoundingClientRect: () => ({ left: 0, bottom: 0 }) }) } });
+    assert.equal(importClipCalls, 1);
+    assert.equal(errors.at(-1), "Import failed: clipboard is empty");
+    c.importFromClipboard = realImportFromClip;
+
+    // Valid fenced JSON payload via navigator.clipboard.readText()
+    const srcCanvas = M.emptyCanvas();
+    const n1 = M.createNode("note", { x: 40, y: 50, data: { text: "from clipboard" } });
+    srcCanvas.nodes.push(n1);
+    const fencedJson = "```json\n" + JSON.stringify(M.serializeCanvas(srcCanvas)) + "\n```";
+    setClipboard({ readText: async () => fencedJson });
+
+    const ok = await importFromClipboard(c);
+    assert.equal(ok, true);
+    assert.equal(c.canvas.nodes.length, 1);
+    assert.equal(c.canvas.nodes[0].data.text, "from clipboard");
+    assert.equal(c._userEdited, true);
+    assert.equal(c.history.canUndo, true);
+    assert.equal(successes.at(-1), "Imported 1 nodes and 0 connections");
+
+    // Malformed JSON and wrong schema leave existing canvas untouched
+    const errCountBefore = errors.length;
+    setClipboard({ readText: async () => "{not valid json" });
+    assert.equal(await importFromClipboard(c), false);
+    assert.equal(errors.length, errCountBefore + 1);
+    assert.match(errors.at(-1), /^Import failed:/);
+    assert.equal(c.canvas.nodes.length, 1);
+
+    setClipboard({ readText: async () => JSON.stringify({ schema: "other", version: 99, nodes: [] }) });
+    assert.equal(await importFromClipboard(c), false);
+    assert.match(errors.at(-1), /not a NodeMap canvas/);
+    assert.equal(c.canvas.nodes.length, 1);
+
+    // Unavailable Clipboard API or permission rejection opens fallback paste modal
+    let modalOpens = 0;
+    const makeFakeModal = () => {
+      modalOpens += 1;
+      const textarea = { value: "", listeners: {}, focus() {}, addEventListener(t, fn) { this.listeners[t] = fn; } };
+      const form = { listeners: {}, querySelector: (s) => (s.includes("textarea") ? textarea : null), addEventListener(t, fn) { this.listeners[t] = fn; } };
+      const importBtn = { disabled: false, onclick: null };
+      const modal = {
+        closed: false,
+        body: { isConnected: true, innerHTML: "", querySelector: (s) => (s === "form" ? form : null) },
+        footer: { querySelector: (s) => (s.includes("import") ? importBtn : null) },
+        close() { this.closed = true; this.body.isConnected = false; },
+        _textarea: textarea,
+        _importBtn: importBtn,
+      };
+      return modal;
+    };
+    let lastModal = null;
+    c.openModalFn = () => { lastModal = makeFakeModal(); return lastModal; };
+
+    setClipboard(undefined);
+    assert.equal(await importFromClipboard(c), false);
+    assert.equal(modalOpens, 1);
+
+    setClipboard({ readText: async () => { throw new DOMException("Denied", "NotAllowedError"); } });
+    assert.equal(await importFromClipboard(c), false);
+    assert.equal(modalOpens, 2);
+
+    // Submitting invalid JSON in fallback modal keeps it open; valid fenced JSON imports & closes
+    const modal = openClipboardImportModal(c);
+    modal._textarea.value = "bad json";
+    await modal._importBtn.onclick();
+    assert.equal(modal.closed, false);
+    assert.equal(modal._importBtn.disabled, false);
+
+    const nextCanvas = M.emptyCanvas();
+    nextCanvas.nodes.push(M.createNode("note", { data: { text: "modal node 1" } }));
+    nextCanvas.nodes.push(M.createNode("note", { data: { text: "modal node 2" } }));
+    modal._textarea.value = "```\n" + JSON.stringify(M.serializeCanvas(nextCanvas)) + "\n```";
+    await modal._importBtn.onclick();
+    assert.equal(modal.closed, true);
+    assert.equal(c.canvas.nodes.length, 2);
+    assert.equal(c.canvas.nodes[0].data.text, "modal node 1");
+    assert.equal(successes.at(-1), "Imported 2 nodes and 0 connections");
+    c.dispose();
+  } finally {
+    if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
+    toast.error = origError;
+    toast.success = origSuccess;
+  }
+});
+
+test("canvas-level paste listener: text/file import, focus guard, active-view guard, internal paste, and sub-canvas parity", async () => {
+  const { toast } = await import("../js/components/toast.js");
+  const { attachCanvasEvents } = await import("../js/views/nodemap/nodemap_gestures.js");
+  const { importJSON } = await import("../js/views/nodemap/nodemap_persistence.js");
+
+  const origError = toast.error;
+  const origSuccess = toast.success;
+  const origQuerySel = document.querySelector;
+  const origActiveEl = document.activeElement;
+  const origFileReader = globalThis.FileReader;
+  const origPanes = state.panes;
+  const origActivePaneId = state.activePaneId;
+  const errors = [];
+  const successes = [];
+  toast.error = (m) => errors.push(m);
+  toast.success = (m) => successes.push(m);
+
+  const makeTargetEl = (tag = "DIV", { closestMatch = null, isContentEditable = false } = {}) => ({
+    tagName: tag,
+    isContentEditable,
+    closest: (sel) => (closestMatch && sel.includes(closestMatch) ? {} : null),
+  });
+  const makePasteEvent = ({ text = "", files = [], target = makeTargetEl("DIV") } = {}) => {
+    let prevented = false;
+    return {
+      type: "paste",
+      target,
+      defaultPrevented: false,
+      clipboardData: {
+        files,
+        getData: (mime) => (mime === "text/plain" ? text : ""),
+      },
+      preventDefault() { prevented = true; this.defaultPrevented = true; },
+      prevented: () => prevented,
+    };
+  };
+  const makeFakeEl = (tag = "div") => {
+    const listeners = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      isConnected: true,
+      style: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      addEventListener(t, fn) { if (!listeners.has(t)) listeners.set(t, new Set()); listeners.get(t).add(fn); },
+      removeEventListener(t, fn) { listeners.get(t)?.delete(fn); },
+      dispatchEvent(ev) { for (const fn of listeners.get(ev.type) || []) fn(ev); },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      closest: () => null,
+      contains: () => false,
+      focus() {},
+    };
+  };
+
+  try {
+    localStorage.removeItem(M.CLIPBOARD_KEY);
+    const { c } = controller({ id: "paste-tab-1", type: "nodemap", version: "v3.0", repo: "" });
+    withViewport(c);
+    c.containerEl = makeFakeEl("div");
+    c.rootEl = makeFakeEl("div");
+    c.wrapEl = { ...makeFakeEl("div"), getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }) };
+    c.inspectorEl = makeFakeEl("div");
+    c.commit({ save: false });
+    attachCanvasEvents(c);
+
+    // 1. Focus guard ignores paste inside input, textarea, select, contenteditable, activeElement, and open modals
+    const docSample = M.emptyCanvas();
+    docSample.nodes.push(M.createNode("note", { data: { text: "pasted" } }));
+    const validText = "```json\n" + JSON.stringify(M.serializeCanvas(docSample)) + "\n```";
+
+    for (const badTarget of [
+      makeTargetEl("INPUT", { closestMatch: "input" }),
+      makeTargetEl("TEXTAREA", { closestMatch: "textarea" }),
+      makeTargetEl("SELECT", { closestMatch: "select" }),
+      makeTargetEl("DIV", { closestMatch: "[contenteditable]", isContentEditable: true }),
+      makeTargetEl("DIV", { closestMatch: ".nm-inline-edit" }),
+    ]) {
+      const ev = makePasteEvent({ text: validText, target: badTarget });
+      assert.equal(c.onPaste(ev), false);
+      assert.equal(ev.prevented(), false);
+      assert.equal(c.canvas.nodes.length, 0);
+    }
+
+    document.activeElement = makeTargetEl("INPUT", { closestMatch: "input" });
+    const activeInputEv = makePasteEvent({ text: validText });
+    assert.equal(c.onPaste(activeInputEv), false);
+    document.activeElement = null;
+
+    document.querySelector = (sel) => (sel.includes(".ki-modal-backdrop") ? {} : null);
+    const modalOpenEv = makePasteEvent({ text: validText });
+    assert.equal(c.onPaste(modalOpenEv), false);
+    document.querySelector = origQuerySel;
+
+    // 2. Active-view guard ignores paste when hidden or another tab is active
+    c.onHidden();
+    assert.equal(c.onPaste(makePasteEvent({ text: validText })), false);
+    c.hidden = false;
+
+    state.panes = [
+      { id: "pane-1", activeTabId: "code-tab-1", tabs: [{ id: "paste-tab-1", type: "nodemap" }, { id: "code-tab-1", type: "code" }] },
+    ];
+    state.activePaneId = "pane-1";
+    assert.equal(c.onPaste(makePasteEvent({ text: validText })), false);
+    state.panes[0].activeTabId = "paste-tab-1";
+
+    // 3. Internal node copy/paste via Ctrl+V takes precedence and suppresses trailing paste event
+    const origNode = c.addNode({ type: "note", x: 10, y: 10, data: { text: "local" } });
+    c.selected = new Set([origNode.id]);
+    c.onKeyDown(keyEvent("c").ev);
+    const internalV = keyEvent("v");
+    c.onKeyDown(internalV.ev);
+    assert.equal(internalV.prevented(), true);
+    assert.equal(c.canvas.nodes.length, 2, "internal paste cloned node");
+    const trailingPaste = makePasteEvent({ text: validText });
+    assert.equal(c.onPaste(trailingPaste), false, "trailing paste event after internal Ctrl+V is ignored");
+    assert.equal(c.canvas.nodes.length, 2, "canvas was not replaced by trailing paste");
+
+    // 4. Direct paste event on document imports fenced JSON text when internal paste did not run
+    c._internalPasteAt = 0;
+    const pasteTextEv = makePasteEvent({ text: validText });
+    document.dispatchEvent(pasteTextEv);
+    await flush(10);
+    assert.equal(pasteTextEv.prevented(), true);
+    assert.equal(c.canvas.nodes.length, 1);
+    assert.equal(c.canvas.nodes[0].data.text, "pasted");
+    assert.equal(successes.at(-1), "Imported 1 nodes and 0 connections");
+
+    // 5. Sub-canvas targeting & replace/undo parity with file import
+    const grp = c.addNode({ type: "group", x: 10, y: 10, w: 300, h: 200, customTitle: "Portal" });
+    assert.equal(c.enterSubMap(grp.id), true);
+    assert.equal(c.subMapPath.length, 1);
+
+    const subImported = M.emptyCanvas();
+    subImported.nodes.push(M.createNode("note", { data: { text: "replaced root" } }));
+    const subPasteEv = makePasteEvent({ text: JSON.stringify(M.serializeCanvas(subImported)) });
+    await c.onPaste(subPasteEv);
+    assert.equal(c.subMapPath.length, 0);
+    assert.equal(c.canvas.nodes.length, 1);
+    assert.equal(c.canvas.nodes[0].data.text, "replaced root");
+    assert.equal(c.undo(), true);
+    assert.ok(c.canvas.nodes.some((n) => n.id === grp.id), "undo after clipboard import restores prior root canvas");
+
+    // 6. clipboardData.files routes through existing file-import path (and shares fenced text normalization)
+    let fileImported = null;
+    globalThis.FileReader = class MockFileReader {
+      readAsText(f) {
+        fileImported = f;
+        this.onload?.({ target: { result: validText } });
+      }
+    };
+    const fakeFile = { name: "canvas.json", size: validText.length };
+    const filePasteEv = makePasteEvent({ files: [fakeFile] });
+    assert.equal(c.onPaste(filePasteEv), true);
+    assert.equal(filePasteEv.prevented(), true);
+    assert.equal(fileImported, fakeFile);
+    await flush(10);
+    assert.equal(c.canvas.nodes.length, 1);
+    assert.equal(c.canvas.nodes[0].data.text, "pasted");
+
+    // Direct file import produces identical toast & state
+    const prevSuccessCount = successes.length;
+    importJSON(c, fakeFile);
+    await flush(10);
+    assert.equal(successes.length, prevSuccessCount + 1);
+    assert.equal(successes.at(-1), "Imported 1 nodes and 0 connections");
+
+    // 7. Dispose detaches document paste listener
+    c.dispose();
+    const afterDisposeEv = makePasteEvent({ text: validText });
+    document.dispatchEvent(afterDisposeEv);
+    assert.equal(afterDisposeEv.prevented(), false);
+  } finally {
+    globalThis.FileReader = origFileReader;
+    document.querySelector = origQuerySel;
+    document.activeElement = origActiveEl;
+    state.panes = origPanes;
+    state.activePaneId = origActivePaneId;
+    toast.error = origError;
+    toast.success = origSuccess;
+    localStorage.removeItem(M.CLIPBOARD_KEY);
+  }
+});

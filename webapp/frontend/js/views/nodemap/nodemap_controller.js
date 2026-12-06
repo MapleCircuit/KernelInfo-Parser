@@ -36,7 +36,7 @@ import { headMetaOf, renderNoteMarkdown, renderSourceRows } from "./node_content
 import { NodeRenderer } from "./node_renderer.js";
 import { tabForNode } from "./nodemap_bridge.js";
 import {
-  EMBED_TAB_TYPES, openFormatExportModal, openImageExport, openImpactMapDialog, openLibraryDialog,
+  EMBED_TAB_TYPES, openClipboardImportModal, openFormatExportModal, openImageExport, openImpactMapDialog, openLibraryDialog,
   openNodeDialog, openShortcutsDialog, promptAttachNode, promptCallPath, promptFieldLock,
   showAddMenu, showExportMenu, specFromForm,
 } from "./nodemap_dialogs.js";
@@ -46,7 +46,7 @@ import {
   attachCanvasEvents, beginEdgeLabelEdit, beginNoteEdit, beginTitleEdit, clearAlignmentGuides,
   clearTextSelection, expandBlameToNodes, expandCallPath, expandCallgraph, expandKconfigRelations, expandStructTypes, expandThreadToNodes, expandableTypesOf,
   finishWire, followStructType, followableTypeFor, inlineInput, mailNodeOf, onClick, onContextMenu,
-  onDblClick, onKeyDown, onPointerDown, onPointerMove, onPointerUp, onStructAction, onWheel,
+  onDblClick, onKeyDown, onPaste, onPointerDown, onPointerMove, onPointerUp, onStructAction, onWheel,
   selectEdge, selectOnly, setTitle, spawnCommitDiff, spawnFromCveDiff, spawnLinkedNode, spawnMailMessages,
   toggleExpandNode, toggleMailMessage,
 } from "./nodemap_gestures.js";
@@ -54,7 +54,7 @@ import { onInspectorClick, onInspectorInput, pickerValue, renderInspector } from
 import {
   acceptsTabDrag, attachTabDrop, closeFollowChannel, copyNodeToSession, copySelection, copyTargets,
   download, dropTab, embedKey, exportDot, exportInteractiveHTML, exportJSON, exportMermaid, exportPNG,
-  exportSVG, flushSave, hasIndexedDbBackend, importJSON, loadFromIndexedDB, onEmbedMessage,
+  exportSVG, flushSave, hasIndexedDbBackend, importCanvasText, importFromClipboard, importJSON, loadFromIndexedDB, onEmbedMessage,
   pasteClipboard, pruneOrphanedCanvases, readClipboard, scheduleSave, syncFollowChannel,
 } from "./nodemap_persistence.js";
 import { layoutGraphJob } from "./nodemap_worker.js";
@@ -299,6 +299,9 @@ export class NodeMapController {
   exportDot(opts) { return exportDot(this, opts); }
   exportPNG(opts) { return exportPNG(this, opts); }
   importJSON(file) { return importJSON(this, file); }
+  importJSONText(rawText, opts) { return importCanvasText(this, rawText, opts); }
+  importFromClipboard() { return importFromClipboard(this); }
+  openClipboardImportModal() { return openClipboardImportModal(this); }
   onTabFrameMessage(e) { return onTabFrameMessage(this, e); }
   setTabsFrozen(ids, frozen) { return setTabsFrozen(this, ids, frozen); }
   resetTabNode(id) { return resetTabNode(this, id); }
@@ -355,7 +358,11 @@ export class NodeMapController {
       window.removeEventListener("pointercancel", this.onWinUp);
     }
     if (this.onMessage) window.removeEventListener("message", this.onMessage);
-    this.onWinMove = this.onWinUp = this.onMessage = null;
+    if (this.onDocPaste && typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("paste", this.onDocPaste);
+    }
+    this.onWinMove = this.onWinUp = this.onMessage = this.onDocPaste = null;
+    this._internalPasteAt = 0;
     this.closeFollowChannel();
     this.connectedPorts = new Set();
     this.wireEls.clear();
@@ -817,6 +824,7 @@ export class NodeMapController {
           <button type="button" class="nodemap-btn" data-tb="library" title="Named Canvas Library &amp; Kernel Starter Templates">Library</button>
           <button type="button" class="nodemap-btn" data-tb="export" aria-haspopup="menu">Export ▾</button>
           <button type="button" class="nodemap-btn" data-tb="import" title="Replace this canvas with an exported JSON file">Import</button>
+          <button type="button" class="nodemap-btn" data-tb="import-clipboard" title="Replace this canvas with JSON from the clipboard (Ctrl+V)" aria-label="Import from clipboard">📋 Paste JSON</button>
           <button type="button" class="nodemap-btn" data-tb="shortcuts" title="Keyboard &amp; gesture shortcuts (?)" aria-label="Shortcuts">?</button>
           <input type="file" class="nm-file-input" accept=".json,application/json" hidden />
         </div>
@@ -877,6 +885,7 @@ export class NodeMapController {
       } else if (act === "library") this.openLibraryDialog("library");
       else if (act === "export") this.showExportMenu(r.left, r.bottom + 4);
       else if (act === "import") fileInput.click();
+      else if (act === "import-clipboard") this.importFromClipboard();
       else if (act === "shortcuts") this.openShortcutsDialog();
     });
     if (this.hintEl) {
@@ -1863,6 +1872,7 @@ export class NodeMapController {
   onDblClick(e) { return onDblClick(this, e); }
   onWheel(e) { return onWheel(this, e); }
   onKeyDown(e) { return onKeyDown(this, e); }
+  onPaste(e) { return onPaste(this, e); }
   onContextMenu(e) { return onContextMenu(this, e); }
   onClick(e) { return onClick(this, e); }
   _spawnLinkedNode(from, spec, label = "") { return spawnLinkedNode(this, from, spec, label); }

@@ -63,7 +63,8 @@ export const SHORTCUT_SECTIONS = [
       ["F2", "Rename selected node"],
       ["Arrow / Shift+Arrow", "Nudge 1 px / 1 grid step"],
       ["Double-click background", "Add Note Card here"],
-      ["Ctrl+C / Ctrl+V / Ctrl+D", "Copy / Paste / Duplicate"],
+      ["Ctrl+C / Ctrl+V / Ctrl+D", "Copy / Paste nodes (or import canvas JSON) / Duplicate"],
+      ["Ctrl+V / Cmd+V (on canvas)", "Import copied canvas JSON or .json file when NodeMap clipboard is empty"],
       ["Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z", "Undo / Redo"],
       ["Delete / Backspace", "Delete selected nodes or edge"],
     ],
@@ -795,6 +796,48 @@ export function openImpactMapDialog(ctrl) {
   });
   const btn = modal.footer?.querySelector?.("[data-act='build']");
   if (btn) btn.onclick = submit;
+  return modal;
+}
+
+export function openClipboardImportModal(ctrl) {
+  const open = ctrl.openModalFn || openModal;
+  const modal = open({
+    title: "Import Canvas JSON from Clipboard",
+    subtitle: "Paste exported NodeMap JSON below (Markdown ```json fences are stripped automatically)",
+    width: "560px",
+    footerHtml: '<button type="button" class="code-btn primary" data-act="import">Import JSON</button>',
+  });
+  modal.body.innerHTML = `<form class="nm-form">
+    <label class="nm-form-row">
+      <span>Canvas JSON payload</span>
+      <textarea name="payload" class="nm-import-textarea" rows="10" placeholder='{"schema":"kip-nodemap-canvas","version":1,...}' spellcheck="false" aria-label="Canvas JSON payload"></textarea>
+    </label>
+  </form>`;
+  const form = modal.body.querySelector("form");
+  const textarea = form?.querySelector?.("textarea[name='payload']");
+  const importBtn = modal.footer?.querySelector?.("[data-act='import']");
+  const submit = async () => {
+    const raw = textarea?.value ?? "";
+    if (importBtn) importBtn.disabled = true;
+    try {
+      const ok = await ctrl.importJSONText?.(raw, { source: "clipboard" });
+      if (ok) modal.close();
+    } finally {
+      if (importBtn && modal.body?.isConnected) importBtn.disabled = false;
+    }
+  };
+  form?.addEventListener?.("submit", (e) => {
+    e.preventDefault();
+    submit();
+  });
+  textarea?.addEventListener?.("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      submit();
+    }
+  });
+  if (importBtn) importBtn.onclick = submit;
+  textarea?.focus?.();
   return modal;
 }
 

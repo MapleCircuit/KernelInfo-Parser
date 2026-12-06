@@ -538,6 +538,83 @@ export async function exportPNG(ctrl, { transparent = false, scale = PNG_DEFAULT
   return rasterize(Boolean(rastersOf), first);
 }
 
+/**
+ * Trim surrounding whitespace and strip a single wrapping triple-backtick Markdown code fence
+ * (e.g. ```json ... ```) before parsing imported canvas JSON.
+ */
+export function normalizeImportText(rawText) {
+  if (typeof rawText !== "string") return "";
+  const text = rawText.trim();
+  if (!text.startsWith("```") || !text.endsWith("```")) return text;
+  const multiline = text.match(/^```[^\r\n]*\r?\n([\s\S]*)\r?\n?```$/);
+  if (multiline) return multiline[1].trim();
+  const inline = text.match(/^```(?:[a-zA-Z0-9_-]+\s+)?([\s\S]*)```$/);
+  return inline ? inline[1].trim() : text;
+}
+
+/**
+ * Shared validation, deserialization, nested unpacking, and state-loading pipeline for
+ * NodeMap JSON imports from files, clipboard reads, paste events, and the fallback modal.
+ */
+export async function importCanvasText(ctrl, rawText, { source = "file", gen = ctrl?._disposeGen } = {}) {
+  if (!ctrl || ctrl._disposeGen !== gen) return false;
+  const emptyMsg = source === "clipboard" ? "Import failed: clipboard is empty" : "Import failed: file is empty";
+  if (typeof rawText !== "string") {
+    toast.error(source === "clipboard" ? emptyMsg : "Import failed: could not read file");
+    return false;
+  }
+  if (rawText.length > MAX_IMPORT_BYTES) {
+    toast.error("Import failed: payload exceeds the 50 MB size limit");
+    return false;
+  }
+  const text = normalizeImportText(rawText);
+  if (!text) {
+    toast.error(emptyMsg);
+    return false;
+  }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    toast.error(`Import failed: ${err.message}`);
+    return false;
+  }
+  // inline nested canvases are unpacked into browser storage (`nested_store.js`)
+  const canvas = await importDocument(storeOf(ctrl), parsed, { repo: ctrl.repo || "" });
+  if (ctrl._disposeGen !== gen) return false;
+  if (!canvas) {
+    toast.error(`Import failed: not a NodeMap canvas (schema "${M.CANVAS_SCHEMA}" version ${M.CANVAS_VERSION})`);
+    return false;
+  }
+  ctrl.loadCanvasDocument(canvas, { record: true, fit: false });
+  toast.success(`Imported ${canvas.nodes.length} nodes and ${canvas.edges.length} connections`);
+  return true;
+}
+
+/**
+ * Read text via the Async Clipboard API and import it; opens the manual paste fallback modal
+ * when `navigator.clipboard.readText` is unavailable or permission is denied.
+ */
+export async function importFromClipboard(ctrl) {
+  if (!ctrl) return false;
+  const gen = ctrl._disposeGen;
+  const clip = globalThis.navigator?.clipboard;
+  if (!clip || typeof clip.readText !== "function") {
+    ctrl.openClipboardImportModal?.();
+    return false;
+  }
+  let text = "";
+  try {
+    text = await clip.readText();
+  } catch {
+    if (ctrl._disposeGen !== gen) return false;
+    ctrl.openClipboardImportModal?.();
+    return false;
+  }
+  if (ctrl._disposeGen !== gen) return false;
+  return importCanvasText(ctrl, text, { source: "clipboard", gen });
+}
+
 export function importJSON(ctrl, file) {
   if (!file) return;
   if (file.size > MAX_IMPORT_BYTES) {
@@ -550,24 +627,6 @@ export function importJSON(ctrl, file) {
     if (ctrl._disposeGen !== gen) return;
     toast.error(`Import failed: ${reader.error?.message || "could not read file"}`);
   };
-  reader.onload = async (e) => {
-    if (ctrl._disposeGen !== gen) return;
-    let parsed = null;
-    try {
-      parsed = JSON.parse(e.target.result);
-    } catch (err) {
-      toast.error(`Import failed: ${err.message}`);
-      return;
-    }
-    // inline nested canvases are unpacked into browser storage (`nested_store.js`)
-    const canvas = await importDocument(storeOf(ctrl), parsed, { repo: ctrl.repo || "" });
-    if (ctrl._disposeGen !== gen) return;
-    if (!canvas) {
-      toast.error(`Import failed: not a NodeMap canvas (schema "${M.CANVAS_SCHEMA}" version ${M.CANVAS_VERSION})`);
-      return;
-    }
-    ctrl.loadCanvasDocument(canvas, { record: true, fit: false });
-    toast.success(`Imported ${canvas.nodes.length} nodes and ${canvas.edges.length} connections`);
-  };
+  reader.onload = (e) => importCanvasText(ctrl, e.target.result, { source: "file", gen });
   reader.readAsText(file);
 }

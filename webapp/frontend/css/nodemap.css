@@ -910,7 +910,8 @@
 .nm-inspector-content input:not([type="checkbox"]),
 .nm-inspector-content select,
 .nm-form input,
-.nm-form select {
+.nm-form select,
+.nm-form textarea {
   font-size: var(--fs-12, 12px);
   color: var(--text-primary);
   background: var(--bg-primary);
@@ -922,7 +923,7 @@
   box-sizing: border-box;
 }
 
-.nm-inspector-content input:focus, .nm-inspector-content select:focus, .nm-form input:focus, .nm-form select:focus { outline: none; border-color: var(--border-focus); }
+.nm-inspector-content input:focus, .nm-inspector-content select:focus, .nm-form input:focus, .nm-form select:focus, .nm-form textarea:focus { outline: none; border-color: var(--border-focus); }
 .nm-insp-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; align-items: end; }
 .nm-insp-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
 .nm-insp-grid .nodemap-btn { justify-content: center; border-color: var(--border-color); }
@@ -1539,6 +1540,19 @@
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
   padding: 8px;
+  resize: vertical;
+}
+.nm-import-textarea {
+  width: 100%;
+  min-height: calc(180px * var(--ui-layout-scale, 1));
+  font-family: var(--font-mono);
+  font-size: var(--fs-11, 11px);
+  color: var(--text-primary);
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: calc(8px * var(--ui-layout-scale, 1));
+  box-sizing: border-box;
   resize: vertical;
 }
 
