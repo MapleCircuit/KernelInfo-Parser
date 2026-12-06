@@ -41,6 +41,7 @@ from db_engine.spec import Join
 from parser.git_ast.git_commit_parser import iter_trailers
 from parser.git_ast.git_types import CommitRole
 from parser.git_ast.identity import identity_key, person_key
+from parser.git_ast.release_metrics import aggregate_release_metrics
 from parser.git_ast.release_order import (
     parse_tag,
     release_key,
@@ -50,6 +51,7 @@ from parser.git_ast.release_order import (
     series_ord_for,
     series_track_for,
 )
+from parser.kconfig_ast.kconfig_definitions import applies as kconfig_applies, kconfig_definitions
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +59,8 @@ logger = logging.getLogger(__name__)
 # Bump when the stored rows change meaning: every segment is summarized again.
 # 2: m_commit_release rows (every commit of the segment), one git log with merges.
 # 3: linux-next snapshots on chain 3 (CHAIN_NEXT), never chain 2.
-FORMAT = 3
+# 4: per-author/employer lines_added, lines_removed, and deduplicated kconfig_added metrics.
+FORMAT = 4
 MW_FORMAT = 5
 HEALTH_FORMAT = 3
 EMPTY_PULL_IDX = 65535
@@ -73,10 +76,12 @@ def chain_of(kind: str) -> int:
 
 NAME_MAX = 128  # m_maintainer_person.name / email
 _NO_HASH = b"\x00" * 20
+_ZERO_HEX = "0" * 40
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _RECORD = "\x1e"
 _FIELD = "\x1f"
-_LOG_FORMAT = "--format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%B"
+_GROUP = "\x1d"
+_LOG_FORMAT = "--format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%B%x1d"
 INSERT_CHUNK = 5000
 # Trailer roles counted (m_bridge_commit_person role types; Committer is not a contributor here)
 _TRAILER_ROLES = {CommitRole.CO_DEVELOPED_BY, CommitRole.SIGNED_OFF_BY, CommitRole.REVIEWED_BY, CommitRole.ACKED_BY,
@@ -117,34 +122,80 @@ def summarize_log(text: str) -> tuple[int, Counter]:
 
 
 def summarize_records(text: str) -> dict[str, Any]:
-    """`git log --format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%B` output (`_LOG_FORMAT`; the older
-    `--no-merges --format=%x1e%an%x1f%ae%x1f%B` is read too) -> {commits, merges, people, shas}.
+    """`git log --no-renames --numstat --format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%B%x1d` output
+    (`_LOG_FORMAT`; older 5-field `%H,%P,%an,%ae,%B` and 3-field `%an,%ae,%B` outputs are read too)
+    -> {commits, merges, people, shas, person_lines, kconfig_commits, earliest_author_date}.
 
-    A record with two or more parents is a merge: counted in `merges`, not in `commits` or `people`
-    (the figures `git log --no-merges` gave). `shas`: every commit, merges included. Within one commit
-    and role an identity (`identity_key`) counts once, and the author's own Signed-off-by is left out."""
+    A record with two or more parents is a merge: counted in `merges`, not in `commits`, `people`, or
+    `person_lines`. `shas`: every commit, merges included. Within one commit and role an identity
+    (`identity_key`) counts once, and the author's own Signed-off-by is left out."""
     commits = merges = 0
     counts: Counter = Counter()
     shas: list[str] = []
+    person_lines: dict[tuple[str, str], list[int]] = {}
+    kconfig_commits: list[tuple[str, tuple[str, str]]] = []
+    earliest_author_date: dict[str, int] = {}
     for chunk in text.split(_RECORD):
-        head = chunk.split(_FIELD, 1)[0]
+        if _GROUP in chunk:
+            header_part, numstat_part = chunk.split(_GROUP, 1)
+        else:
+            header_part, numstat_part = chunk, ""
+        head = header_part.split(_FIELD, 1)[0]
+        sha = ""
+        author_ts: int | None = None
         if _FULL_SHA.match(head):
-            parts = chunk.split(_FIELD, 4)
-            if len(parts) < 5:
-                continue
-            sha, parents, name, email, body = parts
+            parts6 = header_part.split(_FIELD, 5)
+            if len(parts6) == 6 and parts6[4].strip().lstrip("-").isdigit():
+                sha, parents, name, email, ts_raw, body = parts6
+                author_ts = int(ts_raw.strip())
+            else:
+                parts = header_part.split(_FIELD, 4)
+                if len(parts) < 5:
+                    continue
+                sha, parents, name, email, body = parts
             shas.append(sha)
             if len(parents.split()) >= 2:
                 merges += 1
                 continue
         else:
-            parts = chunk.split(_FIELD, 2)
+            parts = header_part.split(_FIELD, 2)
             if len(parts) < 3:
                 continue
             name, email, body = parts
         commits += 1
         author_identity = identity_key(name, email)
-        counts[(stored_person_key(name, email), int(CommitRole.AUTHOR))] += 1
+        pkey = stored_person_key(name, email)
+        counts[(pkey, int(CommitRole.AUTHOR))] += 1
+        if author_ts is not None:
+            if author_identity not in earliest_author_date or author_ts < earliest_author_date[author_identity]:
+                earliest_author_date[author_identity] = author_ts
+        if numstat_part:
+            commit_added = 0
+            commit_removed = 0
+            has_kconfig_add = False
+            for line in numstat_part.splitlines():
+                if not line:
+                    continue
+                nparts = line.split("\t", 2)
+                if len(nparts) != 3:
+                    continue
+                a_s, r_s, path = nparts
+                if a_s != "-" and a_s.isdigit():
+                    a_val = int(a_s)
+                    commit_added += a_val
+                    if a_val > 0 and kconfig_applies(path):
+                        has_kconfig_add = True
+                if r_s != "-" and r_s.isdigit():
+                    commit_removed += int(r_s)
+            if commit_added or commit_removed:
+                cur = person_lines.get(pkey)
+                if cur is None:
+                    person_lines[pkey] = [commit_added, commit_removed]
+                else:
+                    cur[0] += commit_added
+                    cur[1] += commit_removed
+            if has_kconfig_add and sha:
+                kconfig_commits.append((sha, pkey))
         seen: set[tuple[int, str]] = set()
         for prefix, t_name, t_email in iter_trailers(body):
             for role in (CommitRole.roles_from_trailer_prefix(prefix) if hasattr(CommitRole, "roles_from_trailer_prefix") else (CommitRole.from_trailer_prefix(prefix),)):
@@ -157,7 +208,15 @@ def summarize_records(text: str) -> dict[str, Any]:
                     continue
                 seen.add((int(role), ident))
                 counts[(stored_person_key(t_name, t_email), int(role))] += 1
-    return {"commits": commits, "merges": merges, "people": counts, "shas": shas}
+    return {
+        "commits": commits,
+        "merges": merges,
+        "people": counts,
+        "shas": shas,
+        "person_lines": person_lines,
+        "kconfig_commits": kconfig_commits,
+        "earliest_author_date": earliest_author_date,
+    }
 
 
 def parse_shortstat(text: str) -> tuple[int, int, int]:
@@ -209,10 +268,140 @@ def release_tags(repo: Path) -> dict[str, str]:
     return {name: tags[name] for name in release_tag_names(tags)}
 
 
+def extract_kconfig_additions(
+    repo: Path,
+    kconfig_commits: list[tuple[str, tuple[str, str]]],
+) -> dict[tuple[str, str], set[str]]:
+    """Extract newly added `config`/`menuconfig` symbol names per author key across `kconfig_commits`.
+
+    Batches `git diff-tree --raw --root --stdin` and `git cat-file --batch`, parsing each unique
+    Kconfig blob once via `kconfig_definitions()`. Within one commit, net added symbols are
+    `(symbols in new Kconfig blobs) - (symbols in old Kconfig blobs)` so cross-file symbol moves
+    do not count as new additions; the returned dict deduplicates symbols per author key.
+    """
+    if not kconfig_commits:
+        return {}
+    sha_to_pkey: dict[str, tuple[str, str]] = {}
+    ordered_shas: list[str] = []
+    for sha, pkey in kconfig_commits:
+        if sha and _FULL_SHA.match(sha) and sha not in sha_to_pkey:
+            sha_to_pkey[sha] = pkey
+            ordered_shas.append(sha)
+    if not ordered_shas:
+        return {}
+
+    dt = subprocess.run(
+        ["git", "-C", str(repo), "-c", "core.quotepath=false", "diff-tree", "-r", "--no-renames", "--raw", "--root", "--stdin"],
+        input="\n".join(ordered_shas) + "\n",
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=900,
+        check=False,
+    )
+    if dt.returncode != 0:
+        raise RuntimeError(f"git diff-tree failed: {dt.stderr.strip()[:200]}")
+
+    commit_entries: dict[str, list[tuple[str, str]]] = {}
+    unique_blobs: set[str] = set()
+    cur_sha = ""
+    for line in dt.stdout.splitlines():
+        if not line:
+            continue
+        if not line.startswith(":"):
+            cand = line.strip()[:40]
+            if _FULL_SHA.match(cand) and cand in sha_to_pkey:
+                cur_sha = cand
+            continue
+        if not cur_sha or "\t" not in line:
+            continue
+        meta, path = line[1:].split("\t", 1)
+        mparts = meta.split()
+        if len(mparts) < 5 or not kconfig_applies(path):
+            continue
+        old_mode, new_mode, old_blob, new_blob = mparts[0], mparts[1], mparts[2], mparts[3]
+        if old_blob == new_blob:
+            continue
+        eff_old = old_blob if (old_blob != _ZERO_HEX and old_mode in ("100644", "100755")) else ""
+        eff_new = new_blob if (new_blob != _ZERO_HEX and new_mode in ("100644", "100755")) else ""
+        if not eff_old and not eff_new:
+            continue
+        commit_entries.setdefault(cur_sha, []).append((eff_old, eff_new))
+        if eff_old:
+            unique_blobs.add(eff_old)
+        if eff_new:
+            unique_blobs.add(eff_new)
+
+    if not unique_blobs:
+        return {}
+
+    cf = subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "--batch"],
+        input=("\n".join(sorted(unique_blobs)) + "\n").encode("ascii"),
+        capture_output=True,
+        timeout=900,
+        check=False,
+    )
+    if cf.returncode != 0:
+        raise RuntimeError(f"git cat-file failed: {cf.stderr.decode('utf-8', 'replace').strip()[:200]}")
+
+    blob_syms: dict[str, set[str]] = {}
+    data = cf.stdout
+    pos = 0
+    total_len = len(data)
+    while pos < total_len:
+        nl = data.find(b"\n", pos)
+        if nl < 0:
+            break
+        header = data[pos:nl].decode("ascii", "replace")
+        pos = nl + 1
+        hparts = header.split()
+        if len(hparts) >= 3 and hparts[1] == "blob" and hparts[2].isdigit():
+            bsha = hparts[0]
+            size = int(hparts[2])
+            raw_blob = data[pos:pos + size]
+            pos += size
+            if pos < total_len and data[pos:pos + 1] == b"\n":
+                pos += 1
+            text = raw_blob.decode("latin-1").replace("\r\n", "\n")
+            blob_syms[bsha] = set(kconfig_definitions(text).keys())
+        elif len(hparts) >= 2 and hparts[1] == "missing":
+            continue
+        elif len(hparts) >= 3 and hparts[2].isdigit():
+            size = int(hparts[2])
+            pos += size
+            if pos < total_len and data[pos:pos + 1] == b"\n":
+                pos += 1
+
+    person_kconfig: dict[tuple[str, str], set[str]] = {}
+    for sha, entries in commit_entries.items():
+        old_syms: set[str] = set()
+        new_syms: set[str] = set()
+        for old_blob, new_blob in entries:
+            if old_blob and old_blob in blob_syms:
+                old_syms.update(blob_syms[old_blob])
+            if new_blob and new_blob in blob_syms:
+                new_syms.update(blob_syms[new_blob])
+        added = new_syms - old_syms
+        if added:
+            pkey = sha_to_pkey[sha]
+            person_kconfig.setdefault(pkey, set()).update(sym[:NAME_MAX] for sym in added if sym)
+    return person_kconfig
+
+
+def extract_range_commit_stats(repo: Path, sha: str, base_sha: str | None) -> dict[str, Any]:
+    """Extract per-commit/author counts, line churn, and newly added Kconfig symbols for `base_sha..sha`."""
+    span = [sha] + ([f"^{base_sha}"] if base_sha else [])
+    raw = _git(repo, ["-c", "core.quotepath=false", "log", "--no-renames", "--numstat", "--root", _LOG_FORMAT, *span])
+    out = summarize_records(raw)
+    person_kconfig = extract_kconfig_additions(repo, out["kconfig_commits"])
+    return {**out, "person_kconfig": person_kconfig}
+
+
 def compute(repo: Path, rng: dict[str, Any]) -> dict[str, Any]:
-    """Summarize one range from Git: {commits, merges, people, shas, files_changed, lines_added, lines_removed}."""
-    span = [rng["sha"]] + ([f"^{rng['base_sha']}"] if rng["base_sha"] else [])
-    out = summarize_records(_git(repo, ["log", _LOG_FORMAT, *span]))
+    """Summarize one range from Git: {commits, merges, people, shas, person_lines, person_kconfig,
+    earliest_author_date, files_changed, lines_added, lines_removed}."""
+    out = extract_range_commit_stats(repo, rng["sha"], rng["base_sha"])
     files = added = removed = 0
     if rng["diff_base_sha"]:
         files, added, removed = parse_shortstat(_git(repo, ["diff", "--shortstat", rng["diff_base_sha"], rng["sha"]]))
@@ -330,6 +519,9 @@ def write_segment(db: Any, repo_id: int, rng: dict[str, Any], result: dict[str, 
         with contextlib.suppress(Exception):
             db.delete_rows("m_release_pull", {"segment_id": old_id})
             db.delete_rows("m_release_section_health", {"segment_id": old_id})
+        with contextlib.suppress(Exception):
+            db.delete_rows("m_release_kconfig_add", {"segment_id": old_id})
+            db.delete_rows("m_release_employer", {"segment_id": old_id})
         for table in ("m_commit_release", "m_release_person", "m_person_first_release", "m_release_segment"):
             db.delete_rows(table, {"segment_id": old_id})
     db.insert_rows(
@@ -342,12 +534,83 @@ def write_segment(db: Any, repo_id: int, rng: dict[str, Any], result: dict[str, 
     )
     seg_row = db.select_one("m_release_segment", ["segment_id"], {"repo_id": repo_id, "tag": rng["tag"]})
     segment_id = int(seg_row[0]) if seg_row else 0
-    ids = persons.resolve(db, (key for key, _role in result["people"]))
+    all_keys = list(key for key, _role in result["people"])
+    all_keys.extend(result.get("person_lines", {}).keys())
+    all_keys.extend(result.get("person_kconfig", {}).keys())
+    ids = persons.resolve(db, all_keys)
     rows: dict[tuple[int, int], int] = Counter()
     for (key, role), n in result["people"].items():
         rows[(ids[key], role)] += n  # two raw spellings of one stored person add up
-    db.insert_rows("m_release_person", ["segment_id", "person_id", "role_type", "commits"],
-                   [(segment_id, pid, role, n) for (pid, role), n in rows.items()])
+    person_lines_by_pid: dict[int, list[int]] = {}
+    for key, (la, lr) in result.get("person_lines", {}).items():
+        pid = ids[key]
+        cur = person_lines_by_pid.get(pid)
+        if cur is None:
+            person_lines_by_pid[pid] = [int(la), int(lr)]
+        else:
+            cur[0] += int(la)
+            cur[1] += int(lr)
+    person_kconfig_by_pid: dict[int, set[str]] = {}
+    for key, syms in result.get("person_kconfig", {}).items():
+        if not syms:
+            continue
+        pid = ids[key]
+        person_kconfig_by_pid.setdefault(pid, set()).update(s[:NAME_MAX] for s in syms if s)
+
+    rp_rows = []
+    for (pid, role), n in rows.items():
+        if role == int(CommitRole.AUTHOR):
+            la, lr = person_lines_by_pid.get(pid, (0, 0))
+            ka = len(person_kconfig_by_pid.get(pid, ()))
+        else:
+            la, lr, ka = 0, 0, 0
+        rp_rows.append((segment_id, pid, role, n, la, lr, ka))
+    db.insert_rows(
+        "m_release_person",
+        ["segment_id", "person_id", "role_type", "commits", "lines_added", "lines_removed", "kconfig_added"],
+        rp_rows,
+    )
+    if hasattr(db, "existing_tables") and db.existing_tables(["m_release_kconfig_add"]):
+        k_rows = [(segment_id, pid, sym) for pid, syms in sorted(person_kconfig_by_pid.items()) for sym in sorted(syms)]
+        for i in range(0, len(k_rows), INSERT_CHUNK):
+            db.insert_rows("m_release_kconfig_add", ["segment_id", "person_id", "symbol"], k_rows[i:i + INSERT_CHUNK])
+    if hasattr(db, "existing_tables") and db.existing_tables(["m_release_employer"]):
+        pid_pair: dict[int, tuple[str, str]] = {}
+        for (pname, pemail), pid in ids.items():
+            pid_pair.setdefault(pid, (pname, pemail))
+        role_entries = []
+        for (pid, role), n in rows.items():
+            if role != int(CommitRole.AUTHOR):
+                continue
+            pname, pemail = pid_pair.get(pid, ("", ""))
+            la, lr = person_lines_by_pid.get(pid, (0, 0))
+            role_entries.append((identity_key(pname, pemail), pname, pemail, role, n, la, lr))
+        kc_entries = []
+        for pid, syms in person_kconfig_by_pid.items():
+            pname, pemail = pid_pair.get(pid, ("", ""))
+            ident = identity_key(pname, pemail)
+            for sym in syms:
+                kc_entries.append((ident, pemail, sym))
+        agg = aggregate_release_metrics(role_entries, kc_entries)
+        emp_rows = [
+            (
+                segment_id,
+                org[:NAME_MAX],
+                int(est["commits"]),
+                len(est["authors"]),
+                int(est["lines_added"]),
+                int(est["lines_removed"]),
+                len(est["kconfig_syms"]),
+            )
+            for org, est in sorted(agg["employer_stats"].items())
+            if int(est["commits"]) > 0 or len(est["kconfig_syms"]) > 0
+        ]
+        for i in range(0, len(emp_rows), INSERT_CHUNK):
+            db.insert_rows(
+                "m_release_employer",
+                ["segment_id", "org", "commits", "authors", "lines_added", "lines_removed", "kconfig_added"],
+                emp_rows[i:i + INSERT_CHUNK],
+            )
     # Every commit of the segment; a commit another segment of the chain already holds keeps it (segments
     # are written in release order, so the earliest wins, as in the webapp's release index)
     shas = [bytes.fromhex(sha) for sha in result.get("shas", ()) if _FULL_SHA.match(sha)]

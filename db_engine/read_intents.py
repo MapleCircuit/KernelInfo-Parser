@@ -791,17 +791,61 @@ class ReadIntents:
         return rows
 
     def release_person_counts(self, segment_ids: Sequence[int] | int) -> list[dict[str, Any]]:
-        """Aggregated `(person_id, role_type, commits)` across `segment_ids` from `m_release_person`."""
+        """Aggregated `(person_id, role_type, commits, lines_added, lines_removed, kconfig_added)` across `segment_ids` from `m_release_person`."""
         ids = [int(segment_ids)] if isinstance(segment_ids, int) else [int(s) for s in segment_ids]
         if not ids:
             return []
         return self.aggregate(  # type: ignore[attr-defined, no-any-return]
             "m_release_person",
-            {"person_id": "person_id", "role_type": "role_type", "commits": Agg("SUM", "commits")},
+            {
+                "person_id": "person_id",
+                "role_type": "role_type",
+                "commits": Agg("SUM", "commits"),
+                "lines_added": Agg("SUM", "lines_added"),
+                "lines_removed": Agg("SUM", "lines_removed"),
+                "kconfig_added": Agg("SUM", "kconfig_added"),
+            },
             {"segment_id": ids},
             group_by=["person_id", "role_type"],
             as_dict=True,
         )
+
+    def release_kconfig_additions(self, segment_ids: Sequence[int] | int) -> list[dict[str, Any]]:
+        """Newly added Kconfig symbols from `m_release_kconfig_add` for one or more `segment_ids`."""
+        ids = [int(segment_ids)] if isinstance(segment_ids, int) else [int(s) for s in segment_ids]
+        if not ids or not self.existing_tables(["m_release_kconfig_add"]):  # type: ignore[attr-defined]
+            return []
+        rows = self.select_rows(  # type: ignore[attr-defined]
+            "m_release_kconfig_add",
+            ["segment_id", "person_id", "symbol"],
+            {"segment_id": ids},
+            order_by=["segment_id", "person_id", "symbol"],
+            as_dict=True,
+        )
+        for r in rows:
+            r["segment_id"] = int(r["segment_id"])
+            r["person_id"] = int(r["person_id"])
+            r["symbol"] = _text(r.get("symbol"))
+        return rows
+
+    def release_employer_stats(self, segment_ids: Sequence[int] | int) -> list[dict[str, Any]]:
+        """Precomputed per-segment employer metrics from `m_release_employer` for one or more `segment_ids`."""
+        ids = [int(segment_ids)] if isinstance(segment_ids, int) else [int(s) for s in segment_ids]
+        if not ids or not self.existing_tables(["m_release_employer"]):  # type: ignore[attr-defined]
+            return []
+        rows = self.select_rows(  # type: ignore[attr-defined]
+            "m_release_employer",
+            ["segment_id", "org", "commits", "authors", "lines_added", "lines_removed", "kconfig_added"],
+            {"segment_id": ids},
+            order_by=["segment_id", "org"],
+            as_dict=True,
+        )
+        for r in rows:
+            r["segment_id"] = int(r["segment_id"])
+            r["org"] = _text(r.get("org"))
+            for k in ("commits", "authors", "lines_added", "lines_removed", "kconfig_added"):
+                r[k] = int(r.get(k) or 0)
+        return rows
 
     def person_first_releases(self, repo_id: int, person_ids: Sequence[int]) -> list[dict[str, Any]]:
         """First mainline release `segment_id` per `person_id` in `repo_id` from `m_person_first_release`."""

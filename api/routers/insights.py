@@ -13,6 +13,7 @@ from api.config import (
     resolve_version,
 )
 from api.routers.common import _with_repo, cve_service
+from parser.git_ast.release_metrics import DEFAULT_METRIC, ReleaseMetric, normalize_metric
 from webapp.backend.routers.insights import job_answer
 from webapp.backend.security.git import safe_rev
 from webapp.backend.services import insights_service, stable_service, watch_service
@@ -88,6 +89,61 @@ def get_stable_backport_gaps(
         }
 
     return _with_repo(job_answer(stable_service.missing_report(target, wait=2.0), _shape_missing))
+
+
+@router.get("/insights/release-stats", dependencies=[Depends(require_feature("insights", "commits"))])
+def get_release_stats(
+    version: Annotated[
+        str | None,
+        Query(max_length=256, description="Release tag (`vX.Y`, `vX.Y-rcN`, `vX.Y.Z`) or `latest` (default: latest indexed mainline release)."),
+    ] = None,
+    cycle: Annotated[
+        bool,
+        Query(description="On `-rc` or `latest`, report the whole release cycle instead of the candidate delta."),
+    ] = False,
+    metric: Annotated[
+        ReleaseMetric,
+        Query(description="Ranking metric: `commits` (default), `lines_changed`, `lines_added`, `lines_removed`, or `kconfig_added`."),
+    ] = DEFAULT_METRIC,  # type: ignore[assignment]
+    compute_on_the_fly: Annotated[
+        bool,
+        Query(description="Recompute dynamically from Git instead of reading precomputed DB rows."),
+    ] = False,
+    limit: Annotated[
+        int,
+        Query(ge=1, le=200, description="Max ranked authors and employers (1..200)."),
+    ] = 25,
+) -> Any:
+    """Release statistics, ranked developers, and employers across extensible metrics (`commits`, `lines_changed`, `lines_added`, `lines_removed`, `kconfig_added`)."""
+    ver = resolve_version(version)
+    try:
+        norm_metric = normalize_metric(metric)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _shape(r: dict[str, Any]) -> dict[str, Any]:
+        top = {k: list(v[:limit]) if isinstance(v, list) else v for k, v in (r.get("top") or {}).items()}
+        employers = list((r.get("employers") or [])[:limit])
+        return {
+            "repo": get_active_repo_name(),
+            **{k: v for k, v in r.items() if k not in ("top", "employers")},
+            "limit": limit,
+            "top": top,
+            "employers": employers,
+        }
+
+    return _with_repo(
+        job_answer(
+            insights_service.release_stats(
+                ver,
+                wait=2.0,
+                cycle=cycle,
+                metric=norm_metric,
+                compute_on_the_fly=compute_on_the_fly,
+            ),
+            _shape,
+        )
+    )
 
 
 @router.get("/insights/merge-window", dependencies=[Depends(require_feature("insights", "commits"))])

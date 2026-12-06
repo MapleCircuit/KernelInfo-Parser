@@ -251,7 +251,8 @@ def _release_db() -> SQLiteDB:
     """In-memory SQLite database holding the tables of the release statistics, with a known person (7)."""
     db = SQLiteDB(":memory:", foreign_keys=False)
     db.create_table([D.m_maintainer_person, D.m_release_segment, D.m_release_person, D.m_person_first_release,
-                     D.m_commit_release, D.m_release_pull, D.m_release_section_health])
+                     D.m_commit_release, D.m_release_pull, D.m_release_section_health,
+                     D.m_release_kconfig_add, D.m_release_employer])
     db.insert_rows("m_maintainer_person", ["person_id", "name", "email"], [(7, "Ann B", "ann@x.org")], on_conflict="ignore")
     return db
 
@@ -871,6 +872,157 @@ class TestInsightsDeltas(unittest.TestCase):
                 self.assertEqual(agg[0]["total_commits"], 2)
         finally:
             mdb.close()
+
+
+class TestReleaseMetricsAndKconfig(unittest.TestCase):
+    """Verify extensible release metrics registry, line/Kconfig extraction, and DB vs on-the-fly parity."""
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="relmetrics-"))
+        self.git("init", "-q", "-b", "master")
+        self._commit("Base Dev", "base@kernel.org", "base", {
+            "arch/x86/Kconfig": "config EXISTING_OPT\n\tbool \"Existing\"\n\thelp\n\t  Old help.\n",
+            "drivers/old/Kconfig": "config MOVED_OPT\n\ttristate \"Moved\"\n",
+            "core.c": "int base = 1;\n",
+        })
+        self.git("tag", "v3.0")
+
+        # Alice (Red Hat) adds NET_FOO + NET_BAR in x86 and duplicate NET_FOO in arm64 across 2 commits (also 2 aliases)
+        self._commit("Alice Dev", "alice@redhat.com", "x86 net kconfig", {
+            "arch/x86/Kconfig": (
+                "config EXISTING_OPT\n\tbool \"Existing\"\n\thelp\n\t  Old help.\n\n"
+                "config NET_FOO\n\tbool \"Net foo\"\n\n"
+                "menuconfig NET_BAR\n\ttristate \"Net bar\"\n"
+            ),
+            "net.c": "int a = 1;\nint b = 2;\nint c = 3;\n",
+        })
+        self.git("tag", "v3.1-rc1")
+
+        self._commit("alice dev", "alice@redhat.com", "arm64 duplicate NET_FOO", {
+            "arch/arm64/Kconfig": "config NET_FOO\n\tbool \"Net foo\"\n",
+        })
+        # Bob (also Red Hat) adds NET_FOO (overlapping employer symbol) + GPU_BAZ
+        self._commit("Bob Dev", "bob@redhat.com", "riscv + gpu kconfig", {
+            "arch/riscv/Kconfig": "config NET_FOO\n\tbool \"Net foo\"\n",
+            "drivers/gpu/Kconfig": "config GPU_BAZ\n\tbool \"Gpu baz\"\n",
+            "gpu.c": "int g1 = 1;\nint g2 = 2;\n",
+        })
+        # Carol (Google) edits EXISTING_OPT help and moves MOVED_OPT across files -> 0 newly added symbols, high deletions
+        self._commit("Carol Dev", "carol@google.com", "move & delete", {
+            "arch/x86/Kconfig": (
+                "config EXISTING_OPT\n\tbool \"Existing\"\n\thelp\n\t  Updated help.\n\n"
+                "config NET_FOO\n\tbool \"Net foo\"\n\n"
+                "menuconfig NET_BAR\n\ttristate \"Net bar\"\n"
+            ),
+            "drivers/old/Kconfig": None,
+            "drivers/new/Kconfig": "config MOVED_OPT\n\ttristate \"Moved\"\n",
+            "core.c": "",
+        })
+        self.git("tag", "v3.1")
+        self.db = _release_db()
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def git(self, *args: str) -> str:
+        env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_COMMITTER_NAME": "Linus",
+            "GIT_COMMITTER_EMAIL": "torvalds@l.org",
+            "GIT_AUTHOR_NAME": "Linus",
+            "GIT_AUTHOR_EMAIL": "torvalds@l.org",
+        }
+        return subprocess.run(["git", "-C", str(self.dir), *args], check=True, capture_output=True, text=True, env=env).stdout
+
+    def _commit(self, name: str, email: str, message: str, files: dict[str, str | None]) -> None:
+        for rel, content in files.items():
+            target = self.dir / rel
+            if content is None:
+                if target.exists():
+                    target.unlink()
+                self.git("rm", "-q", rel)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+                self.git("add", rel)
+        self.git("-c", f"user.name={name}", "-c", f"user.email={email}", "commit", "-q", "--author", f"{name} <{email}>", "-m", message)
+
+    def test_metric_registry_validation(self) -> None:
+        from parser.git_ast import release_metrics as rm
+
+        self.assertEqual(rm.METRIC_KEYS, ("commits", "lines_changed", "lines_added", "lines_removed", "kconfig_added"))
+        self.assertEqual(rm.normalize_metric(None), "commits")
+        self.assertEqual(rm.normalize_metric("  KCONFIG_ADDED "), "kconfig_added")
+        with self.assertRaises(ValueError):
+            rm.normalize_metric("unknown_metric")
+        self.assertEqual([m["key"] for m in rm.metrics_metadata()], list(rm.METRIC_KEYS))
+
+    def test_precomputed_storage_and_kconfig_deduplication_parity(self) -> None:
+        from unittest import mock
+        from tests.db_fixtures import patch_reader
+        from webapp.backend.services import insights_service as ins, maintainer_service, release_service as rs
+
+        summary = rst.ingest(self.db, self.dir, repo_id=1, workers=2)
+        self.assertEqual(summary["state"], "updated")
+
+        # Verify m_release_kconfig_add & m_release_employer populated for v3.1 segments
+        with self.db.reader() as reader:
+            segs = {r["tag"]: int(r["segment_id"]) for r in reader.release_segments(1)}
+            kadds = reader.release_kconfig_additions([segs["v3.1-rc1"], segs["v3.1"]])
+            emps = reader.release_employer_stats([segs["v3.1-rc1"], segs["v3.1"]])
+        self.assertTrue(any(r["symbol"] == "NET_FOO" for r in kadds))
+        self.assertTrue(any(r["symbol"] == "NET_BAR" for r in kadds))
+        self.assertTrue(any(r["symbol"] == "GPU_BAZ" for r in kadds))
+        self.assertFalse(any(r["symbol"] in ("EXISTING_OPT", "MOVED_OPT") for r in kadds))
+        self.assertTrue(any(e["org"] == "Red Hat" for e in emps))
+
+        class _NoDisk:
+            def get(self, *a, **k):
+                return None
+
+            def put(self, *a, **k):
+                pass
+
+        with (
+            mock.patch.object(rs, "get_repo_dir", lambda: self.dir),
+            mock.patch.object(ins, "get_repo_dir", lambda: self.dir),
+            mock.patch.object(rs, "_PASS_DISK", _NoDisk()),
+            mock.patch.object(ins, "_DISK", _NoDisk()),
+            patch_reader(self.db),
+            mock.patch("webapp.backend.database.helpers.get_active_repo_id", lambda cur: 1),
+        ):
+            for cache in (rs._TAGS_CACHE, ins._RANGES, maintainer_service._IDENTITY_CACHE):
+                cache.clear()
+            for metric in ("commits", "lines_changed", "lines_added", "lines_removed", "kconfig_added"):
+                db_res = ins.db_release_stats("v3.1", metric=metric)
+                git_res = ins.compute_release_stats("v3.1", metric=metric)
+                self.assertEqual((db_res.pop("source"), git_res.pop("source")), ("database", "git"), metric)
+                db_res.pop("first_time_authors"), git_res.pop("first_time_authors")
+                db_res.pop("first_timers"), git_res.pop("first_timers")
+                self.assertEqual(db_res, git_res, f"DB vs Git mismatch for metric={metric}")
+
+            # Verify kconfig_added deduplication:
+            # Alice added NET_FOO (in x86 & arm64) and NET_BAR => 2; Bob added NET_FOO & GPU_BAZ => 2
+            # Red Hat total across Alice + Bob => 3 unique symbols (NET_FOO, NET_BAR, GPU_BAZ), NOT 4!
+            kc = ins.db_release_stats("v3.1", metric="kconfig_added")
+            self.assertEqual(kc["kconfig_added"], 3)
+            self.assertEqual(kc["metric_total"], 3)
+            by_author = {a["email"]: a for a in kc["top"]["authors"]}
+            self.assertEqual(by_author["alice@redhat.com"]["value"], 2)
+            self.assertEqual(by_author["bob@redhat.com"]["value"], 2)
+            self.assertNotIn("carol@google.com", by_author)  # 0 new symbols (moved/edited only)
+            by_emp = {e["org"]: e for e in kc["employers"]}
+            self.assertEqual(by_emp["Red Hat"]["value"], 3)
+            self.assertEqual(by_emp["Red Hat"]["kconfig_added"], 3)
+            self.assertNotIn("Google", by_emp)
+
+            # Verify lines_removed ranks Carol (who modified Kconfig help + deleted old Kconfig + emptied core.c = 4 lines)
+            lr = ins.db_release_stats("v3.1", metric="lines_removed")
+            self.assertEqual(lr["top"]["authors"][0]["email"], "carol@google.com")
+            self.assertEqual(lr["top"]["authors"][0]["lines_removed"], 4)
+            self.assertEqual(lr["top"]["authors"][0]["commits"], 1)
 
 
 if __name__ == "__main__":

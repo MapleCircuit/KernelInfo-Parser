@@ -134,18 +134,85 @@ class TestReleaseStatsSources(unittest.TestCase):
         app = FastAPI()
         app.include_router(insights_router.router)
         client = TestClient(app)
-        seen: list[tuple[str, bool]] = []
+        seen: list[tuple[str, bool, str, bool]] = []
 
-        def fake(tag: str, wait: float = 0.0, *, cycle: bool = False) -> dict:
-            seen.append((tag, cycle))
-            return {"state": "done", "result": {"release": "v7.4" if cycle else tag, "cycle": {"release": "v7.4"}}}
+        def fake(tag: str, wait: float = 0.0, *, cycle: bool = False, metric: str = "commits", compute_on_the_fly: bool = False) -> dict:
+            seen.append((tag, cycle, metric, compute_on_the_fly))
+            return {
+                "state": "done",
+                "result": {
+                    "release": "v7.4" if cycle else tag,
+                    "metric": metric,
+                    "compute_on_the_fly": compute_on_the_fly,
+                    "cycle": {"release": "v7.4"},
+                },
+            }
 
         with mock.patch("webapp.backend.config.repo_feature_enabled", return_value=True), \
                 mock.patch("webapp.backend.services.insights_service.release_stats", side_effect=fake):
             self.assertEqual(client.get("/webapi/insights/v7.4-rc2/release-stats").json()["release"], "v7.4-rc2")
             self.assertEqual(client.get("/webapi/insights/v7.4-rc2/release-stats?cycle=1").json()["release"], "v7.4")
             self.assertEqual(client.get("/webapi/insights/latest/release-stats?cycle=true").status_code, 200)
-        self.assertEqual(seen, [("v7.4-rc2", False), ("v7.4-rc2", True), ("latest", True)])
+            self.assertEqual(
+                client.get("/webapi/insights/v7.4-rc2/release-stats?metric=kconfig_added&compute_on_the_fly=true").json()["metric"],
+                "kconfig_added",
+            )
+            self.assertEqual(client.get("/webapi/insights/v7.4-rc2/release-stats?metric=invalid_metric").status_code, 400)
+        self.assertEqual(
+            seen,
+            [
+                ("v7.4-rc2", False, "commits", False),
+                ("v7.4-rc2", True, "commits", False),
+                ("latest", True, "commits", False),
+                ("v7.4-rc2", False, "kconfig_added", True),
+            ],
+        )
+
+    def test_release_stats_metrics_cache_keys_and_on_the_fly_parity(self) -> None:
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from unittest import mock
+
+        from parser.git_ast import release_stats as rst
+        from webapp.backend.routers import insights as insights_router
+
+        self.git("checkout", "-q", "master")
+        (self.dir / "arch/x86").mkdir(parents=True, exist_ok=True)
+        (self.dir / "arch/x86/Kconfig").write_text("config TEST_SYM\n\tbool \"Test\"\n", encoding="utf-8")
+        self.git("add", "arch/x86/Kconfig")
+        self.git("-c", "user.name=Ann B", "-c", "user.email=ann@x.org", "commit", "-q", "--author", "Ann B <ann@x.org>", "-m", "add kconfig")
+        self.git("tag", "v3.2")
+        rs._TAGS_CACHE.clear()
+        ins._RANGES.clear()
+        rst.ingest(self.db, self.dir, repo_id=1)
+
+        # Cache keys isolate every metric and compute_on_the_fly mode
+        keys = {
+            (m, live): ins._stats_key("v3.2", metric=m, compute_on_the_fly=live)
+            for m in ("commits", "lines_changed", "lines_added", "lines_removed", "kconfig_added")
+            for live in (False, True)
+        }
+        self.assertEqual(len(set(keys.values())), 10)
+
+        app = FastAPI()
+        app.include_router(insights_router.router)
+        client = TestClient(app)
+        with mock.patch("webapp.backend.config.repo_feature_enabled", return_value=True):
+            for m in ("commits", "lines_changed", "lines_added", "lines_removed", "kconfig_added"):
+                r_db = client.get(f"/webapi/insights/v3.2/release-stats?metric={m}")
+                r_live = client.get(f"/webapi/insights/v3.2/release-stats?metric={m}&compute_on_the_fly=true")
+                self.assertEqual(r_db.status_code, 200, r_db.text)
+                self.assertEqual(r_live.status_code, 200, r_live.text)
+                b_db, b_live = r_db.json(), r_live.json()
+                self.assertEqual(b_db["source"], "database")
+                self.assertFalse(b_db["compute_on_the_fly"])
+                self.assertEqual(b_live["source"], "git")
+                self.assertTrue(b_live["compute_on_the_fly"])
+                self.assertEqual(b_db["metric"], m)
+                self.assertEqual(b_db["top"], b_live["top"])
+                self.assertEqual(b_db["employers"], b_live["employers"])
+                self.assertEqual(b_db["metric_total"], b_live["metric_total"])
+                self.assertEqual(b_db["kconfig_added"], b_live["kconfig_added"])
 
     def test_git_fallback(self) -> None:
         self.db.delete_rows("m_release_segment", {"tag": "v3.1-rc1"})  # one segment of v3.0..v3.1 missing
@@ -169,7 +236,7 @@ class TestReleaseStatsSources(unittest.TestCase):
                                  ("v3.1", "man-pages-6.01"), ("v3.0.1", "man-pages-6.00.1")):
             self.git("tag", new_tag, f"{old_tag}^{{commit}}")
             self.git("tag", "-d", old_tag)
-        for table in ("m_release_segment", "m_release_person", "m_person_first_release", "m_commit_release"):
+        for table in ("m_release_kconfig_add", "m_release_employer", "m_release_segment", "m_release_person", "m_person_first_release", "m_commit_release"):
             self.db.delete_rows(table, None, all_rows=True)
         rst.ingest(self.db, self.dir, repo_id=1)
         rs._TAGS_CACHE.clear()

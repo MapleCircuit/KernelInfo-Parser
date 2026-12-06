@@ -31,6 +31,69 @@ const ROLE_CHIPS = Object.entries(ROLE_LABEL).map(([id, label]) => ({ id, label,
 /** Chip id of the release a release candidate belongs to (`f=cycle`): it selects `release-stats?cycle=1`. */
 export const CYCLE_CHIP = "cycle";
 
+/** Fallback release-stats metric catalog before the first server payload arrives. */
+export const DEFAULT_RELEASE_METRICS = [
+  { key: "commits", label: "Commits", short_label: "commits", unit: "commit", unit_plural: "commits", has_line_breakdown: false },
+  { key: "lines_changed", label: "Lines Changed", short_label: "lines changed", unit: "line", unit_plural: "lines", has_line_breakdown: true },
+  { key: "lines_added", label: "Lines Added", short_label: "lines added", unit: "line added", unit_plural: "lines added", has_line_breakdown: true },
+  { key: "lines_removed", label: "Lines Removed", short_label: "lines removed", unit: "line removed", unit_plural: "lines removed", has_line_breakdown: true },
+  { key: "kconfig_added", label: "Kconfig Added", short_label: "Kconfig symbols", unit: "symbol", unit_plural: "symbols", has_line_breakdown: false },
+];
+
+export function activeReleaseMetric(tab) {
+  const raw = String(tab?.metric || "").trim().toLowerCase();
+  return raw || "commits";
+}
+
+function metricMetaOf(metrics, key) {
+  const list = Array.isArray(metrics) && metrics.length ? metrics : DEFAULT_RELEASE_METRICS;
+  return list.find((m) => m.key === key) || list[0] || DEFAULT_RELEASE_METRICS[0];
+}
+
+function metricValueHtml(item, meta) {
+  const val = item?.value ?? item?.count ?? 0;
+  const primary = escapeHtml(n(val));
+  if (meta?.has_line_breakdown) {
+    const la = item?.lines_added ?? 0;
+    const lr = item?.lines_removed ?? 0;
+    const c = item?.commits ?? 0;
+    return `${primary} <span class="sv-metric-breakdown">(<span class="sv-add">+${escapeHtml(n(la))}</span> / <span class="sv-del">−${escapeHtml(n(lr))}</span> · ${escapeHtml(n(c))}c)</span>`;
+  }
+  if (meta?.key === "kconfig_added" && item?.commits != null) {
+    return `${primary} <span class="sv-metric-breakdown">(${escapeHtml(n(item.commits))}c)</span>`;
+  }
+  return primary;
+}
+
+function metricTitle(item, meta, extra = "") {
+  const parts = [];
+  if (extra) parts.push(extra);
+  if (item?.lines_added != null || item?.lines_removed != null) {
+    parts.push(`+${n(item.lines_added ?? 0)} / -${n(item.lines_removed ?? 0)} (${n(item.lines_changed ?? ((item.lines_added ?? 0) + (item.lines_removed ?? 0)))} churn)`);
+  }
+  if (item?.commits != null) parts.push(`${n(item.commits)} commits`);
+  if (item?.kconfig_added != null && (meta?.key === "kconfig_added" || item.kconfig_added > 0)) {
+    parts.push(`${n(item.kconfig_added)} Kconfig added`);
+  }
+  return parts.join(" · ");
+}
+
+function syncMetricSelect(extraEl, sec, view) {
+  const sel = extraEl?.querySelector?.(".sv-metric-select");
+  if (!sel) return;
+  const slot = sectionSlot(sec, { view });
+  const metrics = Array.isArray(slot.availableMetrics) && slot.availableMetrics.length
+    ? slot.availableMetrics
+    : DEFAULT_RELEASE_METRICS;
+  const mKey = metrics.map((m) => `${m.key}:${m.label}`).join("|");
+  if (sel._metricsKey !== mKey) {
+    sel._metricsKey = mKey;
+    sel.innerHTML = metrics.map((m) => `<option value="${escapeHtml(m.key)}">${escapeHtml(m.label)}</option>`).join("");
+  }
+  const cur = activeReleaseMetric(view?.tab);
+  sel.value = metrics.some((m) => m.key === cur) ? cur : "commits";
+}
+
 /**
  * The first `sv-chips` entry of release stats on a release candidate (or 'latest' past its first -rc): the
  * `cycle` the server reports (`release_service.release_cycle()`), labelled with its release (`vX.Y`, or
@@ -57,6 +120,29 @@ registerInsightsSection({
   visible: (repo) => hasFeature(repo, "commits"),
   hint: "Commits, contributors, first-timers, reviewers and employers of a release",
   emptyText: "No commits in this release cycle yet.",
+  mountExtraChips(extraEl, view) {
+    const slot = sectionSlot(this, { view });
+    const metrics = Array.isArray(slot.availableMetrics) && slot.availableMetrics.length
+      ? slot.availableMetrics
+      : DEFAULT_RELEASE_METRICS;
+    const cur = activeReleaseMetric(view?.tab);
+    const chosen = metrics.some((m) => m.key === cur) ? cur : "commits";
+    extraEl.innerHTML = `<label class="sv-metric-control">Metric <select class="sv-metric-select" aria-label="Release statistics metric">${
+      metrics.map((m) => `<option value="${escapeHtml(m.key)}"${m.key === chosen ? " selected" : ""}>${escapeHtml(m.label)}</option>`).join("")
+    }</select></label>`;
+    const sel = extraEl.querySelector?.(".sv-metric-select");
+    if (!sel) return;
+    sel._metricsKey = metrics.map((m) => `${m.key}:${m.label}`).join("|");
+    sel.value = chosen;
+    sel.addEventListener("change", () => {
+      const next = String(sel.value || "commits").trim().toLowerCase() || "commits";
+      view.persist({ metric: next === "commits" ? "" : next, sel: "" });
+      view.loadList();
+    });
+  },
+  updateExtraChips(extraEl, view) {
+    syncMetricSelect(extraEl, this, view);
+  },
   async fetchList(ctx) {
     if (!ctx.release) return { rows: [], emptyText: "No release tag found for this revision." };
     const client = ctx.api || api;
@@ -65,10 +151,26 @@ registerInsightsSection({
     // `f=cycle` asks for the release this revision belongs to, unless it is already known to have none
     const knownNone = slot.cycleOf === ctx.release && !slot.cycle;
     const useCycle = parseChips(ctx.view?.tab?.filter).has(CYCLE_CHIP) && !knownNone;
-    const r = await client.getInsights(ctx.release, useCycle ? "release-stats?cycle=1" : "release-stats",
-      { ...ctx, cacheKey: `rstats2_${verKey}${useCycle ? "_cycle" : ""}`, networkFirst: ctx.release === "latest" });
+    const metric = activeReleaseMetric(ctx.view?.tab);
+    const params = new URLSearchParams();
+    if (useCycle) params.set("cycle", "1");
+    if (metric !== "commits") params.set("metric", metric);
+    const qs = params.toString();
+    const apiPath = qs ? `release-stats?${qs}` : "release-stats";
+    const cacheKey = `rstats2_${verKey}${useCycle ? "_cycle" : ""}${metric !== "commits" ? `_m_${metric}` : ""}`;
+    const r = await client.getInsights(ctx.release, apiPath,
+      { ...ctx, cacheKey, networkFirst: ctx.release === "latest" });
     slot.cycleOf = ctx.release;
     slot.cycle = r.cycle || null;
+    const availableMetrics = Array.isArray(r.available_metrics) && r.available_metrics.length
+      ? r.available_metrics
+      : DEFAULT_RELEASE_METRICS;
+    const activeMetric = r.metric || metric;
+    const metricMeta = metricMetaOf(availableMetrics, activeMetric);
+    slot.availableMetrics = availableMetrics;
+    slot.metric = activeMetric;
+    slot.metricMeta = metricMeta;
+    slot.employers = r.employers || [];
     const inCycle = Boolean(useCycle && r.cycle);
     // Profiles and commit links follow the shown range: the final release, the -rc / branch of a prospective one
     slot.targetRev = r.branch || r.head || (inCycle && !r.prospective ? r.release : ctx.release);
@@ -76,9 +178,13 @@ registerInsightsSection({
     slot.label = inCycle ? (r.prospective ? `${r.release} (so far)` : r.release) : ctx.release;
     const rows = [];
     for (const [role, list] of Object.entries(r.top || {})) {
-      list.forEach((p, i) => rows.push({ role, rank: i + 1, ...p, key: `${role}:${p.email || p.person}` }));
+      list.forEach((p, i) => rows.push({ role, rank: i + 1, metric: activeMetric, metricMeta, ...p, key: `${role}:${p.email || p.person}` }));
     }
-    (r.first_timers || []).forEach((p, i) => rows.push({ role: "first", rank: i + 1, person: p.person, email: p.email, count: p.commits, key: `first:${p.email}` }));
+    (r.first_timers || []).forEach((p, i) => rows.push({
+      role: "first", rank: i + 1, metric: activeMetric, metricMeta,
+      person: p.person, email: p.email, count: p.commits, commits: p.commits,
+      key: `first:${p.email}`,
+    }));
     // Trend over the releases before this one (cached statistics only)
     let trend = "";
     try {
@@ -94,16 +200,38 @@ registerInsightsSection({
       if (window.length) {
         const series = await (ctx.api || api).request(`/webapi/insights/release-stats/series?${window.map((t) => `tag=${encodeURIComponent(t)}`).join("&")}`);
         const pts = (series.series || []).filter((x) => !x.pending);
-        if (pts.length > 1) trend = `<div class="sv-trend">Commits, last ${pts.length} releases ${sparklineSvg(pts.map((x) => x.commits), { title: pts.map((x) => `${x.release}: ${x.commits}`).join(", ") })}</div>`;
+        if (pts.length > 1) {
+          const vals = pts.map((x) => Number(x[activeMetric] ?? x.commits) || 0);
+          trend = `<div class="sv-trend">${escapeHtml(metricMeta.label)}, last ${pts.length} releases ${sparklineSvg(vals, { title: pts.map((x, idx) => `${x.release}: ${n(vals[idx])}`).join(", ") })}</div>`;
+        }
       }
     } catch {
       trend = "";
     }
-    const summaryHtml = kpiHtml([
+    const devBars = (r.top?.authors || []).slice(0, 10).map((a) => ({
+      label: a.person,
+      value: a.value ?? a.count ?? 0,
+      valueHtml: metricValueHtml(a, metricMeta),
+      title: metricTitle(a, metricMeta, a.email),
+    }));
+    const empBars = (r.employers || []).slice(0, 12).map((e) => ({
+      label: e.org,
+      value: e.value ?? e.commits ?? 0,
+      valueHtml: metricValueHtml(e, metricMeta),
+      title: metricTitle(e, metricMeta, `${e.authors} authors`),
+    }));
+    const metricBadgeLabel = escapeHtml(metricMeta.short_label || metricMeta.label);
+    const devSection = devBars.length
+      ? `<div class="sv-sub">Developers (by ${metricBadgeLabel})</div>${hbarsHtml(devBars)}`
+      : "";
+    const empSection = `<div class="sv-sub">By Employer (by ${metricBadgeLabel})</div>${hbarsHtml(empBars)}`;
+    const kpiTiles = [
       [n(r.commits), "commits", `${n(r.merges)} merges`], [n(r.authors), "authors"], [n(r.first_time_authors), "first-timers"],
       [r.days == null ? "—" : `${r.days} d`, "since " + (r.prev || "?")], [`+${n(r.lines_added)} −${n(r.lines_removed)}`, "lines", `${n(r.files_changed)} files`],
+      ...(r.kconfig_added != null ? [[n(r.kconfig_added), "Kconfig added", "Newly added config/menuconfig symbols"]] : []),
       [n(r.rc_count), "release candidates"],
-    ]) + `<div class="sv-sub">Employers (by commits)</div>${hbarsHtml((r.employers || []).slice(0, 12).map((e) => ({ label: e.org, value: e.commits, title: `${e.authors} authors` })))}${trend}`;
+    ];
+    const summaryHtml = kpiHtml(kpiTiles) + devSection + empSection + trend;
     const endLabel = r.branch ? `${r.branch} (unreleased)` : (r.prospective ? r.cycle?.rc || ctx.release : r.release);
     const source = r.prospective
       ? "upcoming release so far · computed from Git"
@@ -115,7 +243,13 @@ registerInsightsSection({
   },
   rowKey: (r) => r.key,
   rowText: (r) => `${r.person} ${r.email} ${ROLE_LABEL[r.role]}`,
-  rowHtml: (r) => `<span class="sv-tag info">${escapeHtml(ROLE_LABEL[r.role] || r.role)}</span><span class="sv-row-main">${escapeHtml(r.person)}</span><span class="sv-row-sub">${n(r.count)}${r.share ? ` · ${(r.share * 100).toFixed(1)}%` : ""}</span>`,
+  rowHtml: (r, ctx) => {
+    const meta = r.metricMeta || sectionSlot({ id: "release-stats" }, ctx)?.metricMeta;
+    const sub = r.role === "authors" && meta && meta.key !== "commits"
+      ? `${metricValueHtml(r, meta)}${r.share ? ` · ${(r.share * 100).toFixed(1)}%` : ""}`
+      : `${escapeHtml(n(r.count))}${r.share ? ` · ${(r.share * 100).toFixed(1)}%` : ""}`;
+    return `<span class="sv-tag info">${escapeHtml(ROLE_LABEL[r.role] || r.role)}</span><span class="sv-row-main">${escapeHtml(r.person)}</span><span class="sv-row-sub">${sub}</span>`;
+  },
   chips: ROLE_CHIPS,
   // The release-cycle chip first (a release candidate or 'latest' past its first -rc), then the role chips
   getChips(rows, ctx) {
@@ -128,8 +262,16 @@ registerInsightsSection({
     const label = slot.cycleOf === ctx.release && slot.label ? slot.label : ctx.release;
     const scope = slot.cycleOf === ctx.release && slot.scope !== undefined ? slot.scope : `in:${ctx.release}`;
     const who = r.role === "authors" || r.role === "first" ? `author:${r.email}` : `${{ reviewers: "reviewer", testers: "tested", reporters: "reported", ackers: "acked", signers: "signed" }[r.role]}:${r.email}`;
+    const meta = r.metricMeta || slot.metricMeta || DEFAULT_RELEASE_METRICS[0];
+    const primaryDt = r.role === "authors" && meta.key !== "commits" ? meta.label : ROLE_LABEL[r.role];
+    const primaryDd = r.role === "authors" && meta.key !== "commits"
+      ? `${n(r.value ?? r.count)} ${meta.unit_plural || meta.short_label} in ${label}${r.share ? ` (${(r.share * 100).toFixed(2)}%)` : ""}`
+      : `${n(r.count)} commit(s) in ${label}${r.share ? ` (${(r.share * 100).toFixed(2)}%)` : ""}`;
+    const breakdownHtml = r.role === "authors" && (r.lines_added != null || r.kconfig_added != null)
+      ? `<dt>Breakdown</dt><dd><span class="sv-add">+${escapeHtml(n(r.lines_added ?? 0))}</span> / <span class="sv-del">−${escapeHtml(n(r.lines_removed ?? 0))}</span> (${escapeHtml(n(r.lines_changed ?? ((r.lines_added ?? 0) + (r.lines_removed ?? 0))))} churn) · ${escapeHtml(n(r.commits ?? r.count))} commit(s)${r.kconfig_added != null ? ` · ${escapeHtml(n(r.kconfig_added))} Kconfig added` : ""}</dd>`
+      : "";
     return `<h2>${escapeHtml(r.person)}</h2>
-    <dl class="sv-kv"><dt>Email</dt><dd>${escapeHtml(r.email)}</dd><dt>${escapeHtml(ROLE_LABEL[r.role])}</dt><dd>${n(r.count)} commit(s) in ${escapeHtml(label)}${r.share ? ` (${(r.share * 100).toFixed(2)}%)` : ""}</dd></dl>
+    <dl class="sv-kv"><dt>Email</dt><dd>${escapeHtml(r.email)}</dd><dt>${escapeHtml(primaryDt)}</dt><dd>${escapeHtml(primaryDd)}</dd>${breakdownHtml}</dl>
     <p><a href="#" data-profile="${escapeHtml(r.email || r.person)}">Developer profile</a> ·
        <a href="#" data-query="${escapeHtml(scope ? `${who} ${scope}` : who)}">Their commits in ${escapeHtml(label)}</a></p>`;
   },
@@ -150,7 +292,39 @@ registerInsightsSection({
     return false;
   },
   downloads: [
-    { label: "People", ext: "tsv", build: (rows) => toTsv(rows, [["role", (r) => r.role], ["rank", (r) => r.rank], ["person", (r) => r.person], ["email", (r) => r.email], ["count", (r) => r.count]]) },
+    {
+      label: "People",
+      ext: "tsv",
+      build: (rows) => toTsv(rows, [
+        ["role", (r) => r.role],
+        ["rank", (r) => r.rank],
+        ["person", (r) => r.person],
+        ["email", (r) => r.email],
+        ["value", (r) => r.value ?? r.count],
+        ["commits", (r) => r.commits ?? r.count],
+        ["lines_added", (r) => r.lines_added ?? ""],
+        ["lines_removed", (r) => r.lines_removed ?? ""],
+        ["lines_changed", (r) => r.lines_changed ?? ""],
+        ["kconfig_added", (r) => r.kconfig_added ?? ""],
+      ]),
+    },
+    {
+      label: "Employers",
+      ext: "tsv",
+      build: (_rows, ctx) => {
+        const emps = sectionSlot({ id: "release-stats" }, ctx).employers || [];
+        return toTsv(emps, [
+          ["org", (e) => e.org],
+          ["value", (e) => e.value ?? e.commits],
+          ["commits", (e) => e.commits],
+          ["authors", (e) => e.authors],
+          ["lines_added", (e) => e.lines_added ?? ""],
+          ["lines_removed", (e) => e.lines_removed ?? ""],
+          ["lines_changed", (e) => e.lines_changed ?? ""],
+          ["kconfig_added", (e) => e.kconfig_added ?? ""],
+        ]);
+      },
+    },
   ],
 });
 

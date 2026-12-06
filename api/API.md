@@ -10,14 +10,14 @@ Authoritative specification for the standalone authenticated FastAPI service und
 - 2. Configuration & CLI Execution [L38-L86]
 - 3. Authentication, Anti-Brute-Force Lockout & Rate Limiting [L87-L138]
   - 3.1 Built-in OAuth 2.1 Authorization Server (`api/oauth.py`, `api/routers/oauth.py`) [L117-L138]
-- 4. Curated REST API Endpoints (`/api/v1/*`) [L139-L248]
-- 5. MCP Server (`/api/mcp`, `api/mcp_stdio.py`) [L249-L343]
-  - 5.1 Protocol & Methods [L253-L263]
-  - 5.2 Tool Registry & Error Semantics [L264-L284]
-  - 5.3 Streamable HTTP Transport (`/api/mcp`) [L285-L291]
-  - 5.4 stdio Transport (`api/mcp_stdio.py`) [L292-L295]
-  - 5.5 Client Configuration [L296-L343]
-- 6. Operations: Systemd, TUI Launch & Reverse Proxy [L344-L377]
+- 4. Curated REST API Endpoints (`/api/v1/*`) [L139-L249]
+- 5. MCP Server (`/api/mcp`, `api/mcp_stdio.py`) [L250-L345]
+  - 5.1 Protocol & Methods [L254-L264]
+  - 5.2 Tool Registry & Error Semantics [L265-L286]
+  - 5.3 Streamable HTTP Transport (`/api/mcp`) [L287-L293]
+  - 5.4 stdio Transport (`api/mcp_stdio.py`) [L294-L297]
+  - 5.5 Client Configuration [L298-L345]
+- 6. Operations: Systemd, TUI Launch & Reverse Proxy [L346-L379]
 <!-- toc:end -->
 
 ---
@@ -205,6 +205,7 @@ All `/api/v1/*` endpoints include `"repo": get_active_repo_name()` in their JSON
 | **Mail** | `GET /api/v1/mail/thread` | `mail` | `get_mail_thread` | Chronological thread messages (`tid`, `mid`) with optional series versions (`include_versions`, `versions_only`) |
 | **Mail** | `GET /api/v1/mail/merged` | `mail` | `get_mail_merged_commits` | Mainline commits and first releases a patch (`mid`) or series (`tid`) became |
 | **Insights** | `GET /api/v1/insights/stable` | `insights`, `stable` | `get_stable_backport_gaps` | Stable series list (`mode='series'`), series summary (`mode='summary'`), or missing backports (`mode='missing'`) |
+| **Insights** | `GET /api/v1/insights/release-stats` | `insights`, `commits` | `get_release_stats` | Release statistics, ranked developers, and employers (`version`, `cycle`, `metric`: `commits`/`lines_changed`/`lines_added`/`lines_removed`/`kconfig_added`, `compute_on_the_fly`, `limit`) |
 | **Insights** | `GET /api/v1/insights/merge-window` | `insights`, `commits` | `get_merge_window` | Merge-window pull requests for a release cycle (`version`, `q`, `section`, `after_rc1`; final releases, unreleased `-rc` cycles, or `latest`) |
 | **Insights** | `GET /api/v1/insights/subsystems` | `insights`, `maintainers` | `get_subsystem_health` | MAINTAINERS subsystem health metrics (`window`, `sec_id`, `q`, `flag`) |
 | **Insights** | `GET /api/v1/insights/cves` | `insights`, `cve` | `get_release_cve_report` | Release CVE security report (`version`, `state`, `cvss_op`, `cvss_score`) |
@@ -277,6 +278,7 @@ Intentionally unexposed on `/api/v1/*` and MCP: stateful in-memory patch applica
   - `get_mail_message`: defaults `include_raw=false` (omits `raw`) and `include_headers="essential"` (retaining `from`, `to`, `cc`, `date`, `subject`, `message-id`, `in-reply-to`, `references`, omitting transport/auth headers), and omits duplicate `commit_message == body` and `review_trailers == trailers` unless `verbose=true`.
   - `get_kconfig_symbol`: deduplicates repeated `help`, `prompt`/`prompts`, `declarations`, and `compiled_files` covered by `kbuild` unless `verbose=true`.
   - `get_nodemap_struct`, `get_struct_layout`, and `get_tree`: omit null, `false`, `0`-default, empty-collection, and internal (`fid`, `ftype`, `s_stat`, `e_stat`, `s_stat_label`) per-item defaults unless `verbose=true`.
+  - `get_release_stats`: compacts `available_metrics` to `{key, label}`, caps `first_timers` and non-author trailer role lists in `top` to 10 entries (keeping `top.authors` and `employers` up to `limit` with full secondary breakdowns), and omits `cycle: null` and `compute_on_the_fly: false` unless `verbose=true`.
 - **Execution**: `call_tool()` selects the repository (`repo` argument, else the transport default), runs the route's feature and write-scope dependencies (`require_feature`, `require_write_scope`), instantiates any Pydantic request body model, and calls the `api/routers/` handler in-process, so behaviour, limits, and responses equal the REST endpoint. `set_active_repository()` / `reset_active_repository()` wrap each call in `try`/`finally`; overrides never outlive the call.
 - **Results**: success returns `content: [{"type": "text", "text": <compact JSON>}]`, `structuredContent` (the handler's JSON object; non-objects nest under `result`), and `isError: false`. A `job_answer()` `202` building state (`get_callpath`, `get_implementations`, KAPI/Kbuild/Insights jobs) is a success whose payload has `state: "building"` and `retry_after_ms`.
 - **Tool errors** (`isError: true`, `structuredContent: {"error": {"status", "detail"}}`, text `HTTP <status>: <detail>`): argument validation failures (`422`, `detail` lists `loc` / `msg` / `type`), a blank `repo` (`422`), an unknown `repo` (`404`), handler `HTTPException`s (`400` invalid input, `403` disabled feature, `404`, `422` invalid nested canvas, `500` failed job), degraded mail archive responses (`search_mail`, `get_mail_message`, and `get_mail_thread` payloads with `available: false` or a non-empty `error` field, which set `isError: true`), and unexpected handler exceptions (`500`, `"Internal server error"`, traceback only in the log).

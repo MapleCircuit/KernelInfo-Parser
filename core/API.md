@@ -36,13 +36,13 @@ agents.
   - 8.2. Relational Schema Mapping (Table 43: `m_commit_email`) [L1592-L1617]
   - 8.3. Public-Inbox Storage & Micro-Daemon (`ml_store.py` & `ml_server.py`) [L1618-L1822]
 - 9. CVE List Ingestion (`parser/cve/`) [L1823-L1879]
-- 10. Release Statistics (`parser/git_ast/release_stats.py`) [L1880-L1949]
-- 11. Distributed Multi-Computer Parsing (`core/distributed.py`) [L1950-L2099]
-  - 11.1. Operational Modes, DB Queue & Singleton Security [L1958-L1989]
-  - 11.2. Concurrency Guarantees & ID Block Leasing [L1990-L2034]
-  - 11.3. Surgical Range-Isolated Crash Recovery [L2035-L2082]
-  - 11.4. Independent Steps as Auxiliary Tasks (`pipeline/step_tasks.py`) [L2083-L2099]
-- 12. Backfills of Derived Tables (`core/backfills.py`) [L2100-L2147]
+- 10. Release Statistics (`parser/git_ast/release_stats.py`, `parser/git_ast/release_metrics.py`) [L1880-L1956]
+- 11. Distributed Multi-Computer Parsing (`core/distributed.py`) [L1957-L2106]
+  - 11.1. Operational Modes, DB Queue & Singleton Security [L1965-L1996]
+  - 11.2. Concurrency Guarantees & ID Block Leasing [L1997-L2041]
+  - 11.3. Surgical Range-Isolated Crash Recovery [L2042-L2089]
+  - 11.4. Independent Steps as Auxiliary Tasks (`pipeline/step_tasks.py`) [L2090-L2106]
+- 12. Backfills of Derived Tables (`core/backfills.py`) [L2107-L2154]
 <!-- toc:end -->
 
 ---
@@ -555,7 +555,7 @@ Central runtime container, schema registry, and worker IPC coordinator.
 
 ## 4. Relational Database Schema Registry (`core/DBLayout.py`)
 
-77 Zero-VID Git-Native Core Tables defined via `Table` instances and exported in `TABLES` tuple
+79 Zero-VID Git-Native Core Tables (80 total entries in `TABLES`) defined via `Table` instances and exported in `TABLES` tuple
 (`init_db_layout(gp)` sets `gp.Table_Array = list(TABLES)`). `core/DBLayout.py` is the single authoritative
 source of truth for table definitions, columns, and types. The database schema eliminates synthetic linear
 release versions (`vid`), modeling the kernel codebase directly as a Git DAG rooted at `m_repository` $\to$
@@ -572,7 +572,7 @@ For authoritative table definitions, primary keys, indexes, and the full relatio
 - **Git Commit DAG & Lineage** (Tables 21–25, 30–33, 43, 60, 63–64): `m_commit`, `m_bridge_commit_person`, `m_commit_file`, `m_bridge_commit_tag`, `m_moved_tag`, `m_git_network`, `m_repository`, `m_git_ref`, `m_commit_parent`, `m_commit_email`, `m_commit_release`, `m_commit_relation`, `m_commit_link`. Every `m_commit` row carries its backport-fold metadata from ingestion (Step 1 `_ingest_commit_range()` and Step 6.5 `processing_git_commits()`, pure `commit_fold_columns()` of `parser/git_ast/git_commit_parser.py`): `subject_key` (8-byte digest of the normalized subject) and `backport` (the message names its upstream commit), indexed by `commit_subject_idx (network_id, subject_key, backport, commit_id)` for the SQL fold of the commit search (`list_network_commits(collapse_backports=True)`, `db_engine/DB_API.md` §2.12).
 - **Symbol Definitions & Cross-References** (Tables 26–28, 36–39, 44, 48, 61, 70–71): `m_blob_symbol_def`, `m_blob_symbol_ref`, `m_file_reference`, `m_tag_def`, `m_tag_ref`, `m_blob_symbol`, `m_symbol_own`, `m_blob_symbol_file`, `m_blob_facts`, `m_kbuild_symbol`, `m_kapi_catalog`, `m_kapi_release_summary`. Joined views `m_symbol_def` and `m_symbol_ref` exposed via `core/SymbolRows.py`. Tables 70–71 store materialized per-revision Kernel API catalogs (`(commit_id, arch, kind)` -> zlib JSON BLOB + summary) and per-release cross-kind summaries (`(commit_id, arch)` -> per-kind counts and subsystem breakdowns).
 - **Ingestion State, Watermarks, Checkpoints & Distributed Coordination** (Tables 29, 35, 40–41, 47, 55–58, 75–77): `m_db_instance`, `m_ingest_state`, `m_ingest_watermark`, `m_ingest_blob`, `m_checkpoint_base`, `m_table_sequence`, `m_ingest_id_range`, `m_parse_node`, `m_parse_task`, `distributed_tasks`, `distributed_worker_capabilities`, `distributed_worker_step_caps`. Table 58 `m_parse_task` holds legacy secondary work items (`(network_id, ref_name)` unique key). Table 75 `distributed_tasks` stores prioritized coordination queue items (`pending`, `claimed`, `completed`, `failed`, priorities 10/8/5/3/1, `heartbeat_ts`, `available_ts` retry backoff, `required_capability` of auxiliary step/repo tasks, unique key `(network_id, repo_name, task_type, ref_name)`). Table 76 `distributed_worker_capabilities` stores per-node repository, track, and ordinal boundary capabilities keyed by `(worker_id, network_id, repo_name, track_name)`. Table 77 `distributed_worker_step_caps` stores the independent steps (§11.4) a node runs per repository, keyed by `(worker_id, network_id, repo_name, capability)`.
-- **Build Layouts & Statistics** (Tables 42, 45–46, 52–54, 59, 66–67, 72–74): `m_arch_root`, `m_arch_layout`, `m_arch_layout_entry`, `m_release_segment`, `m_release_person`, `m_person_first_release`, `m_person_identity`, `m_release_pull`, `m_release_section_health`, `insights_subsystem_version_delta`, `insights_subsystem_author_delta`, `insights_stable_version_delta`. Tables 72–74 store incremental, disjoint release deltas keyed by `(version_tag, subsystem_name)` (and `author_identity_id`) and indexed by `(series_track, series_ord)` for O(1)-slice aggregation across tag windows.
+- **Build Layouts & Statistics** (Tables 42, 45–46, 52–54, 59, 66–67, 72–74, 78–79): `m_arch_root`, `m_arch_layout`, `m_arch_layout_entry`, `m_release_segment`, `m_release_person`, `m_person_first_release`, `m_person_identity`, `m_release_pull`, `m_release_section_health`, `insights_subsystem_version_delta`, `insights_subsystem_author_delta`, `insights_stable_version_delta`, `m_release_kconfig_add`, `m_release_employer`. Tables 72–74 store incremental, disjoint release deltas keyed by `(version_tag, subsystem_name)` (and `author_identity_id`) and indexed by `(series_track, series_ord)` for O(1)-slice aggregation across tag windows. Tables 78–79 store per-segment newly added Kconfig symbols (`(segment_id, person_id, symbol)`) and precomputed per-employer metrics (`(segment_id, org)`).
 - **CVE Catalogs & Tracking** (Tables 49–51, 62, 65, 68–69): `m_cve_source`, `m_cve`, `m_cve_commit`, `m_cve_commit_hash`, `m_cve_file`, `m_cve_release_state`, `m_cve_release`. Table 65 `m_cve_file` maps CVE records to affected kernel source and header file paths: `(cve_id, file_path)`, indexed by `file_path`. Tables 68–69 store pre-evaluated release-to-CVE verdicts (`(segment_id, cve_id) -> (state, basis, fixed_here)`) and each segment's evaluated `cve_head` / `tag_hash` / format / `max_segment_id` state for incremental refreshes.
 
 > [!NOTE]
@@ -1877,12 +1877,13 @@ webapp only reads them (`webapp/API_ENDPOINTS.md` §4.11).
   legacy `cve_release_cve_idx` secondary index (`drop_outdated_derived_tables()` and `cve_releases.sync()`) is
   dropped and rebuilt without secondary indexes or foreign keys.
 
-## 10. Release Statistics (`parser/git_ast/release_stats.py`)
+## 10. Release Statistics (`parser/git_ast/release_stats.py`, `parser/git_ast/release_metrics.py`)
 
 The parser summarizes every release tag of the repository — ingested as a version or not — into
-`m_release_segment`, `m_release_person` and `m_person_first_release` (§4), so release reports (the webapp's
-Insights · Release stats, `webapp/API_ENDPOINTS.md` §4.10) can be answered from a few rows instead of re-reading the
-history with Git.
+`m_release_segment`, `m_release_person`, `m_person_first_release`, `m_release_kconfig_add`, and
+`m_release_employer` (§4), so release reports (the webapp's Insights · Release stats,
+`webapp/API_ENDPOINTS.md` §4.10) can be answered across extensible metrics (`commits`, `lines_changed`,
+`lines_added`, `lines_removed`, `kconfig_added`) from a few rows instead of re-reading history with Git.
 - **When**: after the repository is resolved at the start of every standalone run (`main.processing_release_stats()`),
   and again after the version loop, unless `--no-release-stats` (or `--dry-run`); in distributed mode it is the
   `repo_release_stats` task (§11.4); `python3 main.py
@@ -1910,16 +1911,19 @@ history with Git.
   cycle from the previous release, otherwise the segment itself. A chain's segments are disjoint and add up to
   any range on it (`v3.0..v3.1` = `v3.0..v3.1-rc1` + … + `v3.1-rc8..v3.1`), so a release's commits, merges and
   contributors are the sums of its segments; its diffstat is not additive, hence the diff range.
-- **Per tag** (`compute()`, `WORKERS` = 4 threads): `git log --format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%B
-  <segment>` (merges included) read by `summarize_records()`: a record with two or more parents counts as a
+- **Per tag** (`compute()`, `extract_range_commit_stats()`, `WORKERS` = 4 threads): `git -c core.quotepath=false log --no-renames --numstat --root --format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%B%x1d <segment>` (merges included) read by `summarize_records()`: a record with two or more parents counts as a
   merge and is not summarized, so the figures are those `--no-merges` gave, and every commit of the segment
   goes to `m_commit_release` (`insert_rows(on_conflict="ignore")`, written in release order, so the earliest segment of a chain
   keeps a commit; the rows of every segment summarized again are deleted before the run, so a commit moving to
   an earlier segment is not lost). People: the author (role 1) and every contributor trailer through
   `git_commit_parser.iter_trailers()` (the same reading version ingestion stores into
   `m_bridge_commit_person`); within one commit and role an identity (`identity.identity_key()`, the Developers
-  directory's rule) counts once, and a Signed-off-by of the author's identity is left out. Per diff range:
-  `git diff --shortstat <diff range>`.
+  directory's rule) counts once, and a Signed-off-by of the author's identity is left out. Per-author non-merge
+  `lines_added` and `lines_removed` accumulate onto `m_release_person`. Commits adding lines to `Kconfig` /
+  `Kconfig.*` paths are processed in batch by `extract_kconfig_additions()` (`git diff-tree --raw --root --stdin`
+  plus `git cat-file --batch` and `kconfig_definitions()`), computing net newly added `config`/`menuconfig`
+  symbols per commit (`new_syms - old_syms`) stored in `m_release_kconfig_add` and summarized in `m_release_person.kconfig_added`
+  and `m_release_employer` (`resolve_employer()`). Per diff range: `git diff --shortstat <diff range>`. `FORMAT = 4`.
 - **Identities**: when a pass inserts persons, `m_person_identity` is refreshed (§4 row 59).
 - **Persons**: the `m_maintainer_person` rows version ingestion uses (`identity.person_key()`, which
   `main._person_key()` delegates to; names and emails cut to the 128-character columns). Persons first met
@@ -1939,11 +1943,14 @@ history with Git.
   `m_release_person` rows, 44.6k first releases); a run with nothing new costs ~0.2 s.
 - **Pre-computed Merge Window & Subsystem Health** (`ingest_insights()`, `m_release_pull` §4 row 66, `m_release_section_health` §4 row 67): for every selected release segment (`preparse.insights`, including final mainline releases and `-rc` segments of an unreleased mainline cycle), `ingest_insights()` summarizes in parallel across `process_workers()` (`max(1, os.cpu_count() or 4)`) first-parent merge pulls (`MW_FORMAT` 5; sentinel row `pull_idx = 65535` when a release has no pulls) into `m_release_pull` and per-section commit, review-coverage, author-count, and last-activity summaries (`HEALTH_FORMAT` 3; pattern hash `section_pattern_hash()` per section plus a manifest sentinel row `sec_name = ""`) into `m_release_section_health`, using the repository's resolved `insights` configuration (`resolve_repo_insights()`), while also populating the three `insights_*_delta` tables when present. Parent writes each tag transaction sequentially in release order. The webapp reads these tables directly (`db_merge_window()`, `health_from_db()`).
 - **Incremental Release Deltas** (`parser/git_ast/insights_deltas.py`, `insights_subsystem_version_delta` §4 row 72, `insights_subsystem_author_delta` §4 row 73, `insights_stable_version_delta` §4 row 74): `extract_release_deltas_from_git()` performs a single-pass `git log --no-merges --no-renames --numstat` scan plus a `--first-parent --merges` pass to extract subsystem activity/diffstat/review/test counts, deterministic 63-bit `author_identity_id` (`identity.author_identity_id()`) author deltas, and stable-release backport/CVE/fix-latency metrics along each `(series_track, series_ord)` (`release_order.series_track_for()` / `series_ord_for()`), always emitting a zero-counter sentinel row (`subsystem_name = ""`) so pre-parsed tags with zero matched commits remain marked present. `write_insights_deltas()` persists rows idempotently (`insert_rows(..., on_conflict="update")` in `with db.transaction():`). `ingest_insights_deltas()` runs extraction across `ProcessPoolExecutor` (with `ThreadPoolExecutor` fallback) and writes transactions in release order.
-- **Reading** (the webapp's Release stats, `webapp/API_ENDPOINTS.md` §4.10, which falls back to Git for a release these
-  rows do not cover): a release's figures are its segments' sums — the segments of `range_base..tag` on its
-  chain; contributors folded into identities with the webapp's `_identity_index` and employers mapped from the
-  person's address at read time, so neither rule needs a re-parse; first-time authors are the identities whose
-  aliases' earliest `m_person_first_release` segment lies in the release's range.
+- **Reading** (the webapp's Release stats, `webapp/API_ENDPOINTS.md` §4.10, which falls back to Git or runs
+  on-the-fly via `extract_range_commit_stats()` when `compute_on_the_fly=True`): a release's figures are its
+  segments' sums (`m_release_person` commits/lines and deduplicated `m_release_kconfig_add` symbols across the
+  segments of `range_base..tag` on its chain) aggregated through `release_metrics.aggregate_release_metrics()` and
+  `rank_release_metrics()`; contributors fold into identities with the webapp's `_identity_index` and employers
+  map from the person's address at read time, so Kconfig symbol additions deduplicate identically per author and
+  per employer across both DB and Git paths; first-time authors are the identities whose aliases' earliest
+  `m_person_first_release` segment lies in the release's range.
 
 ---
 

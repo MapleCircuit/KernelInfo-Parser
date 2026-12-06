@@ -150,6 +150,7 @@ class Store:
         self.engine = SQLiteDB(":memory:", foreign_keys=False)
         self.db = self.engine
         self.engine.create_table([D.m_maintainer_person, D.m_release_segment, D.m_release_person, D.m_person_first_release,
+                                  D.m_release_kconfig_add, D.m_release_employer,
                                   D.m_commit_release, D.m_ingest_state, D.m_commit, D.m_commit_relation, D.m_commit_link])
         self.engine.insert_rows("m_commit", self.COMMIT_COLUMNS, [(0, 0, b"\0" * 20, 0, 0, 0, 0, "", "", b"\0" * 8, 0)], on_conflict="ignore")
         out = git(repo, "log", "--all", "--topo-order", "--reverse", "--format=%x1e%H%x1f%at%x1f%s%x1f%B")

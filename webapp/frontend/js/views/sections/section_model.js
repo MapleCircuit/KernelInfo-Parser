@@ -116,6 +116,8 @@ export function chipCounts(section, rows, ctx = null) {
 export function sectionStateFromParams(params) {
   const cvssOp = normalizeCvssOp(params.get("cvss_op") || "");
   const cvssScore = parseCvssInput(params.get("cvss") || "");
+  const metricRaw = String(params.get("metric") || "").trim().toLowerCase();
+  const metric = metricRaw && metricRaw !== "commits" ? metricRaw : "";
   return {
     view: params.get("view") || "",
     query: params.get("q") || "",
@@ -124,6 +126,7 @@ export function sectionStateFromParams(params) {
     arch: params.get("arch") || "",
     window: parseInt(params.get("w") || "0", 10) || 0,
     listCollapsed: params.get("lc") === "1",
+    ...(metric ? { metric } : {}),
     ...(cvssOp ? { cvssOp } : {}),
     ...(cvssScore != null ? { cvssScore } : {}),
   };
@@ -133,6 +136,7 @@ export function sectionParamsFromState(tab, params) {
   if (tab.view) params.set("view", tab.view);
   if (tab.arch) params.set("arch", tab.arch);
   if (tab.window) params.set("w", String(tab.window));
+  if (tab.metric && tab.metric !== "commits") params.set("metric", tab.metric);
   if (tab.query) params.set("q", tab.query);
   if (tab.filter) params.set("f", tab.filter);
   if (tab.cvssOp) params.set("cvss_op", tab.cvssOp);

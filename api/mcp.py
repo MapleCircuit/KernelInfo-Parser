@@ -294,6 +294,11 @@ def _mcp_extra_fields(tool_name: str) -> dict[str, Any]:
             bool,
             Field(default=False, description="Include null/false/0/empty defaults and redundant fields."),
         )
+    elif tool_name == "get_release_stats":
+        extras["verbose"] = (
+            bool,
+            Field(default=False, description="Include full metric metadata, trailer role lists, and default flags."),
+        )
     return extras
 
 
@@ -881,6 +886,30 @@ def _project_mcp_result(
                     cm.pop("bit_offset", None)
                 compact_members.append(cm)
             out["members"] = compact_members
+        return out
+
+    if name == "get_release_stats":
+        out = dict(result)
+        if out.get("cycle") is None:
+            out.pop("cycle", None)
+        if out.get("compute_on_the_fly") is False:
+            out.pop("compute_on_the_fly", None)
+        if isinstance(out.get("available_metrics"), list):
+            out["available_metrics"] = [
+                {"key": m.get("key"), "label": m.get("label")}
+                for m in out["available_metrics"]
+                if isinstance(m, dict)
+            ]
+        if isinstance(out.get("first_timers"), list):
+            out["first_timers"] = out["first_timers"][:10]
+        if isinstance(out.get("top"), dict):
+            compact_top = {}
+            for role_key, role_rows in out["top"].items():
+                if role_key == "authors" or not isinstance(role_rows, list):
+                    compact_top[role_key] = role_rows
+                else:
+                    compact_top[role_key] = role_rows[:10]
+            out["top"] = compact_top
         return out
 
     if name == "get_tree":

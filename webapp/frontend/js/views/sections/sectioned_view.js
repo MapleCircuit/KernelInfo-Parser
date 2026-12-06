@@ -80,7 +80,7 @@ export class SectionedView {
     if (!this.containerEl?.isConnected) return;
     // updateTabState writes the tab and announces the change (the URL follows, §5.26); assigning first
     // would make it see nothing new
-    state.updateTabState(this.tabId, patch, { replace: !("view" in patch || "sel" in patch || "arch" in patch) });
+    state.updateTabState(this.tabId, patch, { replace: !("view" in patch || "sel" in patch || "arch" in patch || "metric" in patch) });
     for (const [k, v] of Object.entries(patch)) {
       if (v === null || v === undefined || v === "" || v === false) delete this.tab[k];
       else this.tab[k] = v;
@@ -265,7 +265,7 @@ export class SectionedView {
 
   async switchSection(id) {
     this.abort?.abort();
-    this.persist({ view: id, sel: "", filter: "", cvssOp: "", cvssScore: null, window: null, title: `${this.title} · ${this.visibleSections().find((s) => s.id === id)?.label || id}` });
+    this.persist({ view: id, sel: "", filter: "", cvssOp: "", cvssScore: null, window: null, metric: "", title: `${this.title} · ${this.visibleSections().find((s) => s.id === id)?.label || id}` });
     this.render(this.containerEl, this.tab);
   }
 

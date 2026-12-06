@@ -20,6 +20,14 @@ from fastapi import HTTPException
 
 from db_engine.spec import Agg, Join, NotExists, Value, gt
 from parser.git_ast.git_types import CommitRole
+from parser.git_ast.release_metrics import (
+    DEFAULT_METRIC,
+    aggregate_release_metrics,
+    clear_employer_cache,
+    normalize_metric,
+    rank_release_metrics,
+    resolve_employer,
+)
 from parser.git_ast.release_order import (
     cycle_rc_tags,
     release_ranges,
@@ -43,7 +51,7 @@ logger = logging.getLogger(__name__)
 def _insights_cfg() -> dict[str, Any]:
     return get_active_insights_config()
 
-REPORT_FORMAT = 2  # 2: source, first-timers only for mainline, identities once per commit
+REPORT_FORMAT = 3  # 3: extensible release metrics, line breakdowns, kconfig_added, compute_on_the_fly flag
 MW_FORMAT = 5  # merge-window: 5 resolves sender across body variants, parent tip committers, and tree fallbacks
 HEALTH_FORMAT = 3  # subsystem health: 3 carries `source` (database or git)
 _DISK = DiskCache("insights", max_bytes=256 << 20)
@@ -78,27 +86,12 @@ def clear_cache() -> None:
     """Reset cached email domain mappings so updated static data is reloaded."""
     global _DOMAINS
     _DOMAINS = None
+    clear_employer_cache()
 
 
 def employer(email: str) -> str:
     """Organization of an address from webapp/backend/data/email_domains.json (subdomains included)."""
-    global _DOMAINS
-    if _DOMAINS is None:
-        try:
-            _DOMAINS = json.loads(_DOMAINS_FILE.read_text())
-        except (OSError, ValueError):
-            _DOMAINS = {"domains": {}, "personal": []}
-    domain = (email or "").rsplit("@", 1)[-1].strip().lower().strip(">")
-    if not domain or "@" not in (email or ""):
-        return "(Individual / unknown)"
-    if domain in set(_DOMAINS.get("personal", [])):
-        return "(Individual / unknown)"
-    parts = domain.split(".")
-    for i in range(len(parts) - 1):
-        org = _DOMAINS.get("domains", {}).get(".".join(parts[i:]))
-        if org:
-            return org
-    return f"({domain})"
+    return resolve_employer(email, domains_file=_DOMAINS_FILE)
 
 
 def _job(key: str, build: Callable[[Callable], Any], cache_key: str, wait: float) -> dict[str, Any]:
@@ -271,26 +264,50 @@ def _db_authors_before(tag_or_prev: str | None, family: str) -> set[str] | None:
         return None
 
 
-def _report(tag: str, source: str, *, commits: int, merges: int, diffstat: tuple[int | None, int, int],
-            authors: Counter, roles: dict[str, Counter], names: dict[str, tuple[str, str]],
-            employers: dict[str, dict[str, Any]], first_timers: list[str] | None,
-            latest: dict[str, Any] | None = None) -> dict[str, Any]:
+def _report(
+    tag: str,
+    source: str,
+    *,
+    commits: int,
+    merges: int,
+    diffstat: tuple[int | None, int, int],
+    ranked: dict[str, Any],
+    first_timers: list[str] | None,
+    latest: dict[str, Any] | None = None,
+    compute_on_the_fly: bool = False,
+) -> dict[str, Any]:
     """The release stats answer (webapp/API.md section 4.10) from identity-level counts of either source.
     first_timers None: not applicable (a stable update's commits are backports of mainline commits)."""
     meta = _tag_meta(tag, latest=latest)
     files, added, removed = diffstat
+    names = ranked["names"]
+    author_commits = ranked["author_commits"]
     out = {
-        "release": tag, "prev": meta["prev"], "source": source, "commits": commits, "merges": merges, "authors": len(authors),
+        "release": tag,
+        "prev": meta["prev"],
+        "source": source,
+        "metric": ranked["metric"],
+        "metric_label": ranked["metric_label"],
+        "metric_short_label": ranked["metric_short_label"],
+        "metric_total": ranked["metric_total"],
+        "available_metrics": ranked["available_metrics"],
+        "compute_on_the_fly": bool(compute_on_the_fly),
+        "commits": commits,
+        "merges": merges,
+        "authors": ranked["authors_count"],
         "first_time_authors": None if first_timers is None else len(first_timers),
-        "first_timers": [{"person": names[k][0], "email": names[k][1], "commits": authors[k]}
-                         for k in sorted(first_timers or [], key=lambda k: (-authors[k], k))[:200]],
-        "files_changed": files, "lines_added": added, "lines_removed": removed,
-        "days": meta["days"], "rc_count": meta["rc_count"],
-        "top": {"authors": _top(authors, names, commits), "reviewers": _top(roles["reviewed_by"], names, commits),
-                "testers": _top(roles["tested_by"], names, commits), "reporters": _top(roles["reported_by"], names, commits),
-                "ackers": _top(roles["acked_by"], names, commits), "signers": _top(roles["signed_off_by"], names, commits)},
-        "employers": sorted(({"org": o, "commits": v["commits"], "authors": len(v["authors"])} for o, v in employers.items()),
-                            key=lambda e: (-e["commits"], e["org"]))[:40],
+        "first_timers": [
+            {"person": names[k][0], "email": names[k][1], "commits": author_commits.get(k, 0)}
+            for k in sorted(first_timers or [], key=lambda k: (-author_commits.get(k, 0), k))[:200]
+        ],
+        "files_changed": files,
+        "lines_added": added,
+        "lines_removed": removed,
+        "kconfig_added": ranked["kconfig_added"],
+        "days": meta["days"],
+        "rc_count": meta["rc_count"],
+        "top": ranked["top"],
+        "employers": ranked["employers"],
     }
     if tag == rs.LATEST_RELEASE:
         info = latest or rs.latest_info()
@@ -299,40 +316,53 @@ def _report(tag: str, source: str, *, commits: int, merges: int, diffstat: tuple
     return out
 
 
-def _new_employers() -> dict[str, dict[str, Any]]:
-    return defaultdict(lambda: {"commits": 0, "authors": set()})
-
-
-def compute_release_stats(tag: str, progress: Callable | None = None, *, latest: dict[str, Any] | None = None,
-                          cycle: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Release stats from Git: the release's commit pass, `git rev-list --count --merges`, `git diff --shortstat`.
+def compute_release_stats(
+    tag: str,
+    progress: Callable | None = None,
+    *,
+    latest: dict[str, Any] | None = None,
+    cycle: dict[str, Any] | None = None,
+    metric: str = DEFAULT_METRIC,
+    compute_on_the_fly: bool = False,
+) -> dict[str, Any]:
+    """Release stats from Git: shared `extract_range_commit_stats()` pass + `git diff --shortstat`.
     `cycle` (`release_service.release_cycle()` of a release candidate whose final release is not tagged): the
     prospective release `base..rc` instead of the candidate's own range, reported as `cycle["release"]`."""
+    norm_metric = normalize_metric(metric)
+    from parser.git_ast import release_stats as rst
+
     if cycle is not None:
-        info: dict[str, Any] | None = {"prev": cycle["base"], "prev_sha": cycle["base_sha"], "sha": cycle["head_sha"],
-                                       "rc_count": cycle["rc_count"]}
+        info: dict[str, Any] | None = {
+            "prev": cycle["base"],
+            "prev_sha": cycle["base_sha"],
+            "sha": cycle["head_sha"],
+            "rc_count": cycle["rc_count"],
+        }
     else:
         info = (latest or rs.latest_info()) if tag == rs.LATEST_RELEASE else None
     if info is not None:
         prev, sha = info["prev_sha"], info["sha"]
-        commits = rs.release_commits_now(tag, range_override=(prev, sha))
         mainline = True
         ml = rs.releases("mainline")
         family = rs.family_of(info["prev"]) if info["prev"] else (rs.family_of(ml[0]) if ml else rs.KERNEL_FAMILY)
         first_head: str | None = sha
     else:
         prev, sha = rs.range_of(tag)
-        commits = _release_pass(tag)
         p = rs.parse_tag(tag)
         mainline = p["kind"] == "mainline"
         family = p["family"]
         first_head = None
+
+    if progress:
+        progress(0, 1, "git log")
+    extracted = rst.extract_range_commit_stats(get_repo_dir(), sha, prev)
     rng = [sha] + ([f"^{prev}"] if prev else [])
     merges = int((_git(["rev-list", "--count", "--merges", *rng]) or "0").strip() or 0)
     stat = _git(["diff", "--shortstat", prev, sha]) if prev else ""
     m_files = re.search(r"(\d+) files? changed", stat)
     m_add = re.search(r"(\d+) insertions?", stat)
     m_del = re.search(r"(\d+) deletions?", stat)
+
     prior_authors: set[str] | None = None
     first_seen: dict[str, int] = {}
     if mainline:
@@ -343,44 +373,55 @@ def compute_release_stats(tag: str, progress: Callable | None = None, *, latest:
                 first_seen = author_first_seen(progress, family, head=info["prev_sha"])
             else:
                 first_seen = author_first_seen(progress, family, head=first_head)
-    names: dict[str, tuple[str, str]] = {}
-    authors: Counter = Counter()
-    roles = {k: Counter() for k in _ROLE_NAMES.values()}
-    employers = _new_employers()
-    earliest: dict[str, int] = {}
-    for c in commits:
-        key = identity(c["author"], c["email"])
-        names.setdefault(key, (c["author"], c["email"]))
-        authors[key] += 1
-        earliest[key] = min(earliest.get(key, c["date"]), c["date"])
-        org = employer(c["email"])
-        employers[org]["commits"] += 1
-        employers[org]["authors"].add(key)
-        for role, people in (c.get("trailers") or {}).items():
-            if role not in roles:
-                continue
-            seen: set[str] = set()
-            for name, email in people:
-                k = identity(name, email)
-                names.setdefault(k, (name, email))
-                if (role == "signed_off_by" and k == key) or k in seen:
-                    continue  # the author's own sign-off; an identity once per commit
-                seen.add(k)
-                roles[role][k] += 1
+
+    person_lines = extracted.get("person_lines", {})
+    role_entries: list[tuple[str, str, str, int, int, int, int]] = []
+    for (pname, pemail), role_type in extracted["people"]:
+        cnt = int(extracted["people"][(pname, pemail), role_type])
+        ident = identity(pname, pemail)
+        if int(role_type) == int(CommitRole.AUTHOR):
+            la, lr = person_lines.get((pname, pemail), (0, 0))
+        else:
+            la, lr = 0, 0
+        role_entries.append((ident, pname, pemail, int(role_type), cnt, int(la), int(lr)))
+
+    kconfig_entries: list[tuple[str, str, str]] = []
+    for (pname, pemail), syms in extracted.get("person_kconfig", {}).items():
+        ident = identity(pname, pemail)
+        for sym in syms:
+            kconfig_entries.append((ident, pemail, sym))
+
+    aggregated = aggregate_release_metrics(role_entries, kconfig_entries, employer_fn=employer)
+    total_commits = int(extracted["commits"])
+    ranked = rank_release_metrics(aggregated, metric=norm_metric, total_commits=total_commits)
+
+    earliest = extracted.get("earliest_author_date", {})
+    author_commits = ranked["author_commits"]
     if mainline:
         if prior_authors is not None:
-            first_timers = [k for k in authors if k not in prior_authors]
+            first_timers = [k for k in author_commits if k not in prior_authors]
         elif info is not None and info.get("prev_sha"):
             first_timers = [k for k in earliest if k not in first_seen or first_seen[k] >= earliest[k]]
         else:
             first_timers = [k for k, t in earliest.items() if k in first_seen and first_seen[k] >= t]
     else:
         first_timers = None
-    out = _report(tag, "git", commits=len(commits), merges=merges,
-                  diffstat=(int(m_files.group(1)) if m_files else None, int(m_add.group(1)) if m_add else 0,
-                            int(m_del.group(1)) if m_del else 0),
-                  authors=authors, roles=roles, names=names, employers=employers, first_timers=first_timers,
-                  latest=info)
+
+    out = _report(
+        tag,
+        "git",
+        commits=total_commits,
+        merges=merges,
+        diffstat=(
+            int(m_files.group(1)) if m_files else None,
+            int(m_add.group(1)) if m_add else 0,
+            int(m_del.group(1)) if m_del else 0,
+        ),
+        ranked=ranked,
+        first_timers=first_timers,
+        latest=info,
+        compute_on_the_fly=compute_on_the_fly,
+    )
     if cycle is not None:
         out.update(release=cycle["release"], prospective=True)
     return out
@@ -421,10 +462,11 @@ def _release_commit_source(network_id: int | None, repo_id: int | None, segs: li
     )
 
 
-def db_release_stats(tag: str) -> dict[str, Any] | None:
+def db_release_stats(tag: str, *, metric: str = DEFAULT_METRIC) -> dict[str, Any] | None:
     """Release stats from the parser's release statistics (read only), or None when they do not cover
     the release: tables missing, repository never parsed, a tag of the range not summarized, or summarized
     against other commits, bases or another format than Git and the parser agree on now."""
+    norm_metric = normalize_metric(metric)
     if tag == rs.LATEST_RELEASE:
         return None
     from parser.git_ast.release_stats import FORMAT
@@ -452,10 +494,17 @@ def db_release_stats(tag: str) -> dict[str, Any] | None:
                 return None
             ids = [int(r["segment_id"]) for r in seg.values()]
             counts = [
-                (int(r["person_id"]), int(r["role_type"]), int(r["commits"]))
+                (
+                    int(r["person_id"]),
+                    int(r["role_type"]),
+                    int(r["commits"] or 0),
+                    int(r.get("lines_added") or 0),
+                    int(r.get("lines_removed") or 0),
+                )
                 for r in cur.release_person_counts(ids)
             ]
-            pids = sorted({p for p, _, _ in counts})
+            kconfig_rows = cur.release_kconfig_additions(ids)
+            pids = sorted({p for p, _, _, _, _ in counts} | {int(kr["person_id"]) for kr in kconfig_rows})
             persons: dict[int, tuple[str, str]] = {}
             for i in range(0, len(pids), 1000):
                 part = pids[i:i + 1000]
@@ -467,8 +516,8 @@ def db_release_stats(tag: str) -> dict[str, Any] | None:
             key_of = {p: pid_to_key.get(p) or identity(*persons.get(p, ("", ""))) for p in pids}
             first_of: dict[str, tuple] = {}
             if rng["kind"] == "mainline":
-                author_keys = {key_of[p] for p, role, _ in counts if role == int(CommitRole.AUTHOR)}
-                aliases = sorted({a for k in author_keys for a in members_of.get(k, [])} | {p for p, role, _ in counts if role == int(CommitRole.AUTHOR)})
+                author_keys = {key_of[p] for p, role, _, _, _ in counts if role == int(CommitRole.AUTHOR)}
+                aliases = sorted({a for k in author_keys for a in members_of.get(k, [])} | {p for p, role, _, _, _ in counts if role == int(CommitRole.AUTHOR)})
                 firsts = [
                     (int(r["person_id"]), int(r["segment_id"]))
                     for r in cur.person_first_releases(repo_id, aliases)
@@ -491,32 +540,38 @@ def db_release_stats(tag: str) -> dict[str, Any] | None:
     except Exception as exc:  # noqa: BLE001 - no tables yet, database unreachable: Git answers
         logger.debug("release stats of %s not read from the database: %s", tag, exc)
         return None
-    authors: Counter = Counter()
-    roles = {k: Counter() for k in _ROLE_NAMES.values()}
-    employers = _new_employers()
-    weight: dict[int, int] = Counter()
-    for p, role, n in counts:
-        k = key_of[p]
-        weight[p] += n
-        if role == int(CommitRole.AUTHOR):
-            authors[k] += n
-            org = employer(persons.get(p, ("", ""))[1])
-            employers[org]["commits"] += n
-            employers[org]["authors"].add(k)
-        elif (name := _ROLE_NAMES.get(CommitRole(role))) is not None:
-            roles[name][k] += n
-    names: dict[str, tuple[str, str]] = {}
-    for p in sorted(weight, key=lambda p: (-weight[p], p)):  # an identity shows its busiest alias
-        names.setdefault(key_of[p], persons.get(p, (str(p), "")))
+
+    role_entries: list[tuple[str, str, str, int, int, int, int]] = []
+    for p, role, n, la, lr in counts:
+        pname, pemail = persons.get(p, (str(p), ""))
+        role_entries.append((key_of[p], pname, pemail, role, n, la if role == int(CommitRole.AUTHOR) else 0, lr if role == int(CommitRole.AUTHOR) else 0))
+
+    kconfig_entries: list[tuple[str, str, str]] = []
+    for kr in kconfig_rows:
+        p = int(kr["person_id"])
+        pname, pemail = persons.get(p, ("", ""))
+        kconfig_entries.append((key_of.get(p) or identity(pname, pemail), pemail, _text(kr["symbol"])))
+
+    aggregated = aggregate_release_metrics(role_entries, kconfig_entries, employer_fn=employer)
+    total_commits = sum(int(r["commits"]) for r in seg.values())
+    ranked = rank_release_metrics(aggregated, metric=norm_metric, total_commits=total_commits)
+
     first_timers = None
     if rng["kind"] == "mainline":
         lo = rs.release_key(rng["range_base"]) if rng["range_base"] else None
         hi = rs.release_key(tag)
-        first_timers = [k for k in authors if k in first_of and first_of[k] <= hi and (lo is None or first_of[k] > lo)]
-    return _report(tag, "database", commits=sum(int(r["commits"]) for r in seg.values()),
-                   merges=sum(int(r["merges"]) for r in seg.values()),
-                   diffstat=(int(own["files_changed"]), int(own["lines_added"]), int(own["lines_removed"])) if rng["range_base"] else (None, 0, 0),
-                   authors=authors, roles=roles, names=names, employers=employers, first_timers=first_timers)
+        first_timers = [k for k in ranked["author_commits"] if k in first_of and first_of[k] <= hi and (lo is None or first_of[k] > lo)]
+
+    return _report(
+        tag,
+        "database",
+        commits=total_commits,
+        merges=sum(int(r["merges"]) for r in seg.values()),
+        diffstat=(int(own["files_changed"]), int(own["lines_added"]), int(own["lines_removed"])) if rng["range_base"] else (None, 0, 0),
+        ranked=ranked,
+        first_timers=first_timers,
+        compute_on_the_fly=False,
+    )
 
 
 def _check_release(tag: str) -> None:
@@ -528,27 +583,58 @@ def _check_release(tag: str) -> None:
         raise HTTPException(status_code=404, detail=f"Not a release of this repository: {tag}")
 
 
-def _stats_key(tag: str, *, latest: dict[str, Any] | None = None, cycle: dict[str, Any] | None = None) -> str:
+def _stats_key(
+    tag: str,
+    *,
+    latest: dict[str, Any] | None = None,
+    cycle: dict[str, Any] | None = None,
+    metric: str = DEFAULT_METRIC,
+    compute_on_the_fly: bool = False,
+) -> str:
+    norm_metric = normalize_metric(metric)
+    mode = "live" if compute_on_the_fly else "auto"
     if cycle is not None:
-        return f"{get_active_repo_name()}|stats|{REPORT_FORMAT}|cycle|{cycle['base_sha'] or '-'}|{cycle['head_sha']}|{cycle['rc_count']}"
+        return f"{get_active_repo_name()}|stats|{REPORT_FORMAT}|{norm_metric}|{mode}|cycle|{cycle['base_sha'] or '-'}|{cycle['head_sha']}|{cycle['rc_count']}"
     if tag == rs.LATEST_RELEASE:
         info = latest or rs.latest_info()
-        return f"{get_active_repo_name()}|stats|{REPORT_FORMAT}|latest|{info['prev_sha'] or '-'}|{info['sha']}|{info['rc_count']}"
-    return f"{get_active_repo_name()}|stats|{REPORT_FORMAT}|{rs.tag_commits()[tag]}"
+        return f"{get_active_repo_name()}|stats|{REPORT_FORMAT}|{norm_metric}|{mode}|latest|{info['prev_sha'] or '-'}|{info['sha']}|{info['rc_count']}"
+    return f"{get_active_repo_name()}|stats|{REPORT_FORMAT}|{norm_metric}|{mode}|{rs.tag_commits()[tag]}"
 
 
-def _own_release_stats(tag: str, wait: float) -> dict[str, Any]:
-    """Job state of a release's own stats: from the parser's tables when they cover it (answered at once),
-    else the Git job (202 while it builds, cached on disk per tag commit)."""
+def _own_release_stats(
+    tag: str,
+    wait: float,
+    *,
+    metric: str = DEFAULT_METRIC,
+    compute_on_the_fly: bool = False,
+) -> dict[str, Any]:
+    """Job state of a release's own stats: from the parser's tables when they cover it (unless
+    `compute_on_the_fly` is true), else the Git job (202 while it builds, cached on disk per tag/metric/mode)."""
+    norm_metric = normalize_metric(metric)
     if tag == rs.LATEST_RELEASE:
         info = rs.latest_info()
-        ck = _stats_key(tag, latest=info)
-        return _job(f"insights:{ck}", lambda p, _info=info: compute_release_stats(tag, p, latest=_info), ck, wait)
-    hit = db_release_stats(tag)
-    if hit is not None:
-        return {"state": "done", "result": hit}
-    ck = _stats_key(tag)
-    return _job(f"insights:{ck}", lambda p: compute_release_stats(tag, p), ck, wait)
+        ck = _stats_key(tag, latest=info, metric=norm_metric, compute_on_the_fly=compute_on_the_fly)
+        return _job(
+            f"insights:{ck}",
+            lambda p, _info=info, _m=norm_metric, _live=compute_on_the_fly: compute_release_stats(
+                tag, p, latest=_info, metric=_m, compute_on_the_fly=_live
+            ),
+            ck,
+            wait,
+        )
+    if not compute_on_the_fly:
+        hit = db_release_stats(tag, metric=norm_metric)
+        if hit is not None:
+            return {"state": "done", "result": hit}
+    ck = _stats_key(tag, metric=norm_metric, compute_on_the_fly=compute_on_the_fly)
+    return _job(
+        f"insights:{ck}",
+        lambda p, _m=norm_metric, _live=compute_on_the_fly: compute_release_stats(
+            tag, p, metric=_m, compute_on_the_fly=_live
+        ),
+        ck,
+        wait,
+    )
 
 
 def _with_result(state: dict[str, Any], **fields: Any) -> dict[str, Any]:
@@ -558,24 +644,48 @@ def _with_result(state: dict[str, Any], **fields: Any) -> dict[str, Any]:
     return {**state, "result": {**state["result"], **fields}}
 
 
-def release_stats(tag: str, wait: float = 0.0, *, cycle: bool = False) -> dict[str, Any]:
+def release_stats(
+    tag: str,
+    wait: float = 0.0,
+    *,
+    cycle: bool = False,
+    metric: str = DEFAULT_METRIC,
+    compute_on_the_fly: bool = False,
+) -> dict[str, Any]:
     """Job state of a release's stats; the result carries `cycle` (`release_service.release_cycle()`: the release a
     release candidate, or 'latest' past its first -rc, belongs to; else None).
 
     `cycle=True` on such a revision answers the stats of that release instead: the final release's own stats
     when it is tagged, else the prospective release `base..rc` (`prospective: true`, a Git job cached per range;
-    'latest' already spans `base..head`, so its own stats are relabelled). On any other revision it is ignored."""
+    'latest' already spans `base..head`, so its own stats are relabelled). On any other revision it is ignored.
+    `metric` selects ranking/totals (`commits`, `lines_changed`, `lines_added`, `lines_removed`, `kconfig_added`).
+    `compute_on_the_fly=True` bypasses precomputed DB rows and recomputes dynamically from Git."""
+    try:
+        norm_metric = normalize_metric(metric)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     _check_release(tag)
     info = rs.release_cycle(tag)
     if not cycle or info is None:
-        state = _own_release_stats(tag, wait)
+        state = _own_release_stats(tag, wait, metric=norm_metric, compute_on_the_fly=compute_on_the_fly)
     elif not info["prospective"]:
-        state = _own_release_stats(info["final"], wait)
+        state = _own_release_stats(info["final"], wait, metric=norm_metric, compute_on_the_fly=compute_on_the_fly)
     elif tag == rs.LATEST_RELEASE:
-        state = _with_result(_own_release_stats(tag, wait), release=info["release"], prospective=True)
+        state = _with_result(
+            _own_release_stats(tag, wait, metric=norm_metric, compute_on_the_fly=compute_on_the_fly),
+            release=info["release"],
+            prospective=True,
+        )
     else:
-        ck = _stats_key(tag, cycle=info)
-        state = _job(f"insights:{ck}", lambda p, _c=info: compute_release_stats(tag, p, cycle=_c), ck, wait)
+        ck = _stats_key(tag, cycle=info, metric=norm_metric, compute_on_the_fly=compute_on_the_fly)
+        state = _job(
+            f"insights:{ck}",
+            lambda p, _c=info, _m=norm_metric, _live=compute_on_the_fly: compute_release_stats(
+                tag, p, cycle=_c, metric=_m, compute_on_the_fly=_live
+            ),
+            ck,
+            wait,
+        )
     return _with_result(state, cycle=info)
 
 
@@ -596,8 +706,19 @@ def release_stats_series(tags: list[str]) -> list[dict[str, Any]]:
             release_stats(tag)
             out.append({"release": tag, "pending": True})
             continue
-        out.append({"release": tag, "commits": hit["commits"], "authors": hit["authors"],
-                    "first_time_authors": hit["first_time_authors"], "days": hit["days"]})
+        la = int(hit.get("lines_added") or 0)
+        lr = int(hit.get("lines_removed") or 0)
+        out.append({
+            "release": tag,
+            "commits": hit["commits"],
+            "authors": hit["authors"],
+            "first_time_authors": hit["first_time_authors"],
+            "days": hit["days"],
+            "lines_added": la,
+            "lines_removed": lr,
+            "lines_changed": la + lr,
+            "kconfig_added": int(hit.get("kconfig_added") or 0),
+        })
     return out
 
 

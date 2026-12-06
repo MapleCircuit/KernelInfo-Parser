@@ -20,8 +20,8 @@ multi-person trailer contributions, merge lineages, and commit-to-code tag bridg
   - 5.2. Complete Git DAG Ingestion (`ingest_git_dag`) [L211-L221]
   - 5.3. Content-Addressable Blob Deduplication Across Trees [L222-L231]
 - 6. Performance Invariants & Architectural Rules [L232-L299]
-- 7. Release Statistics & Release Order (`release_stats.py`, `release_order.py`) [L300-L332]
-- 8. Commit Relations (`commit_relations.py`) [L333-L356]
+- 7. Release Statistics & Release Order (`release_stats.py`, `release_order.py`) [L300-L329]
+- 8. Commit Relations (`commit_relations.py`) [L330-L353]
 <!-- toc:end -->
 
 ---
@@ -320,12 +320,9 @@ Git trees are enumerated via `git ls-tree -r {version}` into 20-byte SHA-1 diges
     `v3.1`, `v2.6.39`, `man-pages-6.4`), `cycle_rc_tags()`, `latest_rc_of()`, `cycle_base_of()`, `is_unreleased_rc()`, `resolve_merge_window_cycle()` (resolving final releases and any `-rc` of an unreleased mainline cycle to `{target, start_tag, end_tag, latest_rc, rc_tags, in_progress}`, while returning `None` for historical `-rc` and stable tags), and `release_ranges(tags)` — every release tag with its segment base
     (previous tag of its chain: the mainline of its family with release candidates, or its stable series) and
     its report range base (`previous_in()`), in one linear pass; every family has chains of its own.
+- **Extensible Release Metric Registry** (`release_metrics.py`): central declarative registry (`RELEASE_METRICS`, `METRIC_SPECS`, `ReleaseMetric`, `normalize_metric()`, `get_metric_spec()`, `metrics_metadata()`) supporting `commits` (default), `lines_changed` (`insertions + deletions`), `lines_added`, `lines_removed`, and `kconfig_added` (newly added `config`/`menuconfig` symbol definitions). Houses `resolve_employer()` (via `webapp/backend/data/email_domains.json`), `aggregate_release_metrics()`, and `rank_release_metrics()` so precomputed DB reads, on-the-fly Git computation, Webapp, AI REST API, and MCP produce identical rankings, tie-breaking, secondary breakdowns, and per-author/per-employer Kconfig deduplication.
 - **Release statistics** (`release_stats.py`): summarizes every release tag into `m_release_segment`,
-  `m_release_person`, `m_person_first_release` (`core/API.md` §4, §10): one `git log` per segment, merges
-  included (`%H`/`%P` with the message; `summarize_records()` counts a record with two or more parents as a
-  merge and skips it for commits and people), read with `iter_trailers()`, plus `git diff --shortstat` over
-  the report range; every commit of the segment also gets its `m_commit_release` row (`FORMAT = 3`; `next-YYYYMMDD` segments on chain 3);
-  incremental per tag. Release tags are `release_order.release_tag_names()` of the repository's commit-pointing
+  `m_release_person`, `m_person_first_release`, `m_release_kconfig_add`, and `m_release_employer` (`core/API.md` §4, §10): `extract_range_commit_stats()` runs one `git -c core.quotepath=false log --no-renames --numstat --root` pass (`%H`, `%P`, `%an`, `%ae`, `%at`, `%B`, merges included; `summarize_records()` counts records with two or more parents as merges and skips them for commits, people, and line churn), reads trailers with `iter_trailers()`, batches `extract_kconfig_additions()` (`git diff-tree --raw --root --stdin` + `git cat-file --batch` + `kconfig_definitions()`) to extract net newly added `config`/`menuconfig` symbols per commit and author, and runs `git diff --shortstat` over the report range; every commit of the segment also gets its `m_commit_release` row (`FORMAT = 4`; `next-YYYYMMDD` segments on chain 3); incremental per tag. Release tags are `release_order.release_tag_names()` of the repository's commit-pointing
   tags, so every project (the Linux kernel, the man-pages, any `<prefix>X.Y` scheme) is summarized.
   `main.processing_release_stats()` runs it at the start and end of every run, whatever the project; `python3
   main.py --release-stats` alone.

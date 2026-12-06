@@ -96,6 +96,7 @@ from api.routers.insights import (
     check_watched_changes,
     get_merge_window,
     get_release_cve_report,
+    get_release_stats,
     get_stable_backport_gaps,
     get_subsystem_health,
 )
@@ -239,6 +240,7 @@ __all__ = [
     "get_nodemap_source",
     "get_nodemap_struct",
     "get_release_cve_report",
+    "get_release_stats",
     "get_repo_status",
     "get_revision_diff",
     "get_stable_backport_gaps",

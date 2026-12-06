@@ -1,4 +1,253 @@
 {
+  "distributed_tasks": {
+    "binary": [],
+    "est_bytes": [
+      4,
+      4,
+      4,
+      130,
+      34,
+      130,
+      257,
+      66,
+      4,
+      257,
+      4,
+      2,
+      8,
+      18,
+      130,
+      8,
+      8,
+      8,
+      2,
+      512,
+      34,
+      8
+    ],
+    "has_auto_increment": true,
+    "large": [
+      19
+    ],
+    "not_null": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      20,
+      21
+    ],
+    "primary": [
+      0
+    ]
+  },
+  "distributed_worker_capabilities": {
+    "binary": [],
+    "est_bytes": [
+      130,
+      4,
+      130,
+      130,
+      8,
+      8,
+      130,
+      130,
+      1,
+      34,
+      514,
+      8
+    ],
+    "has_auto_increment": false,
+    "large": [],
+    "not_null": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11
+    ],
+    "primary": [
+      0,
+      1,
+      2,
+      3
+    ]
+  },
+  "distributed_worker_step_caps": {
+    "binary": [],
+    "est_bytes": [
+      130,
+      4,
+      130,
+      34,
+      257,
+      8
+    ],
+    "has_auto_increment": false,
+    "large": [],
+    "not_null": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "primary": [
+      0,
+      1,
+      2,
+      3
+    ]
+  },
+  "insights_stable_version_delta": {
+    "binary": [],
+    "est_bytes": [
+      66,
+      257,
+      66,
+      66,
+      66,
+      8,
+      8,
+      4,
+      4,
+      4,
+      4,
+      4,
+      4,
+      4,
+      4,
+      4,
+      8,
+      4
+    ],
+    "has_auto_increment": false,
+    "large": [],
+    "not_null": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17
+    ],
+    "primary": [
+      0,
+      1
+    ]
+  },
+  "insights_subsystem_author_delta": {
+    "binary": [],
+    "est_bytes": [
+      66,
+      257,
+      8,
+      66,
+      8,
+      257,
+      4,
+      8
+    ],
+    "has_auto_increment": false,
+    "large": [],
+    "not_null": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "primary": [
+      0,
+      1,
+      2
+    ]
+  },
+  "insights_subsystem_version_delta": {
+    "binary": [],
+    "est_bytes": [
+      66,
+      257,
+      66,
+      66,
+      8,
+      8,
+      66,
+      4,
+      4,
+      4,
+      4,
+      4,
+      4,
+      4,
+      4,
+      4,
+      4
+    ],
+    "has_auto_increment": false,
+    "large": [],
+    "not_null": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+    ],
+    "primary": [
+      0,
+      1
+    ]
+  },
   "m_arch_layout": {
     "binary": [
       1
@@ -1025,6 +1274,80 @@
       1
     ]
   },
+  "m_kapi_catalog": {
+    "binary": [
+      7
+    ],
+    "est_bytes": [
+      4,
+      34,
+      34,
+      2,
+      2,
+      4,
+      512,
+      2048,
+      8
+    ],
+    "has_auto_increment": false,
+    "large": [
+      6,
+      7
+    ],
+    "not_null": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      7,
+      8
+    ],
+    "primary": [
+      0,
+      1,
+      2
+    ]
+  },
+  "m_kapi_release_summary": {
+    "binary": [],
+    "est_bytes": [
+      4,
+      34,
+      2,
+      2,
+      4,
+      4,
+      4,
+      4,
+      4,
+      4,
+      2048,
+      8
+    ],
+    "has_auto_increment": false,
+    "large": [
+      10
+    ],
+    "not_null": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      11
+    ],
+    "primary": [
+      0,
+      1
+    ]
+  },
   "m_kbuild_symbol": {
     "binary": [],
     "est_bytes": [
@@ -1343,12 +1666,15 @@
       0
     ]
   },
-  "m_release_person": {
+  "m_release_employer": {
     "binary": [],
     "est_bytes": [
       4,
+      130,
       4,
-      1,
+      4,
+      4,
+      4,
       4
     ],
     "has_auto_increment": false,
@@ -1357,7 +1683,57 @@
       0,
       1,
       2,
-      3
+      3,
+      4,
+      5,
+      6
+    ],
+    "primary": [
+      0,
+      1
+    ]
+  },
+  "m_release_kconfig_add": {
+    "binary": [],
+    "est_bytes": [
+      4,
+      4,
+      130
+    ],
+    "has_auto_increment": false,
+    "large": [],
+    "not_null": [
+      0,
+      1,
+      2
+    ],
+    "primary": [
+      0,
+      1,
+      2
+    ]
+  },
+  "m_release_person": {
+    "binary": [],
+    "est_bytes": [
+      4,
+      4,
+      1,
+      4,
+      4,
+      4,
+      4
+    ],
+    "has_auto_increment": false,
+    "large": [],
+    "not_null": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
     ],
     "primary": [
       0,
@@ -1644,307 +2020,6 @@
     ],
     "primary": [
       0
-    ]
-  },
-  "m_kapi_catalog": {
-    "has_auto_increment": false,
-    "est_bytes": [
-      4,
-      34,
-      34,
-      2,
-      2,
-      4,
-      512,
-      2048,
-      8
-    ],
-    "binary": [
-      7
-    ],
-    "large": [
-      6,
-      7
-    ],
-    "not_null": [
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      7,
-      8
-    ]
-  },
-  "m_kapi_release_summary": {
-    "has_auto_increment": false,
-    "est_bytes": [
-      4,
-      34,
-      2,
-      2,
-      4,
-      4,
-      4,
-      4,
-      4,
-      4,
-      2048,
-      8
-    ],
-    "binary": [],
-    "large": [
-      10
-    ],
-    "not_null": [
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      8,
-      9,
-      11
-    ]
-  },
-  "insights_subsystem_version_delta": {
-    "has_auto_increment": false,
-    "est_bytes": [
-      66,
-      257,
-      66,
-      66,
-      8,
-      8,
-      66,
-      4,
-      4,
-      4,
-      4,
-      4,
-      4,
-      4,
-      4,
-      4,
-      4
-    ],
-    "binary": [],
-    "large": [],
-    "not_null": [
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      8,
-      9,
-      10,
-      11,
-      12,
-      13,
-      14,
-      15,
-      16
-    ]
-  },
-  "insights_subsystem_author_delta": {
-    "has_auto_increment": false,
-    "est_bytes": [
-      66,
-      257,
-      8,
-      66,
-      8,
-      257,
-      4,
-      8
-    ],
-    "binary": [],
-    "large": [],
-    "not_null": [
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7
-    ]
-  },
-  "insights_stable_version_delta": {
-    "has_auto_increment": false,
-    "est_bytes": [
-      66,
-      257,
-      66,
-      66,
-      66,
-      8,
-      8,
-      4,
-      4,
-      4,
-      4,
-      4,
-      4,
-      4,
-      4,
-      4,
-      8,
-      4
-    ],
-    "binary": [],
-    "large": [],
-    "not_null": [
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      8,
-      9,
-      10,
-      11,
-      12,
-      13,
-      14,
-      15,
-      16,
-      17
-    ]
-  },
-  "distributed_tasks": {
-    "binary": [],
-    "est_bytes": [
-      4,
-      4,
-      4,
-      130,
-      34,
-      130,
-      257,
-      66,
-      4,
-      257,
-      4,
-      2,
-      8,
-      18,
-      130,
-      8,
-      8,
-      8,
-      2,
-      512,
-      34,
-      8
-    ],
-    "has_auto_increment": true,
-    "large": [
-      19
-    ],
-    "not_null": [
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      8,
-      9,
-      10,
-      11,
-      12,
-      13,
-      14,
-      15,
-      16,
-      17,
-      18,
-      20,
-      21
-    ],
-    "primary": [
-      0
-    ]
-  },
-  "distributed_worker_capabilities": {
-    "binary": [],
-    "est_bytes": [
-      130,
-      4,
-      130,
-      130,
-      8,
-      8,
-      130,
-      130,
-      1,
-      34,
-      514,
-      8
-    ],
-    "has_auto_increment": false,
-    "large": [],
-    "not_null": [
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      8,
-      9,
-      10,
-      11
-    ],
-    "primary": [
-      0,
-      1,
-      2,
-      3
-    ]
-  },
-  "distributed_worker_step_caps": {
-    "binary": [],
-    "est_bytes": [
-      130,
-      4,
-      130,
-      34,
-      257,
-      8
-    ],
-    "has_auto_increment": false,
-    "large": [],
-    "not_null": [
-      0,
-      1,
-      2,
-      3,
-      4,
-      5
-    ],
-    "primary": [
-      0,
-      1,
-      2,
-      3
     ]
   }
 }

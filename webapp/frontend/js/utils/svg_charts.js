@@ -65,10 +65,10 @@ export function sparklineSvg(values, { width = 120, height = 26, title = "" } = 
     + `<polyline points="${pts.join(" ")}" fill="none" stroke="var(--accent-blue)" stroke-width="1.5"/><circle cx="${lx}" cy="${ly}" r="2" fill="var(--accent-blue)"/></svg>`;
 }
 
-/** Horizontal bars (HTML, `sv-bar` rows) of [{label, value, title?}]. */
+/** Horizontal bars (HTML, `sv-bar` rows) of [{label, value, valueHtml?, title?}]. */
 export function hbarsHtml(items, { max = null, format = (n) => String(n) } = {}) {
   const top = max ?? Math.max(1, ...items.map((i) => i.value));
-  return `<div class="sv-bars">${items.map((i) => `<div class="sv-bar" title="${esc(i.title || "")}"><span>${esc(i.label)}</span><div class="sv-bar-track"><div class="sv-bar-fill" style="width:${Math.max(0.5, (i.value / top) * 100).toFixed(1)}%"></div></div><span>${esc(format(i.value))}</span></div>`).join("")}</div>`;
+  return `<div class="sv-bars">${items.map((i) => `<div class="sv-bar" title="${esc(i.title || "")}"><span>${esc(i.label)}</span><div class="sv-bar-track"><div class="sv-bar-fill" style="width:${Math.max(0.5, (i.value / top) * 100).toFixed(1)}%"></div></div><span class="sv-bar-val">${i.valueHtml != null ? i.valueHtml : esc(format(i.value))}</span></div>`).join("")}</div>`;
 }
 
 /** KPI tiles. */

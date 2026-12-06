@@ -3,7 +3,7 @@
 ===============================================================================
 RELATIONAL DATABASE SCHEMA REFERENCE GUIDE FOR GIT DAG & CONTENT-ADDRESSABLE ARCH
 ===============================================================================
-This module defines the 78 core relational database tables used across the parser
+This module defines the 80 core relational database tables used across the parser
 pipeline (`Table_Array` / `TABLES`).
 
 COLUMN DEFINITIONS are neutral `(name, ColumnSpec)` pairs built with the constructors of `db_engine.spec`
@@ -85,7 +85,9 @@ SCHEMA ENTITY-RELATIONSHIP GRAPH:
    m_cve_release_state (segment_id, repo_id, tag_hash, cve_head, cve_layout, cve_format, rel_format, built_at, max_segment_id)  -- last CVE head per segment
    m_release_segment (segment_id, repo_id, tag, tag_hash, chain, base_tag, base_hash, commits, merges,
                       diff_base_tag, files_changed, lines_added, lines_removed, format)  -- release ranges
-     ├── m_release_person (segment_id, person_id, role_type, commits)     -- contributors per range
+     ├── m_release_person (segment_id, person_id, role_type, commits, lines_added, lines_removed, kconfig_added)  -- contributors per range
+     ├── m_release_kconfig_add (segment_id, person_id, symbol)         -- deduplicated newly added Kconfig symbols per range/author
+     ├── m_release_employer (segment_id, org, commits, authors, lines_added, lines_removed, kconfig_added)       -- employer totals per range
      ├── m_person_first_release (repo_id, person_id, segment_id)        -- first mainline release authored in
      ├── m_commit_release (repo_id, commit_hash, chain, segment_id)      -- first segment of each commit, per chain
      ├── m_release_pull (segment_id, pull_idx, merge_hash, p1_hash, p2_hash, merge_date, commits, subject, source_url, ref_name, sender, sec_id, sec_name, dirs_json, body, format)
@@ -1549,6 +1551,9 @@ m_release_person = Table(
         ("person_id", INT()),
         ("role_type", TINYINT(unsigned=True)),
         ("commits", INT(unsigned=True)),
+        ("lines_added", INT(unsigned=True, default=0)),
+        ("lines_removed", INT(unsigned=True, default=0)),
+        ("kconfig_added", INT(unsigned=True, default=0)),
     ),
     primary=("segment_id", "person_id", "role_type"),
     foreign=(("segment_id", "m_release_segment", "segment_id"), ("person_id", "m_maintainer_person", "person_id")),
@@ -2268,6 +2273,54 @@ distributed_worker_step_caps = Table(
 )
 
 # -----------------------------------------------------------------------------
+# 78. m_release_kconfig_add (table_id=78): Newly Added Kconfig Symbols per Release Segment & Author
+#     Distinct `config` / `menuconfig` symbols introduced by non-merge commits in `segment_id`
+#     attributed to each commit's author `person_id`. Stored per symbol so multi-segment releases
+#     and multi-alias/multi-author employer rollups deduplicate exact symbol names cleanly.
+# -----------------------------------------------------------------------------
+m_release_kconfig_add = Table(
+    table_id=78,
+    table_name="m_release_kconfig_add",
+    columns=(
+        ("segment_id", INT()),
+        ("person_id", INT()),
+        ("symbol", VARCHAR(128, bin_collation=True)),
+    ),
+    primary=("segment_id", "person_id", "symbol"),
+    foreign=(("segment_id", "m_release_segment", "segment_id"), ("person_id", "m_maintainer_person", "person_id")),
+    initial_insert=None,
+    no_duplicate=False,
+    te_cached=False,
+    idempotent_pk=True,
+    hashing_table=False,
+)
+
+# -----------------------------------------------------------------------------
+# 79. m_release_employer (table_id=79): Precomputed Employer Metrics per Release Segment
+#     Segment-level per-organization totals mapped from author email domains (`email_domains.json`).
+# -----------------------------------------------------------------------------
+m_release_employer = Table(
+    table_id=79,
+    table_name="m_release_employer",
+    columns=(
+        ("segment_id", INT()),
+        ("org", VARCHAR(128, bin_collation=True)),
+        ("commits", INT(unsigned=True, default=0)),
+        ("authors", INT(unsigned=True, default=0)),
+        ("lines_added", INT(unsigned=True, default=0)),
+        ("lines_removed", INT(unsigned=True, default=0)),
+        ("kconfig_added", INT(unsigned=True, default=0)),
+    ),
+    primary=("segment_id", "org"),
+    foreign=(("segment_id", "m_release_segment", "segment_id"),),
+    initial_insert=None,
+    no_duplicate=False,
+    te_cached=False,
+    idempotent_pk=True,
+    hashing_table=False,
+)
+
+# -----------------------------------------------------------------------------
 # Exported Table Array tuple
 # -----------------------------------------------------------------------------
 TABLES: tuple[Table, ...] = (
@@ -2349,19 +2402,21 @@ TABLES: tuple[Table, ...] = (
     distributed_tasks,                 # 75
     distributed_worker_capabilities,   # 76
     distributed_worker_step_caps,      # 77
+    m_release_kconfig_add,             # 78
+    m_release_employer,                # 79
 )
 
 Table_Array = TABLES
 
 
 def init_db_layout(gp=None) -> tuple[Table, ...]:
-    """Initialize and populate gp.Table_Array with all 78 schema tables.
+    """Initialize and populate gp.Table_Array with all 80 schema tables.
 
     Args:
         gp: Optional GreatProcessor instance to attach Table_Array to.
 
     Returns:
-        Immutable tuple of all 78 Table schema objects.
+        Immutable tuple of all 80 Table schema objects.
     """
     if gp is not None:
         gp.Table_Array = list(TABLES)

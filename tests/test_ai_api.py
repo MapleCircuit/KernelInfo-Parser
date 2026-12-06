@@ -1419,6 +1419,65 @@ class TestAiApiEndpoints(unittest.TestCase):
             self.assertEqual(r_mw_bad.status_code, 400)
             self.assertIn("unreleased cycle", r_mw_bad.json()["detail"])
 
+        # Release-stats REST API: metrics, on-the-fly flag, limit, secondary breakdowns, and validation
+        from parser.git_ast.release_metrics import metrics_metadata
+
+        for m_name in ("commits", "lines_changed", "lines_added", "lines_removed", "kconfig_added"):
+            rs_payload = {
+                "release": "v3.0",
+                "prev": None,
+                "source": "git",
+                "metric": m_name,
+                "metric_label": m_name,
+                "metric_short_label": m_name,
+                "metric_total": 10,
+                "available_metrics": metrics_metadata(),
+                "compute_on_the_fly": m_name == "kconfig_added",
+                "commits": 3,
+                "merges": 0,
+                "authors": 2,
+                "first_time_authors": 2,
+                "first_timers": [{"person": "Alice", "email": "a@x.org", "commits": 2}],
+                "files_changed": 2,
+                "lines_added": 7,
+                "lines_removed": 3,
+                "kconfig_added": 2,
+                "days": None,
+                "rc_count": 0,
+                "top": {
+                    "authors": [
+                        {"person": "Alice", "email": "a@x.org", "count": 8, "value": 8, "share": 0.8, "commits": 2, "lines_added": 5, "lines_removed": 3, "lines_changed": 8, "kconfig_added": 2},
+                        {"person": "Bob", "email": "b@x.org", "count": 2, "value": 2, "share": 0.2, "commits": 1, "lines_added": 2, "lines_removed": 0, "lines_changed": 2, "kconfig_added": 0},
+                    ],
+                    "reviewers": [], "testers": [], "reporters": [], "ackers": [], "signers": [],
+                },
+                "employers": [
+                    {"org": "(x.org)", "commits": 3, "authors": 2, "value": 10, "share": 1.0, "lines_added": 7, "lines_removed": 3, "lines_changed": 10, "kconfig_added": 2},
+                ],
+                "cycle": None,
+            }
+            with patch("webapp.backend.services.insights_service.release_stats", return_value={"state": "done", "result": rs_payload}) as m_rs:
+                r_rs = self.client.get(
+                    f"/api/v1/insights/release-stats?version=v3.0&metric={m_name}&compute_on_the_fly={'true' if m_name == 'kconfig_added' else 'false'}&limit=1",
+                    headers=self.auth,
+                )
+                self.assertEqual(r_rs.status_code, 200, r_rs.text)
+                m_rs.assert_called_once_with(
+                    "v3.0",
+                    wait=2.0,
+                    cycle=False,
+                    metric=m_name,
+                    compute_on_the_fly=(m_name == "kconfig_added"),
+                )
+                body_rs = r_rs.json()
+                self.assertEqual(body_rs["repo"], "linux")
+                self.assertEqual(body_rs["metric"], m_name)
+                self.assertEqual(len(body_rs["top"]["authors"]), 1)
+                self.assertEqual(body_rs["top"]["authors"][0]["lines_added"], 5)
+                self.assertEqual(len(body_rs["available_metrics"]), 5)
+        r_rs_bad = self.client.get("/api/v1/insights/release-stats?metric=bogus", headers=self.auth)
+        self.assertEqual(r_rs_bad.status_code, 422)
+
         # 3. Watch changes & branch tags
         r_watch = self.client.post(
             "/api/v1/watch/changes",

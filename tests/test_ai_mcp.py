@@ -1058,8 +1058,9 @@ class TestMcpTools(_McpFixture):
         tools = self.rpc("tools/list", {}).json()["result"]["tools"]
         by_name = {t["name"]: t for t in tools}
         # Token budget of the advertised catalog (83,769 B / 9,381 B before the slimming pass; the nested
-        # NodeMap tools `nest_` / `group_` / `inspect_nodemap_hierarchy` and `get_nodemap_hierarchy` add ~5.5 KB)
-        self.assertLess(size({"tools": tools}), 80_000)
+        # NodeMap tools `nest_` / `group_` / `inspect_nodemap_hierarchy` and `get_nodemap_hierarchy` add ~5.5 KB,
+        # and `get_release_stats` adds ~1.5 KB)
+        self.assertLess(size({"tools": tools}), 82_000)
         self.assertLess(size(by_name["preview_nodemap_canvas"]), 8_000)
         # `repo` is documented once in the server instructions, not on every tool
         self.assertEqual(by_name["get_file_slice"]["inputSchema"]["properties"]["repo"],
@@ -1291,6 +1292,48 @@ class TestMcpTools(_McpFixture):
             self.assertFalse(ok_final["in_progress"])
             self.assertEqual(ok_final["release"], "v3.1")
             self.assertEqual(ok_final["end_tag"], "v3.1")
+
+    def test_get_release_stats_mcp_parity_and_metrics(self) -> None:
+        from webapp.backend.services import insights_service as ins_svc, release_service as rs_svc
+
+        g = lambda *a: _rest_tests._git(self.linux_dir, *a)
+        (self.linux_dir / "arch/x86").mkdir(parents=True, exist_ok=True)
+        (self.linux_dir / "arch/x86/Kconfig").write_text("config MCP_FOO\n\tbool \"MCP foo\"\n", encoding="utf-8")
+        g("add", "arch/x86/Kconfig")
+        g("commit", "-q", "--author", "Alice Dev <alice@redhat.com>", "-m", "add mcp kconfig")
+        g("tag", "v3.1")
+        rs_svc.clear_caches()
+        self.addCleanup(rs_svc.clear_caches)
+
+        tools = {t["name"]: t["inputSchema"] for t in self.rpc("tools/list", {}).json()["result"]["tools"]}
+        rs_schema = tools["get_release_stats"]["properties"]
+        self.assertEqual(rs_schema["metric"]["enum"], ["commits", "lines_changed", "lines_added", "lines_removed", "kconfig_added"])
+        self.assertEqual(rs_schema["compute_on_the_fly"]["type"], "boolean")
+        self.assertEqual(rs_schema["verbose"]["type"], "boolean")
+
+        with patch.object(ins_svc, "_job", lambda name, fn, ck, wait: {"state": "done", "result": fn(lambda *a, **k: None)}):
+            for m in ("commits", "lines_changed", "lines_added", "lines_removed", "kconfig_added"):
+                rest_r = self.client.get(
+                    f"/api/v1/insights/release-stats?version=v3.1&metric={m}&compute_on_the_fly=true",
+                    headers=self.auth,
+                )
+                self.assertEqual(rest_r.status_code, 200, rest_r.text)
+                rest_body = rest_r.json()
+                mcp_verbose = self.assertToolOk(
+                    self.call("get_release_stats", {"version": "v3.1", "metric": m, "compute_on_the_fly": True, "verbose": True})
+                )
+                self.assertEqual(mcp_verbose, rest_body)
+
+                mcp_compact = self.assertToolOk(
+                    self.call("get_release_stats", {"version": "v3.1", "metric": m, "compute_on_the_fly": True})
+                )
+                self.assertEqual(mcp_compact["metric"], m)
+                self.assertTrue(mcp_compact["compute_on_the_fly"])
+                self.assertEqual(mcp_compact["top"]["authors"], rest_body["top"]["authors"])
+                self.assertEqual(mcp_compact["employers"], rest_body["employers"])
+                self.assertEqual(set(mcp_compact["available_metrics"][0].keys()), {"key", "label"})
+
+        self.assertToolError(self.call("get_release_stats", {"version": "v3.1", "metric": "invalid"}), 422)
 
 
 class TestMcpSecurity(unittest.TestCase):
