@@ -18,6 +18,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from core.config import DEFAULT_FILE_DIFF_MAX_KB
 from core.globalstuff import ASTT, is_safe_git_rev
 from db_engine.spec import Join
 from parser.kconfig_ast.kconfig_definitions import (
@@ -25,7 +26,7 @@ from parser.kconfig_ast.kconfig_definitions import (
     RAW_FIELDS,
     kconfig_field_changes,
 )
-from webapp.backend.config import get_repo_dir
+from webapp.backend.config import get_backend_diff_config, get_repo_dir
 from webapp.backend.database.helpers import (
     get_version_info,
     safe_decode,
@@ -41,7 +42,7 @@ logger = logging.getLogger(__name__)
 MAX_SYMBOL_DIFF_FILES = 50
 # Files whose definitions Level 2 compares (paths sort documentation and dotfiles first)
 SYMBOL_DIFF_SUFFIXES = (".c", ".h", ".S", ".rs")
-MAX_FILE_DIFF_BYTES = 512 * 1024
+MAX_FILE_DIFF_BYTES = DEFAULT_FILE_DIFF_MAX_KB * 1024
 # Any two files at any two revisions (code view "Diff with…"): only the changed lines travel (-U0),
 # the client rebuilds the full file from the side it already shows.
 MAX_BLOB_DIFF_BYTES = 8 * 1024 * 1024
@@ -546,8 +547,10 @@ class DiffService:
             raise HTTPException(status_code=500, detail="git diff failed")
 
         raw = out.stdout
-        truncated = len(raw) > MAX_FILE_DIFF_BYTES
-        text = raw[:MAX_FILE_DIFF_BYTES].decode("utf-8", errors="replace")
+        max_bytes = get_backend_diff_config()["file_diff_max_bytes"]
+        truncated = max_bytes > 0 and len(raw) > max_bytes
+        raw_slice = raw[:max_bytes] if max_bytes > 0 else raw
+        text = raw_slice.decode("utf-8", errors="replace")
         additions = deletions = 0
         for line in text.splitlines():
             if line.startswith("+") and not line.startswith("+++"):

@@ -13,8 +13,9 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from core.config import DEFAULT_COMMIT_DIFF_MAX_KB, DEFAULT_COMMIT_DIFF_MAX_LINES
 from db_engine.spec import Join, NotExists, ge, gt, hash_prefix, le, lt
-from webapp.backend.config import RepoScopedCache, get_repo_dir
+from webapp.backend.config import RepoScopedCache, get_backend_diff_config, get_repo_dir
 from webapp.backend.database.helpers import (
     get_active_network_id,
     get_version_info,
@@ -23,7 +24,7 @@ from webapp.backend.database.helpers import (
 )
 from webapp.backend.database.pool import get_reader
 from webapp.backend.security.git import is_safe_rev, safe_rev
-from webapp.backend.security.jail import resolve_and_verify_repo_path
+from webapp.backend.security.jail import is_safe_rel_path, resolve_and_verify_repo_path
 from webapp.backend.services.mailing_list_service import LORE_BASE_URL
 
 logger = logging.getLogger(__name__)
@@ -50,8 +51,8 @@ _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$")
 MAX_COMMIT_PAGE = 500
 # A deeper page than this is a scan, not navigation: MySQL still walks every skipped row
 MAX_COMMIT_OFFSET = 1_000_000
-MAX_COMMIT_DIFF_BYTES = 8 * 1024 * 1024
-MAX_COMMIT_DIFF_LINES = 6000
+MAX_COMMIT_DIFF_BYTES = DEFAULT_COMMIT_DIFF_MAX_KB * 1024
+MAX_COMMIT_DIFF_LINES = DEFAULT_COMMIT_DIFF_MAX_LINES
 MAX_DIFF_LINE_CHARS = 400
 # Cap on a commit file list resolved live from Git (a merge of a long branch touches thousands)
 MAX_COMMIT_FILE_ROWS = 5000
@@ -63,12 +64,12 @@ def _strip_diff_prefix(path: str, prefix: str) -> str:
     return path.removeprefix(prefix)
 
 
-def parse_unified_diff(text: str, max_lines: int = MAX_COMMIT_DIFF_LINES,
+def parse_unified_diff(text: str, max_lines: int | None = MAX_COMMIT_DIFF_LINES,
                        max_chars: int | None = MAX_DIFF_LINE_CHARS) -> list[dict[str, Any]]:
     """Parse `git diff` output into files -> hunks -> [kind, old_no, new_no, text] rows.
 
-    kind is "+", "-" or " ". Once `max_lines` rows have been stored, later rows are only counted
-    (additions/deletions stay exact) and the affected files are flagged `truncated`. Row text is
+    kind is "+", "-" or " ". Once `max_lines` rows have been stored (when positive), later rows are only
+    counted (additions/deletions stay exact) and the affected files are flagged `truncated`. Row text is
     clipped to `max_chars` characters (None keeps whole lines).
     """
     files: list[dict[str, Any]] = []
@@ -123,7 +124,7 @@ def parse_unified_diff(text: str, max_lines: int = MAX_COMMIT_DIFF_LINES,
         else:
             old_no += 1
             new_no += 1
-        if stored < max_lines:
+        if max_lines is None or max_lines <= 0 or stored < max_lines:
             hunk["lines"].append(row)
             stored += 1
         else:
@@ -1165,12 +1166,24 @@ class GitService:
             logger.warning("Live resolve error for commit %s: %s", c_hash, exc)
             return {"resolved": False, "linked_emails": [], "error": str(exc)}
 
-    def get_commit_diff(self, commit: str, context: int = 3) -> dict[str, Any]:
-        """Structured unified diff of one commit against its first parent (root commits diff against the empty tree)."""
+    def get_commit_diff(self, commit: str, context: int = 3, path: str | None = None) -> dict[str, Any]:
+        """Structured unified diff of one commit against its first parent (root commits diff against the empty tree).
+
+        When `path` is provided, scopes `git diff` to that validated repository-relative path.
+        """
         ref = (commit or "").strip().lower()
         if not _HEX_REF.fullmatch(ref):
             raise HTTPException(status_code=400, detail="A commit hash (4-40 hex digits) must be specified.")
+        norm_path: str | None = None
+        if path is not None and path.strip():
+            candidate = path.strip().strip("/")
+            if not candidate or not is_safe_rel_path(candidate):
+                raise HTTPException(status_code=400, detail="A valid relative file path must be specified.")
+            norm_path = candidate
         context = max(0, min(int(context), 20))
+        diff_cfg = get_backend_diff_config()
+        max_bytes = diff_cfg["commit_diff_max_bytes"]
+        max_lines = diff_cfg["commit_diff_max_lines"]
         try:
             out, _, rc = self.run_git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], timeout=10)
             if rc != 0:
@@ -1179,8 +1192,10 @@ class GitService:
             out, _, _ = self.run_git(["rev-list", "--parents", "-n1", sha], timeout=10)
             parents = out.split()[1:]
             base = parents[0] if parents else _EMPTY_TREE
-            # Stream stdout and stop reading at the byte cap: a tree-import commit can diff to hundreds of MB.
+            # Stream stdout and stop reading at the byte cap (when > 0): a tree-import commit can diff to hundreds of MB.
             diff_cmd = ["git", "-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "-M", f"-U{context}", base, sha]
+            if norm_path:
+                diff_cmd.extend(["--", f":(literal){norm_path}"])
             with subprocess.Popen(
                 diff_cmd,
                 cwd=str(get_repo_dir()),
@@ -1192,13 +1207,19 @@ class GitService:
                 timer.start()
                 try:
                     assert proc.stdout is not None
-                    raw = proc.stdout.read(MAX_COMMIT_DIFF_BYTES + 1)
-                    if timed_out.is_set():
-                        raise subprocess.TimeoutExpired(diff_cmd, 30.0)
-                    truncated = len(raw) > MAX_COMMIT_DIFF_BYTES
-                    if truncated:
-                        proc.kill()
-                        raw = raw[: raw.rfind(b"\n", 0, MAX_COMMIT_DIFF_BYTES) + 1]
+                    if max_bytes > 0:
+                        raw = proc.stdout.read(max_bytes + 1)
+                        if timed_out.is_set():
+                            raise subprocess.TimeoutExpired(diff_cmd, 30.0)
+                        truncated = len(raw) > max_bytes
+                        if truncated:
+                            proc.kill()
+                            raw = raw[: raw.rfind(b"\n", 0, max_bytes) + 1]
+                    else:
+                        raw = proc.stdout.read()
+                        if timed_out.is_set():
+                            raise subprocess.TimeoutExpired(diff_cmd, 30.0)
+                        truncated = False
                     rc = proc.wait(timeout=30)
                 except subprocess.TimeoutExpired:
                     proc.kill()
@@ -1216,7 +1237,7 @@ class GitService:
         if rc != 0 and not truncated:
             raise HTTPException(status_code=500, detail="git diff failed")
 
-        files = parse_unified_diff(raw.decode("utf-8", errors="replace"), MAX_COMMIT_DIFF_LINES)
+        files = parse_unified_diff(raw.decode("utf-8", errors="replace"), max_lines)
         return {
             "commit_hash": sha,
             "parent_hash": parents[0] if parents else None,

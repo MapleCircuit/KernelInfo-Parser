@@ -38,11 +38,11 @@ ES-Module IDE frontend.
 - 4. REST API Endpoint Catalog (`webapp/API_ENDPOINTS.md`) [L1106-L1111]
 - 5. Frontend Client Architecture & Module Specifications (`webapp/API_FRONTEND.md`) [L1112-L1117]
 - 6. Using the Services from Python [L1118-L1135]
-- 7. Configuration & Execution [L1136-L1228]
-  - 7.1. Configuration Precedence & Resolution [L1138-L1190]
-  - 7.2. Starting the Server [L1191-L1228]
-- 8. Error Handling, Status Codes & Resilience [L1229-L1265]
-  - 8.1. Client-Side Offline Storage & Fallbacks (`IndexedDB`) [L1247-L1265]
+- 7. Configuration & Execution [L1136-L1232]
+  - 7.1. Configuration Precedence & Resolution [L1138-L1194]
+  - 7.2. Starting the Server [L1195-L1232]
+- 8. Error Handling, Status Codes & Resilience [L1233-L1269]
+  - 8.1. Client-Side Offline Storage & Fallbacks (`IndexedDB`) [L1251-L1269]
 <!-- toc:end -->
 
 ---
@@ -1167,6 +1167,10 @@ Webapp keys of `config.json` beyond the bindings (`"webapp"` section):
   `m_blob_facts` lacks (call facts, §2.19, and Kernel API records, §4.9); `source_index.max_mb` (default
   `1024`): cap of each of their SQLite stores; `source_index.revisions` (default `8`): assembled revisions
   kept on disk (§2.19).
+- `diff.file_diff_max_kb` (default `8192`; env `KERNELINFO_FILE_DIFF_MAX_KB`), `diff.commit_diff_max_kb`
+  (default `16384`; env `KERNELINFO_COMMIT_DIFF_MAX_KB`), and `diff.commit_diff_max_lines` (default `20000`;
+  env `KERNELINFO_COMMIT_DIFF_MAX_LINES`), resolved via `get_backend_diff_config()` (`webapp/backend/config.py`):
+  caps on unified file and commit diff responses (`0` disables the corresponding cap).
 - `cve.repo_dir` (top-level `"cve"` section, default `"cvelistV5"`; a relative path is under the project
   root): local clone of the CVE list (`cvelistV5`) or of the kernel CNA's `vulns.git`, which the parser
   ingests for the CVE features (§4.11); the operator keeps it current. No clone there: the features are off.

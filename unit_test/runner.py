@@ -133,6 +133,7 @@ DEFAULT_MODULES = [
     "tests.test_database_ssh_screen",
     "tests.test_parser_cve_screens",
     "tests.test_logging_screen",
+    "tests.test_other_tui",
     "tests.test_systemd_tui",
     "tests.test_api_tui",
     "tests.test_git_manager_screen",

@@ -225,10 +225,15 @@ def get_commit_diff(
     context: Annotated[int, Query(ge=0, le=20)] = 3,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
+    path: Annotated[str | None, Query()] = None,
 ) -> dict[str, Any]:
     """Bounded structured diff of a commit against its first parent."""
     safe_rev(commit_hash, "commit")
-    res = _git_service.get_commit_diff(commit_hash, context=context)
+    res = (
+        _git_service.get_commit_diff(commit_hash, context=context, path=path)
+        if path is not None
+        else _git_service.get_commit_diff(commit_hash, context=context)
+    )
     files = res.get("files") or []
     page, total, truncated = paginate_items(
         files, limit, offset, already_truncated=bool(res.get("truncated"))

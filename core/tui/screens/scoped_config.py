@@ -13,6 +13,7 @@ from core.tui.screens.cve_ml import CVEMailingListScreen
 from core.tui.screens.database_ssh import DatabaseSSHScreen
 from core.tui.screens.diagnostics import DiagnosticsScreen
 from core.tui.screens.logging_cfg import LoggingScreen
+from core.tui.screens.other_cfg import OtherSettingsScreen
 from core.tui.screens.parser_dist import ParserDistributedScreen
 from core.tui.screens.repos import RepositoriesScreen
 from core.tui.screens.webapp_cfg import WebappSettingsScreen
@@ -49,6 +50,7 @@ class ScopedConfigMenuScreen(BaseScreen):
         ("3", "Database, SSH Tunnel & Auth", "Database credentials, socket, and SSH port forwarding"),
         ("4", "CVE Catalog & Mailing List", "CVE list clone directory, lore storage & ML daemon tunnel"),
         ("L", "Webapp Logging Configuration", "Webapp backend log files, request mode, error split & level"),
+        ("O", "Other", "Webapp diff truncation limits (file/commit diff KB and line caps)"),
         ("5", "Run Diagnostics", "Verify database, SSH, git, CVE, and mailing list configurations"),
         ("S", "Save Configuration", "Save changes strictly to config_webapp.json (parser-only keys pruned)"),
         ("B", "Back to Systemd Services", "Return to Systemd Services screen"),
@@ -145,10 +147,15 @@ class ScopedConfigMenuScreen(BaseScreen):
             editing_text = editing_text[: max_edit_len - 3] + "..."
         self.safe_addstr(1, 2, editing_text, get_color(PAIR_MUTED))
         self.safe_addstr(1, max(2, max_x - len(status_str) - 3), status_str, status_color)
+        hotkey_hint = (
+            "Use Arrow keys and [Enter] to navigate, or press hotkeys [1-5, L, O, S, B/Q]."
+            if self.service == "webapp"
+            else "Use Arrow keys and [Enter] to navigate, or press hotkeys [1-5, L, S, B/Q]."
+        )
         self.safe_addstr(
             2,
             2,
-            "Use Arrow keys and [Enter] to navigate, or press hotkeys [1-5, L, S, B/Q].",
+            hotkey_hint,
             curses.A_NORMAL,
         )
         scope_note = {
@@ -235,6 +242,7 @@ class ScopedConfigMenuScreen(BaseScreen):
                 "3": ParserDistributedScreen,
                 "4": CVEMailingListScreen,
                 "L": LoggingScreen,
+                "O": OtherSettingsScreen,
                 "5": DiagnosticsScreen,
             }
         elif self.service == "api":
@@ -252,6 +260,7 @@ class ScopedConfigMenuScreen(BaseScreen):
                 "3": DatabaseSSHScreen,
                 "4": CVEMailingListScreen,
                 "L": LoggingScreen,
+                "O": OtherSettingsScreen,
                 "5": DiagnosticsScreen,
             }
 

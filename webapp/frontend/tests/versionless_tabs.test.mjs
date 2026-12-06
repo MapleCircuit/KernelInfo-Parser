@@ -284,7 +284,9 @@ test("api commit endpoints route without version segment when version is empty",
   // With a version, routes keep the version path segment
   requests.length = 0;
   await api.getCommitDetail("v3.0", "deadbeef");
+  await api.getCommitDiff("v3.0", "deadbeef", 3, "/kernel/fork.c");
   assert.equal(requests[0].url, "/webapi/commits/v3.0/detail/deadbeef");
+  assert.equal(requests[1].url, "/webapi/commits/v3.0/diff/deadbeef?context=3&path=kernel%2Ffork.c");
 });
 
 test("TabsComponent omits .tab-version badge on versionless tabs", () => {

@@ -11,6 +11,7 @@ from core.tui.screens.diagnostics import DiagnosticsScreen
 from core.tui.screens.git_select import GitRepoSelectScreen
 from core.tui.screens.launch import RUN_SAVED, choose_launch_config, choose_servers, launch_pipeline, launch_servers
 from core.tui.screens.logging_cfg import LoggingScreen
+from core.tui.screens.other_cfg import OtherSettingsScreen
 from core.tui.screens.parser_dist import ParserDistributedScreen
 from core.tui.screens.repos import RepositoriesScreen
 from core.tui.screens.systemd_services import SystemdServicesScreen
@@ -38,6 +39,7 @@ class MainMenuScreen(BaseScreen):
         ("3", "Parser Engine & Distributed Node ID", "Memory limit, hugepages, worker_id, standalone/master/worker/daemon role"),
         ("4", "CVE Catalog & Mailing List", "CVE list clone directory, lore storage & ML daemon tunnel"),
         ("L", "Logging Configuration", "Parser, webapp & API log files, directories, levels & request filter"),
+        ("O", "Other", "Webapp diff truncation limits (file/commit diff KB and line caps)"),
         ("5", "Run Diagnostics (Test All)", "Verify all database, SSH, git, CVE, and daemon configurations"),
         ("6", "Git Repository Manager", "Linux, CVE & other repos: select, clone, add, remotes, fetch all"),
         ("7", "Parse & Pre-Parse Versions / Tags", "Select tags to parse now and configure Insights / API pre-parse rules"),
@@ -94,7 +96,7 @@ class MainMenuScreen(BaseScreen):
         self.safe_addstr(
             2,
             2,
-            "Use Arrow keys and [Enter] to navigate, or press hotkeys [0-9, L, S, R, P, W, Q].",
+            "Use Arrow keys and [Enter] to navigate, or press hotkeys [0-9, L, O, S, R, P, W, Q].",
             curses.A_NORMAL,
         )
 
@@ -184,6 +186,7 @@ class MainMenuScreen(BaseScreen):
             "3": ParserDistributedScreen,
             "4": CVEMailingListScreen,
             "L": LoggingScreen,
+            "O": OtherSettingsScreen,
             "5": DiagnosticsScreen,
             "6": GitRepoSelectScreen,
             "7": VersionParseScreen,

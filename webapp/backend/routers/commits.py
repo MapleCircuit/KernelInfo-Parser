@@ -63,14 +63,27 @@ def resolve_commit_mail(version_name: str, commit_id_or_hash: str) -> dict[str, 
 
 
 @router.get("/commits/diff/{commit_hash}", dependencies=[Depends(require_feature("commits"))])
-def get_commit_diff_unversioned(commit_hash: str, context: int = Query(3, ge=0, le=20)) -> dict[str, Any]:
+def get_commit_diff_unversioned(
+    commit_hash: str,
+    context: int = Query(3, ge=0, le=20),
+    path: str | None = Query(None),
+) -> dict[str, Any]:
     """Structured diff of one commit against its first parent (versionless)."""
+    if path is not None:
+        return git_service.get_commit_diff(commit_hash, context, path=path)
     return git_service.get_commit_diff(commit_hash, context)
 
 
 @router.get("/commits/{version_name}/diff/{commit_hash}", dependencies=[Depends(require_feature("commits"))])
-def get_commit_diff(version_name: str, commit_hash: str, context: int = Query(3, ge=0, le=20)) -> dict[str, Any]:
+def get_commit_diff(
+    version_name: str,
+    commit_hash: str,
+    context: int = Query(3, ge=0, le=20),
+    path: str | None = Query(None),
+) -> dict[str, Any]:
     """Structured diff of one commit against its first parent, with old/new line numbers per row."""
+    if path is not None:
+        return git_service.get_commit_diff(commit_hash, context, path=path)
     return git_service.get_commit_diff(commit_hash, context)
 
 

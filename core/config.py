@@ -37,6 +37,11 @@ LOGGING_TARGETS: tuple[str, ...] = ("parser", "webapp", "api")
 # Targets whose records include HTTP requests (request_mode applies)
 HTTP_LOGGING_TARGETS: tuple[str, ...] = ("webapp", "api")
 
+# Webapp diff truncation defaults (0 disables the respective cap)
+DEFAULT_FILE_DIFF_MAX_KB = 8192
+DEFAULT_COMMIT_DIFF_MAX_KB = 16384
+DEFAULT_COMMIT_DIFF_MAX_LINES = 20000
+
 DEFAULT_SSH_TUNNEL_CONFIG: dict[str, Any] = {
     "enabled": False,
     "host": "",
@@ -158,6 +163,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # ingested), into a SQLite store capped at max_mb (least recently used blobs dropped past it). Assembled
         # revisions are kept on disk (at most `revisions`), so a restart does not assemble them again.
         "source_index": {"workers": 2, "max_mb": 1024, "revisions": 8},
+        # Webapp diff truncation caps (0 disables the respective cap; configurable via TUI "Other" menu)
+        "diff": {
+            "file_diff_max_kb": DEFAULT_FILE_DIFF_MAX_KB,
+            "commit_diff_max_kb": DEFAULT_COMMIT_DIFF_MAX_KB,
+            "commit_diff_max_lines": DEFAULT_COMMIT_DIFF_MAX_LINES,
+        },
     },
     # Standalone authenticated AI & programmatic API service (api/API.md)
     "api": {
@@ -1100,6 +1111,46 @@ def get_db_config() -> dict[str, Any]:
 def get_webapp_config() -> dict[str, Any]:
     """Retrieve active webapp configuration section."""
     return get_config().get("webapp", copy.deepcopy(DEFAULT_CONFIG["webapp"]))
+
+
+def _coerce_non_neg_int(val: Any, default: int) -> int:
+    """Parse a non-negative integer, rejecting booleans, floats, and negatives."""
+    if val is None or isinstance(val, (bool, float)):
+        return default
+    if isinstance(val, int):
+        return val if val >= 0 else default
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped or not stripped.isdigit():
+            return default
+        parsed = int(stripped)
+        return parsed if parsed >= 0 else default
+    return default
+
+
+def get_webapp_diff_config() -> dict[str, int]:
+    """Resolve webapp diff size and line limits (`webapp.diff` + `KERNELINFO_*` env overrides)."""
+    wa = get_webapp_config()
+    diff_sec = wa.get("diff") if isinstance(wa, dict) and isinstance(wa.get("diff"), dict) else {}
+
+    def _pick(env_key: str, cfg_key: str, default: int) -> int:
+        env_val = _get_user_env(env_key)
+        if env_val is not None:
+            parsed = _coerce_non_neg_int(env_val, -1)
+            if parsed >= 0:
+                return parsed
+        return _coerce_non_neg_int(diff_sec.get(cfg_key), default)
+
+    file_kb = _pick("KERNELINFO_FILE_DIFF_MAX_KB", "file_diff_max_kb", DEFAULT_FILE_DIFF_MAX_KB)
+    commit_kb = _pick("KERNELINFO_COMMIT_DIFF_MAX_KB", "commit_diff_max_kb", DEFAULT_COMMIT_DIFF_MAX_KB)
+    commit_lines = _pick("KERNELINFO_COMMIT_DIFF_MAX_LINES", "commit_diff_max_lines", DEFAULT_COMMIT_DIFF_MAX_LINES)
+    return {
+        "file_diff_max_kb": file_kb,
+        "file_diff_max_bytes": file_kb * 1024,
+        "commit_diff_max_kb": commit_kb,
+        "commit_diff_max_bytes": commit_kb * 1024,
+        "commit_diff_max_lines": commit_lines,
+    }
 
 
 def get_api_config() -> dict[str, Any]:

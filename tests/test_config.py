@@ -1741,6 +1741,81 @@ class TestServiceConfigIsolation(unittest.TestCase):
         self.assertFalse(created_again)
         self.assertEqual(json.loads(path.read_text()), {"api": {"port": 1}})
 
+    def test_webapp_diff_config_defaults_overrides_and_validation(self) -> None:
+        from core.config import (
+            DEFAULT_COMMIT_DIFF_MAX_KB,
+            DEFAULT_COMMIT_DIFF_MAX_LINES,
+            DEFAULT_FILE_DIFF_MAX_KB,
+            get_webapp_diff_config,
+            prune_webapp_config,
+        )
+        from webapp.backend.config import get_backend_diff_config
+
+        with patch("core.config.find_config_path", return_value=None):
+            reset_config()
+            defaults = get_webapp_diff_config()
+            self.assertEqual(defaults, {
+                "file_diff_max_kb": DEFAULT_FILE_DIFF_MAX_KB,
+                "file_diff_max_bytes": DEFAULT_FILE_DIFF_MAX_KB * 1024,
+                "commit_diff_max_kb": DEFAULT_COMMIT_DIFF_MAX_KB,
+                "commit_diff_max_bytes": DEFAULT_COMMIT_DIFF_MAX_KB * 1024,
+                "commit_diff_max_lines": DEFAULT_COMMIT_DIFF_MAX_LINES,
+            })
+            self.assertEqual(get_backend_diff_config(), defaults)
+
+        cfg_path = self.root / "diff_cfg.json"
+        cfg_path.write_text(json.dumps({
+            "webapp": {
+                "diff": {
+                    "file_diff_max_kb": 1024,
+                    "commit_diff_max_kb": 0,
+                    "commit_diff_max_lines": 500,
+                }
+            }
+        }), encoding="utf-8")
+        init_config(cfg_path)
+        self.assertEqual(get_webapp_diff_config(), {
+            "file_diff_max_kb": 1024,
+            "file_diff_max_bytes": 1024 * 1024,
+            "commit_diff_max_kb": 0,
+            "commit_diff_max_bytes": 0,
+            "commit_diff_max_lines": 500,
+        })
+
+        # Env overrides (including 0 = unlimited)
+        with mock.patch.dict(os.environ, {
+            "KERNELINFO_FILE_DIFF_MAX_KB": "0",
+            "KERNELINFO_COMMIT_DIFF_MAX_KB": "2048",
+            "KERNELINFO_COMMIT_DIFF_MAX_LINES": "0",
+        }, clear=False):
+            self.assertEqual(get_webapp_diff_config(), {
+                "file_diff_max_kb": 0,
+                "file_diff_max_bytes": 0,
+                "commit_diff_max_kb": 2048,
+                "commit_diff_max_bytes": 2048 * 1024,
+                "commit_diff_max_lines": 0,
+            })
+
+        # Invalid/negative/boolean config values fall back to defaults
+        cfg_path.write_text(json.dumps({
+            "webapp": {
+                "diff": {
+                    "file_diff_max_kb": -5,
+                    "commit_diff_max_kb": True,
+                    "commit_diff_max_lines": "abc",
+                }
+            }
+        }), encoding="utf-8")
+        init_config(cfg_path)
+        self.assertEqual(get_webapp_diff_config()["file_diff_max_kb"], DEFAULT_FILE_DIFF_MAX_KB)
+        self.assertEqual(get_webapp_diff_config()["commit_diff_max_kb"], DEFAULT_COMMIT_DIFF_MAX_KB)
+        self.assertEqual(get_webapp_diff_config()["commit_diff_max_lines"], DEFAULT_COMMIT_DIFF_MAX_LINES)
+
+        # prune_webapp_config preserves webapp.diff
+        pruned = prune_webapp_config({"webapp": {"diff": {"file_diff_max_kb": 2048}}, "parser": {"mem_max": 32}})
+        self.assertNotIn("parser", pruned)
+        self.assertEqual(pruned["webapp"]["diff"]["file_diff_max_kb"], 2048)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1156,7 +1156,10 @@ export class NodeMapController {
     const client = this.clientFor(node);
     if (d.mode === "commit") {
       if (!d.commitHash) throw new Error("Set a commit in the inspector");
-      return diffPayload(d, await client.getCommitDiff(node.version || this.currentVersion, d.commitHash));
+      const res = d.path
+        ? await client.getCommitDiff(node.version || this.currentVersion, d.commitHash, 3, d.path)
+        : await client.getCommitDiff(node.version || this.currentVersion, d.commitHash);
+      return diffPayload(d, res);
     }
     if (!d.path || !d.versionA || !d.versionB) throw new Error("Set a file and both revisions in the inspector");
     return diffPayload(d, await client.getFileDiff(d.versionA, d.versionB, d.path, d.oldPath || ""));

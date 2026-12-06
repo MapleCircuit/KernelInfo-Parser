@@ -860,8 +860,8 @@ for Documentation `.rst` nodes and `blame: true` / `showBlame: true` for Blame H
 a header reference (`headMetaOf`) and inspector fields for its payload; all of them can be auto-fitted and scaled.
 - **Diff** (`data: {mode: "file" | "commit", versionA, versionB, path, oldPath, commitHash}`): a file between two
   revisions (`getFileDiff(versionA, versionB, path, oldPath)`, the unified diff text parsed by
-  `parseUnifiedDiff()`) or a commit (`getCommitDiff(version, commitHash)`, its files' hunks; only `path` when it
-  names one of them). `diffRows()` gives file headers (several files or a commit), `@@` hunk headers, added,
+  `parseUnifiedDiff()`) or a commit (`getCommitDiff(version, commitHash, 3, path)` when `path` is set, else
+  `getCommitDiff(version, commitHash)`, its files' hunks; only `path` when it names one of them). `diffRows()` gives file headers (several files or a commit), `@@` hunk headers, added,
   removed and context lines with old / new line numbers, binary and truncation notes; the body colors them with
   `--diff-add-fg` / `--diff-del-fg` (tinted rows), the header shows `path · vA..vB` or the short commit. Opens as a
   Compare tab (file) or a Commits tab (commit).

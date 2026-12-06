@@ -1817,3 +1817,28 @@ test("canvas-level paste listener: text/file import, focus guard, active-view gu
     localStorage.removeItem(M.CLIPBOARD_KEY);
   }
 });
+
+test("loadDiff passes node path to getCommitDiff only when set", async () => {
+  const calls = [];
+  const { c } = controller();
+  c.api = {
+    async getCommitDiff(version, commitHash, context = 3, path = "") {
+      calls.push({ version, commitHash, context, path });
+      return { commit_hash: commitHash, files: [{ path: path || "a.c", hunks: [] }], truncated: false };
+    },
+  };
+
+  const singleFileNode = M.createNode("diff", {
+    version: "v6.6",
+    data: { mode: "commit", commitHash: "deadbeef1234", path: "kernel/fork.c" },
+  });
+  await c.loadDiff(singleFileNode);
+  assert.deepEqual(calls[0], { version: "v6.6", commitHash: "deadbeef1234", context: 3, path: "kernel/fork.c" });
+
+  const fullCommitNode = M.createNode("diff", {
+    version: "v6.6",
+    data: { mode: "commit", commitHash: "deadbeef1234", path: "" },
+  });
+  await c.loadDiff(fullCommitNode);
+  assert.deepEqual(calls[1], { version: "v6.6", commitHash: "deadbeef1234", context: 3, path: "" });
+});

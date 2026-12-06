@@ -9,6 +9,7 @@ from core.tui.screens.git_manager import GitManagerScreen
 from core.tui.screens.git_select import GitRepoSelectScreen
 from core.tui.screens.logging_cfg import LoggingScreen
 from core.tui.screens.main_menu import MainMenuScreen
+from core.tui.screens.other_cfg import OtherSettingsScreen
 from core.tui.screens.parser_dist import ParserDistributedScreen
 from core.tui.screens.repos import RepoDetailScreen, RepositoriesScreen
 from core.tui.screens.scoped_config import ScopedConfigMenuScreen
@@ -25,6 +26,7 @@ __all__ = [
     "RepoDetailScreen",
     "ParserDistributedScreen",
     "LoggingScreen",
+    "OtherSettingsScreen",
     "CVEMailingListScreen",
     "DiagnosticsScreen",
     "GitManagerScreen",

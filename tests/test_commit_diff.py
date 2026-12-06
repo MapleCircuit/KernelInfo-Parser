@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import unittest
+from unittest.mock import patch
 
 from fastapi import HTTPException
 
@@ -72,6 +73,12 @@ class TestParseUnifiedDiff(unittest.TestCase):
         self.assertEqual(sum(len(h["lines"]) for f in files for h in f["hunks"]), 3)
         self.assertEqual((files[0]["additions"], files[2]["deletions"]), (2, 2))
 
+    def test_zero_or_none_max_lines_is_unlimited(self):
+        for cap in (0, None):
+            files = parse_unified_diff(SAMPLE, max_lines=cap)
+            self.assertFalse(any(f["truncated"] for f in files))
+            self.assertEqual(sum(len(h["lines"]) for f in files for h in f["hunks"]), 7)
+
     def test_line_clipping(self):
         long = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-" + "a" * 500 + "\n+b\n"
         self.assertEqual(len(parse_unified_diff(long)[0]["hunks"][0]["lines"][0][3]), 400)
@@ -103,6 +110,56 @@ class TestCommitDiffService(unittest.TestCase):
         with self.assertRaises(HTTPException) as missing:
             GitService().get_commit_diff("deadbeefdeadbeef")
         self.assertEqual(missing.exception.status_code, 404)
+
+    def test_commit_diff_path_filter_and_validation(self):
+        # Find a commit touching multiple files so path filtering is exercised
+        log = subprocess.run(
+            ["git", "-C", LINUX_REPO, "log", "-n", "1", "--format=%H", "v3.1", "--", "Makefile", "Kconfig"],
+            capture_output=True, text=True, check=False,
+        )
+        target_sha = log.stdout.strip() or self.sha
+        filtered = GitService().get_commit_diff(target_sha[:12], context=0, path="Makefile")
+        self.assertTrue(all(f["path"] == "Makefile" or f["old_path"] == "Makefile" for f in filtered["files"]))
+        for bad_path in ("../etc/passwd", "/"):
+            with self.assertRaises(HTTPException) as bad:
+                GitService().get_commit_diff(self.sha[:12], path=bad_path)
+            self.assertEqual(bad.exception.status_code, 400)
+
+    def test_configurable_commit_and_file_diff_limits(self):
+        with patch("webapp.backend.services.git_service.get_backend_diff_config", return_value={
+            "file_diff_max_kb": 0, "file_diff_max_bytes": 0,
+            "commit_diff_max_kb": 0, "commit_diff_max_bytes": 0,
+            "commit_diff_max_lines": 1,
+        }):
+            capped = GitService().get_commit_diff(self.sha[:12], context=0)
+            self.assertTrue(capped["truncated"])
+            self.assertEqual(len(capped["files"][0]["hunks"][0]["lines"]), 1)
+
+        with patch("webapp.backend.services.git_service.get_backend_diff_config", return_value={
+            "file_diff_max_kb": 0, "file_diff_max_bytes": 0,
+            "commit_diff_max_kb": 0, "commit_diff_max_bytes": 0,
+            "commit_diff_max_lines": 0,
+        }):
+            unlimited = GitService().get_commit_diff(self.sha[:12], context=0)
+            self.assertFalse(unlimited["truncated"])
+            self.assertEqual(len(unlimited["files"][0]["hunks"][0]["lines"]), 2)
+
+        with patch("webapp.backend.services.diff_service.get_backend_diff_config", return_value={
+            "file_diff_max_kb": 1, "file_diff_max_bytes": 10,
+            "commit_diff_max_kb": 0, "commit_diff_max_bytes": 0,
+            "commit_diff_max_lines": 0,
+        }):
+            tiny = DiffService().get_file_diff("v3.1-rc10", "v3.1", "Makefile")
+            self.assertTrue(tiny["truncated"])
+
+        with patch("webapp.backend.services.diff_service.get_backend_diff_config", return_value={
+            "file_diff_max_kb": 0, "file_diff_max_bytes": 0,
+            "commit_diff_max_kb": 0, "commit_diff_max_bytes": 0,
+            "commit_diff_max_lines": 0,
+        }):
+            full = DiffService().get_file_diff("v3.1-rc10", "v3.1", "Makefile")
+            self.assertFalse(full["truncated"])
+            self.assertIn("EXTRAVERSION", full["diff"])
 
 
 class TestBlobDiffService(unittest.TestCase):

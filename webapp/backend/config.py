@@ -24,6 +24,7 @@ from core.config import (
     get_repositories_config,
     get_repository,
     get_webapp_config,
+    get_webapp_diff_config,
     repo_feature_enabled,
     resolve_repo_features,
     resolve_repo_insights,
@@ -235,6 +236,11 @@ def get_backend_server_config() -> dict[str, Any]:
 def get_backend_logging_config() -> dict[str, Any]:
     """Retrieve verified web application logging configuration."""
     return get_logging_config("webapp")
+
+
+def get_backend_diff_config() -> dict[str, int]:
+    """Retrieve normalized file and commit diff limits (`webapp.diff`)."""
+    return get_webapp_diff_config()
 
 
 def get_backend_cache_config() -> dict[str, Any]:

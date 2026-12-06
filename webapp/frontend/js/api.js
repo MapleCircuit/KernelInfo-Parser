@@ -1237,8 +1237,12 @@ class ApiClient {
     return this.request(this._commitPath(ver, `detail/${encodeURIComponent(commitIdOrHash)}`), { priority: "high", timeoutMs: COMMITS_TIMEOUT_MS }, "commits", `commit_${ver ? this._vk(ver) : "any"}_${commitIdOrHash}`);
   }
 
-  async getCommitDiff(version, commitHash, context = 3) {
-    return this.request(`${this._commitPath(version, `diff/${encodeURIComponent(commitHash)}`)}?context=${context}`, { timeoutMs: COMMITS_TIMEOUT_MS }, "commits", `cdiff_${commitHash}_${context}`);
+  async getCommitDiff(version, commitHash, context = 3, path = "") {
+    const cleanPath = String(path || "").trim().replace(/^\/+/, "");
+    const params = new URLSearchParams({ context: String(context) });
+    if (cleanPath) params.set("path", cleanPath);
+    const cacheKey = cleanPath ? `cdiff_${commitHash}_${context}_${cleanPath}` : `cdiff_${commitHash}_${context}`;
+    return this.request(`${this._commitPath(version, `diff/${encodeURIComponent(commitHash)}`)}?${params.toString()}`, { timeoutMs: COMMITS_TIMEOUT_MS }, "commits", cacheKey);
   }
 
   async getCommitTimeline(version, limit = 100, direction = "past", cursorId = null) {
