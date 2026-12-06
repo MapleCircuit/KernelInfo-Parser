@@ -33,6 +33,12 @@ _INGEST_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _INGEST_LOCK = threading.Lock()
 
 
+def clear_cache() -> None:
+    """Clear cached ingestion status responses."""
+    with _INGEST_LOCK:
+        _INGEST_CACHE.clear()
+
+
 @sync_router.get("/sync")
 def get_sync(fresh: bool = False) -> dict[str, Any]:
     """Change tokens of the server: database instance, frontend build, parsed versions, Git refs and the

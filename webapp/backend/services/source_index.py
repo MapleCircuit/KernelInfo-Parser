@@ -777,6 +777,12 @@ _REVISIONS: OrderedDict[str, RevisionIndex] = OrderedDict()
 _LOCK = threading.Lock()
 
 
+def clear_cache() -> None:
+    """Clear in-memory assembled source indexes."""
+    with _LOCK:
+        _REVISIONS.clear()
+
+
 def _key(sha: str) -> str:
     return f"{get_active_repo_name()}|{FORMAT}|{FACTS_FORMAT}|{sha}"
 

@@ -814,3 +814,9 @@ def status() -> dict[str, Any]:
         "progress": (st or {}).get("progress"),
         **(relation_index.counts() if built else {}),
     }
+
+
+def clear_cache() -> None:
+    """Clear in-memory commit-prefix resolution and DB readiness caches."""
+    relation_index._resolved.clear()
+    _DB_READY.clear()

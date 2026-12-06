@@ -18,7 +18,7 @@ ES-Module IDE frontend.
   - 2.4. Sliding-Window Rate Limiting [L275-L286]
   - 2.5. Strict Read-Only Database & Parser-First Feature Invariant [L287-L329]
   - 2.6. Frontend & Service Architectural Invariants [L330-L382]
-- 2B. Backend Domain & Infrastructure Services [L383-L1076]
+- 2B. Backend Domain & Infrastructure Services [L383-L1090]
   - 2.7. Tri-Path Tree Resolution & Arch-Aware Definition Ranking (`webapp/backend/services/tree_resolver.py`) [L385-L467]
   - 2.8. 3-Level Semantic Cross-Version Diff Engine (`webapp/backend/services/diff_service.py`) [L468-L500]
   - 2.9. Git-Native Database Architecture & Commit Hash Formatting [L501-L530]
@@ -26,23 +26,23 @@ ES-Module IDE frontend.
   - 2.11. Client Synchronization & Build-Bound Assets (`webapp/backend/services/sync_service.py`, `webapp/frontend/js/sync.js`) [L599-L683]
   - 2.12. Startup Catalog Warm-Up (`webapp/backend/app.py:lifespan`, `webapp/backend/routers/versions.py`) [L684-L703]
   - 2.13. Catalog Caching & Compact Version Catalog (`webapp/backend/services/catalog_cache.py`, `webapp/backend/routers/versions.py`, `webapp/frontend/js/utils/version_catalog.js`) [L704-L739]
-  - 2.14. Disk Cache of Derived Data (`webapp/backend/services/disk_cache.py`) [L740-L768]
-  - 2.15. Background Jobs and 202 Responses (`webapp/backend/services/jobs.py`, `webapp/frontend/js/utils/job_poll.js`) [L769-L799]
-  - 2.16. Commit Relations (`webapp/backend/services/commit_relations.py`) [L800-L852]
-  - 2.17. Release Index (`webapp/backend/services/release_service.py`) [L853-L907]
-  - 2.18. Running Repository Scripts (`webapp/backend/services/checkpatch_service.py`) [L908-L925]
-  - 2.19. Source Index (`webapp/backend/services/source_index.py`, `parser/source_facts.py`) [L926-L981]
-  - 2.20. Linux man-pages (`webapp/backend/services/man_service.py`, `webapp/backend/routers/man.py`) [L982-L1029]
-  - 2.21. Local Scope Resolution (`webapp/backend/services/scope_service.py`) [L1030-L1076]
-- 3. Database Schema & Underlying Tables [L1077-L1091]
-- 4. REST API Endpoint Catalog (`webapp/API_ENDPOINTS.md`) [L1092-L1097]
-- 5. Frontend Client Architecture & Module Specifications (`webapp/API_FRONTEND.md`) [L1098-L1103]
-- 6. Using the Services from Python [L1104-L1121]
-- 7. Configuration & Execution [L1122-L1212]
-  - 7.1. Configuration Precedence & Resolution [L1124-L1174]
-  - 7.2. Starting the Server [L1175-L1212]
-- 8. Error Handling, Status Codes & Resilience [L1213-L1249]
-  - 8.1. Client-Side Offline Storage & Fallbacks (`IndexedDB`) [L1231-L1249]
+  - 2.14. Disk Cache of Derived Data (`webapp/backend/services/disk_cache.py`) [L740-L782]
+  - 2.15. Background Jobs and 202 Responses (`webapp/backend/services/jobs.py`, `webapp/frontend/js/utils/job_poll.js`) [L783-L813]
+  - 2.16. Commit Relations (`webapp/backend/services/commit_relations.py`) [L814-L866]
+  - 2.17. Release Index (`webapp/backend/services/release_service.py`) [L867-L921]
+  - 2.18. Running Repository Scripts (`webapp/backend/services/checkpatch_service.py`) [L922-L939]
+  - 2.19. Source Index (`webapp/backend/services/source_index.py`, `parser/source_facts.py`) [L940-L995]
+  - 2.20. Linux man-pages (`webapp/backend/services/man_service.py`, `webapp/backend/routers/man.py`) [L996-L1043]
+  - 2.21. Local Scope Resolution (`webapp/backend/services/scope_service.py`) [L1044-L1090]
+- 3. Database Schema & Underlying Tables [L1091-L1105]
+- 4. REST API Endpoint Catalog (`webapp/API_ENDPOINTS.md`) [L1106-L1111]
+- 5. Frontend Client Architecture & Module Specifications (`webapp/API_FRONTEND.md`) [L1112-L1117]
+- 6. Using the Services from Python [L1118-L1135]
+- 7. Configuration & Execution [L1136-L1228]
+  - 7.1. Configuration Precedence & Resolution [L1138-L1190]
+  - 7.2. Starting the Server [L1191-L1228]
+- 8. Error Handling, Status Codes & Resilience [L1229-L1265]
+  - 8.1. Client-Side Offline Storage & Fallbacks (`IndexedDB`) [L1247-L1265]
 <!-- toc:end -->
 
 ---
@@ -747,10 +747,24 @@ which the webapp never writes (§2.5), exactly as the Kconfig model cache always
   `os.replace`; never raises, returns success), `delete(key)`, `entries()`, `size_bytes()`;
   `fingerprint(*paths, salt=)` / `module_fingerprint(*repo_relative_files, salt=)` hash the source files that shape
   a result (once per process); `usage()` lists every namespace's size (status page, §5.37).
-- **Location**: `cache_engine.cache_root()` (`KERNELINFO_CACHE_DIR`, else config `cache.dir`, else
-  `~/.cache/kernelinfo`), one directory per namespace
-  (`kconfig-models`, `commit-relations`, …). Keys are hashed into file names (`<sha1>.json.gz`), except keys
+- **Location & Configuration**: `get_backend_cache_config()` (`webapp/backend/config.py`) resolves `cache_enabled()`
+  (`KERNELINFO_CACHE_ENABLED`, `webapp.cache.enabled`, `cache.enabled`, default `true`), `cache_root()`
+  (`KERNELINFO_CACHE_DIR`, `webapp.cache.dir`, `cache.dir`, else `~/.cache/kernelinfo`), and `webapp.cache.max_mb`
+  (default `1024`, §7.1). When `cache_enabled()` is `false`, `DiskCache` and `BinaryDiskCache` reads return `None` and
+  writes return `false` without creating directories or touching disk. Under `cache_root()`, each namespace gets one
+  directory (`kconfig-models`, `commit-relations`, …). Keys are hashed into file names (`<sha1>.json.gz`), except keys
   that already are a hex digest, so the Kconfig model files written before the helper existed are still found.
+- **Startup Code-Fingerprint Invalidation**: `compute_backend_code_fingerprint()` hashes the sorted relative paths and
+  contents (SHA-256) of all Python modules under `webapp/backend/`, bundled static data files under
+  `webapp/backend/data/`, and all transitively imported in-repo modules (`parser/`, `core/`, `db_engine/`,
+  `cache_engine/`), excluding `__pycache__/`, `.pyc`/`.pyo`, test directories, dotfiles, and runtime cache/log
+  directories. On startup (`webapp/backend/app.py` `lifespan()` and `api/app.py` `startup_resources()`),
+  `ensure_fresh_disk_cache()` serializes across workers via `fcntl.flock` on `<cache_root>/.code-fingerprint.lock` and
+  compares the current fingerprint against `<cache_root>/.code-fingerprint.json`. When they match, warm disk caches
+  remain intact; when missing, corrupt, or changed, `ensure_fresh_disk_cache()` closes/discards active `cache_engine`
+  spaces for `cache_root()`, purges all stale cache directories and files, clears in-memory caches
+  (`clear_in_memory_caches()`), atomically writes the new stamp (`os.replace`), and logs the refresh reason and short
+  fingerprint prefix at `INFO`.
 - **Eviction**: least recently used by file mtime (refreshed on every read) when a namespace exceeds its
   `max_bytes` or `max_entries`, and across namespaces when the total exceeds `webapp.cache.max_mb` (default
   1024, §7.1).
@@ -1135,14 +1149,16 @@ Environment variables synchronized via `core.config.sync_environ()` include:
 - `WEBAPP_HOST` (default `"0.0.0.0"`)
 - `WEBAPP_PORT` (default `8000`)
 - `WEBAPP_RELOAD` (default `true`)
-- `KERNELINFO_CACHE_DIR` (default `~/.cache/kernelinfo`; else config `cache.dir`): the disk cache of derived data and
-  the cache engine's storage (§2.14); config `cache.engine` (default `"ram"`, also `"sqlite"`, env
-  `KERNELINFO_CACHE_ENGINE`) selects the cache engine (`cache_engine/CACHE_API.md`)
+- `KERNELINFO_CACHE_DIR` (default `~/.cache/kernelinfo`; else `webapp.cache.dir` or config `cache.dir`): the disk
+  cache of derived data and the cache engine's storage (§2.14); `KERNELINFO_CACHE_ENABLED` (or
+  `webapp.cache.enabled` / `cache.enabled`, default `true`) toggles disk caching; config `cache.engine` (default
+  `"ram"`, also `"sqlite"`, env `KERNELINFO_CACHE_ENGINE`) selects the cache engine (`cache_engine/CACHE_API.md`)
 
 Webapp keys of `config.json` beyond the bindings (`"webapp"` section):
 - `pool_size` (default `10`, clamped to `>= 1` by `get_backend_server_config()`): database connection pool size.
 - `default_version` (default `"v3.0"`): fallback target kernel version.
-- `cache.max_mb` (default `1024`): global cap of the disk cache (§2.14).
+- `cache.enabled` (default `true`; env `KERNELINFO_CACHE_ENABLED`), `cache.dir` (custom disk-cache path), and
+  `cache.max_mb` (default `1024`): disk cache settings (§2.14).
 - `jobs.workers` (default `2`): background job worker threads per process (§2.15).
 - `prewarm_indexes` (default `false`): build the commit relation and Kbuild object indexes at startup (§2.12).
 - `tools.checkpatch.enabled` (default `false`), `tools.checkpatch.ref` (default `"latest-release"`, or a

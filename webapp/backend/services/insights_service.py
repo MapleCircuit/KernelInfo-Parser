@@ -74,6 +74,12 @@ def identity(name: str, email: str) -> str:
 _DOMAINS: dict[str, Any] | None = None
 
 
+def clear_cache() -> None:
+    """Reset cached email domain mappings so updated static data is reloaded."""
+    global _DOMAINS
+    _DOMAINS = None
+
+
 def employer(email: str) -> str:
     """Organization of an address from webapp/backend/data/email_domains.json (subdomains included)."""
     global _DOMAINS

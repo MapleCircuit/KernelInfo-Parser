@@ -89,6 +89,15 @@ _CATALOG: dict[str, Any] = {"built_at": None, "head": None, "rows": []}
 _LOCK = threading.Lock()
 
 
+def clear_cache() -> None:
+    """Clear in-memory CVE record, catalog, source, and prefetch caches."""
+    _PREFETCH_CACHE.clear()
+    with _LOCK:
+        _SOURCE.update(checked=0.0, row=None)
+        _MEM.update(built_at=None, head=None, records={})
+        _CATALOG.update(built_at=None, head=None, rows=[])
+
+
 # ------------------------------------------------------------------------------------- the ingested list
 
 def _text(value: Any) -> str:

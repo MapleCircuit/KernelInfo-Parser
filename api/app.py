@@ -29,7 +29,12 @@ def _db_engine():
 
 
 def startup_resources() -> None:
-    """Best-effort DB pool warm-up shared by the HTTP lifespan and `api/mcp_stdio.py`."""
+    """Validate shared disk caches and warm up DB pool for the HTTP lifespan and `api/mcp_stdio.py`."""
+    try:
+        from webapp.backend.services.disk_cache import ensure_fresh_disk_cache
+        ensure_fresh_disk_cache()
+    except Exception as exc:  # noqa: BLE001 - startup must not crash on cache housekeeping
+        logger.warning("Startup disk cache validation skipped: %s", exc)
     try:
         _db_engine().warm_up()
     except Exception as exc:  # noqa: BLE001 - best-effort startup pre-warm

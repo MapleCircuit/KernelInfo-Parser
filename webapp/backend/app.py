@@ -82,6 +82,11 @@ async def lifespan(app: FastAPI):
         getattr(h, "_kip_log_target", None) == "webapp" for h in logging.getLogger().handlers
     ):
         setup_webapp_logging()
+    try:
+        from webapp.backend.services.disk_cache import ensure_fresh_disk_cache
+        ensure_fresh_disk_cache()
+    except Exception as exc:  # noqa: BLE001 - startup must not crash on cache housekeeping
+        logger.warning("Startup disk cache validation skipped: %s", exc)
     # Pre-warm DB pool and establish SSH tunnel if configured
     try:
         _db_engine().warm_up()

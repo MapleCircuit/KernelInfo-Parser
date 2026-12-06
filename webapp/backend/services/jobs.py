@@ -261,6 +261,11 @@ class JobManager:
         with self._lock:
             self._done.pop(key, None)
 
+    def clear_done(self) -> None:
+        """Drop all cached finished job results without cancelling running jobs."""
+        with self._lock:
+            self._done.clear()
+
     def cancel_all(self) -> None:
         """Shutdown: cancel every queued and running job and stop the workers."""
         with self._lock:

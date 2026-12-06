@@ -46,6 +46,16 @@ _BLOB_CREDITS_CACHE: dict[int, list[int]] = RepoScopedCache(maxsize=64)
 _CREDITS_KEYS_CACHE: dict[str, tuple[set[str], set[str]]] = RepoScopedCache(maxsize=16)
 # Persona identity index (see MaintainerService._identity_index), keyed by registry signature
 _IDENTITY_CACHE: dict[str, Any] = RepoScopedCache(maxsize=4)
+
+
+def clear_cache() -> None:
+    """Clear all in-memory maintainer, section, credits, and identity caches."""
+    _MAINTAINER_CACHE.clear()
+    _FILE_SUBSYSTEMS_CACHE.clear()
+    _BLOB_SECTIONS_CACHE.clear()
+    _BLOB_CREDITS_CACHE.clear()
+    _CREDITS_KEYS_CACHE.clear()
+    _IDENTITY_CACHE.clear()
 # Files of one patch that match_maintainers() resolves; the rest are reported as skipped
 MAX_PATCH_FILES = 200
 

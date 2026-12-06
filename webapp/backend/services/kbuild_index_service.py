@@ -316,3 +316,11 @@ def build_treemap(version: str, arch: str, assignments: dict[str, str], path: st
     result = {"version": version, "arch": idx["arch"], "max_depth": max_depth, **ser(root)}
     _TREEMAP[ck] = result
     return {"state": "done", "result": result}
+
+
+def clear_cache() -> None:
+    """Clear in-memory Kbuild index and treemap caches."""
+    with _MEM_LOCK:
+        _MEM.clear()
+    if _TREEMAP is not None:
+        _TREEMAP.clear()

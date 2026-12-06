@@ -6,6 +6,7 @@ through core.config with strict precedence:
 """
 from __future__ import annotations
 
+import os
 import threading
 from contextvars import ContextVar
 from pathlib import Path
@@ -234,3 +235,46 @@ def get_backend_server_config() -> dict[str, Any]:
 def get_backend_logging_config() -> dict[str, Any]:
     """Retrieve verified web application logging configuration."""
     return get_logging_config("webapp")
+
+
+def get_backend_cache_config() -> dict[str, Any]:
+    """Retrieve normalized cache configuration for the webapp backend.
+
+    Respects `KERNELINFO_CACHE_ENABLED`, `webapp.cache.enabled`, `cache.enabled`,
+    `KERNELINFO_CACHE_DIR`, `webapp.cache.dir`, `cache.dir`, and `webapp.cache.max_mb`.
+    """
+    from core.config import _coerce_bool, _get_user_env, get_config
+
+    cfg = get_config() or {}
+    top_cache = cfg.get("cache") if isinstance(cfg.get("cache"), dict) else {}
+    wa_cache = (cfg.get("webapp") or {}).get("cache")
+    if not isinstance(wa_cache, dict):
+        wa_cache = {}
+
+    env_enabled = _get_user_env("KERNELINFO_CACHE_ENABLED")
+    if env_enabled is not None:
+        enabled = _coerce_bool(env_enabled, True)
+    elif "enabled" in wa_cache:
+        enabled = _coerce_bool(wa_cache.get("enabled"), True)
+    elif "enabled" in top_cache:
+        enabled = _coerce_bool(top_cache.get("enabled"), True)
+    else:
+        enabled = True
+
+    raw_dir = (
+        os.environ.get("KERNELINFO_CACHE_DIR")
+        or str(wa_cache.get("dir") or "").strip()
+        or str(top_cache.get("dir") or "").strip()
+    )
+    cache_dir = Path(raw_dir).expanduser() if raw_dir else None
+
+    try:
+        max_mb = max(1, int(wa_cache.get("max_mb", 1024)))
+    except (TypeError, ValueError):
+        max_mb = 1024
+
+    return {
+        "enabled": enabled,
+        "dir": cache_dir,
+        "max_mb": max_mb,
+    }

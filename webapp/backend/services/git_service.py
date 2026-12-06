@@ -36,6 +36,14 @@ _LAST_WRITER_CACHE: dict[tuple[str, int], Any] = RepoScopedCache(maxsize=4096)
 _FINISHED_CACHE: dict[int, bool] = RepoScopedCache(maxsize=4096)
 # sha -> first-parent modified file count for non-merge commits (0 for merges)
 _GIT_FILES_COUNT_CACHE: dict[str, int] = RepoScopedCache(maxsize=8192)
+
+
+def clear_cache() -> None:
+    """Clear all in-memory Git service caches."""
+    _LAST_WRITER_CACHE.clear()
+    _FINISHED_CACHE.clear()
+    _GIT_FILES_COUNT_CACHE.clear()
+    _cached_git_file_history.cache_clear()
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$")

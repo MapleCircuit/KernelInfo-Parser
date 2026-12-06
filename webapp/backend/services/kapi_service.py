@@ -86,6 +86,12 @@ _REV_LOCK = threading.Lock()
 _BUILD_LOCKS: dict[str, threading.Lock] = {}
 
 
+def clear_cache() -> None:
+    """Clear in-memory Kernel API revision records."""
+    with _REV_LOCK:
+        _REVISIONS.clear()
+
+
 def _load_records(sha: str, progress: Callable | None) -> list[tuple[str, dict[str, Any]]]:
     started = time.time()
     if progress:

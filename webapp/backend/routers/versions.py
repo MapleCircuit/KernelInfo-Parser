@@ -878,3 +878,13 @@ def versions_endpoint(request: Request, include_rc: bool = Query(True), compact:
             if delta is not None:
                 return respond(request, delta, cache_control="no-store", etag=False)
     return respond(request, catalog.compact_body)
+
+
+def clear_caches() -> None:
+    """Clear in-memory version/branch catalogs, history deltas, and branch-tag walks."""
+    _BRANCHES.clear()
+    _CATALOGS.clear()
+    with _BRANCH_TAGS_LOCK:
+        _BRANCH_TAGS_CACHE.clear()
+    with _HISTORY_LOCK:
+        _HISTORY.clear()
