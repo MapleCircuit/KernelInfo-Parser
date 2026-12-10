@@ -155,6 +155,32 @@ class TestTypeSerialization(unittest.TestCase):
         self.assertIsNotNone(restored.cover_letter)
         self.assertEqual(restored.cover_letter.mids[0], "20200913.cover@example.org")
 
+    def test_from_dict_handles_none_fields(self):
+        rec = SmsgRecord(num=1, tid=None, sid=None, ts=None, ds=None, bytes=None, lines=None, subj=None, from_hdr=None)
+        self.assertEqual((rec.num, rec.tid, rec.sid, rec.ts, rec.ds, rec.bytes, rec.lines), (1, 0, 0, 0, 0, 0, 0))
+        self.assertEqual((rec.subject, rec.author), ("", ""))
+
+        smsg = SmsgRecord.from_dict({
+            "num": 7, "tid": None, "sid": None, "ts": None, "ds": None,
+            "subject": None, "author": None, "references": None, "mids": None,
+            "bytes": None, "lines": None,
+        })
+        self.assertEqual((smsg.num, smsg.tid, smsg.sid, smsg.ts, smsg.ds, smsg.bytes, smsg.lines), (7, 0, 0, 0, 0, 0, 0))
+        self.assertEqual((smsg.subject, smsg.author, smsg.references, smsg.mids), ("", "", [], []))
+
+        feat = CommitFeatures.from_dict({
+            "sha": "a" * 40, "author_ts": None, "commit_ts": None, "commit_id": None,
+            "subject": None, "message": None, "trailer_mids": None, "patch_ids": None, "file_blobs": None,
+        })
+        self.assertEqual((feat.author_ts, feat.commit_ts, feat.commit_id, feat.subject, feat.message), (0, 0, 0, "", ""))
+
+        ctx = ResolvedCommitContext.from_dict({
+            "commit_sha": "b" * 40, "matched_tier": None, "patch_email": smsg.to_dict(),
+            "sibling_patches": None, "patch_version": None, "patch_idx": None, "patch_total": None, "commit_id": None,
+        })
+        self.assertEqual((ctx.matched_tier, ctx.patch_version, ctx.patch_idx, ctx.patch_total, ctx.commit_id), (0, 1, 0, 0, 0))
+        self.assertEqual(ResolvedCommitContext.from_dict({"commit_sha": "b" * 40, "patch_version": 0}).patch_version, 0)
+
 
 class TestPublicInboxLocalStore(unittest.TestCase):
     """Test SQLite operations over public-inbox v2 format."""

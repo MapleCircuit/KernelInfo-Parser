@@ -244,10 +244,21 @@ def resolve_mailing_list_range(
         logger.warning("No commits from the specified range exist in m_commit. Ingest git DAG first.")
         return None
 
-    started_te = False
-    if hasattr(G, "TE") and G.TE is not None and not getattr(G.TE, "tables", None):
-        G.TE.start([m_commit_email], G.DB)
-        started_te = True
+    from table_engine import TEDirectDB
+
+    prev_te = getattr(G, "TE", None)
+    te_closed = hasattr(prev_te, "db") and getattr(prev_te, "db", None) is None
+    te_inactive = (
+        prev_te is None
+        or not getattr(prev_te, "tables", None)
+        or m_commit_email.table_id not in prev_te.tables
+        or te_closed
+    )
+    local_te = None
+    if te_inactive:
+        local_te = TEDirectDB()
+        local_te.start([m_commit_email], G.DB)
+        G.TE = local_te
     try:
         staged = resolve_version_mailing_list_commits(
             target_commits,
@@ -260,8 +271,11 @@ def resolve_mailing_list_range(
         elif hasattr(G.TE, "commit"):
             G.TE.commit(m_commit_email.table_id)
     finally:
-        if started_te and hasattr(G.TE, "close"):
-            G.TE.close()
+        if local_te is not None:
+            try:
+                local_te.close()
+            finally:
+                G.TE = prev_te
     return staged
 
 

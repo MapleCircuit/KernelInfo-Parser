@@ -36,7 +36,7 @@ logging.basicConfig(
 logger = logging.getLogger("ml_server")
 
 
-DAEMON_VERSION = "1.4.9"
+DAEMON_VERSION = "1.4.10"
 
 # Seconds to keep retrying the listen bind while a killed predecessor releases the port.
 # Kept short so a daemon that loses the race exits instead of lingering and later

@@ -353,3 +353,83 @@ class TestCommitPrefixes(unittest.TestCase):
                 res = ci.ingest(db, repo, force=True)
                 self.assertEqual(res["state"], "missing")
             self.assertEqual(ids(db), ["CVE-2024-0001"])
+
+
+class TestSchemaMigration(unittest.TestCase):
+    """Startup schema migration adds missing m_cve.year / cve_year_idx / m_release_person columns and re-ingests."""
+
+    env = TestIngest.env
+
+    def test_ensure_declared_columns_and_indexes_for_legacy_cve_and_release_person(self) -> None:
+        from core.TableHandling import Table
+        from db_engine.spec import INT, MEDIUMBLOB, SMALLINT, TINYINT, VARCHAR
+        from pipeline.db_setup import ensure_declared_columns, ensure_declared_indexes
+
+        legacy_cve = Table(
+            table_id=50,
+            table_name="m_cve",
+            columns=(
+                ("cve_id", VARCHAR(24, bin_collation=True)),
+                ("kind", TINYINT(unsigned=True)),
+                ("published", INT(unsigned=True)),
+                ("updated", INT(unsigned=True)),
+                ("score", SMALLINT(unsigned=True)),
+                ("kev", TINYINT(unsigned=True)),
+                ("record_path", VARCHAR(255, bin_collation=True)),
+                ("title", VARCHAR(512, bin_collation=True)),
+                ("data", MEDIUMBLOB()),
+            ),
+            primary=("cve_id",),
+            indexes=(("cve_path_idx", ("record_path",)),),
+        )
+        legacy_release_person = Table(
+            table_id=53,
+            table_name="m_release_person",
+            columns=(
+                ("segment_id", INT()),
+                ("person_id", INT()),
+                ("role_type", TINYINT(unsigned=True)),
+                ("commits", INT(unsigned=True)),
+            ),
+            primary=("segment_id", "person_id", "role_type"),
+        )
+        db = SQLiteDB(":memory:", foreign_keys=False)
+        db.create_table([D.m_cve_source, legacy_cve, legacy_release_person])
+        db.insert_rows(
+            "m_cve",
+            ["cve_id", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
+            [("CVE-2024-0001", 1, 0, 0, 0, 0, "p", "t", b"")],
+        )
+
+        added_cols = ensure_declared_columns(db)
+        self.assertEqual(
+            added_cols,
+            ["m_cve.year", "m_release_person.lines_added", "m_release_person.lines_removed", "m_release_person.kconfig_added"],
+        )
+        self.assertTrue(db.column_exists("m_cve", "year"))
+        for col in ("lines_added", "lines_removed", "kconfig_added"):
+            self.assertTrue(db.column_exists("m_release_person", col))
+
+        added_idx = ensure_declared_indexes(db, (D.m_cve,))
+        self.assertEqual(added_idx, ["cve_year_idx"])
+        self.assertTrue(db.index_exists("cve_year_idx", D.m_cve))
+
+    def test_record_format_bump_triggers_full_reingest_from_format_3(self) -> None:
+        self.assertGreaterEqual(cr.RECORD_FORMAT, 4)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "-C", tmp, "init", "-q"], check=True, env=TestIngest.env)
+            d = repo / "cves" / "2024" / "0xxx"
+            d.mkdir(parents=True)
+            (d / "CVE-2024-0001.json").write_text(json.dumps(cna_record("CVE-2024-0001")))
+            head = TestIngest.commit(self, tmp)
+
+            db = cve_db()
+            db.insert_rows("m_cve_source", ["name", "layout", "head", "format", "records", "built_at"],
+                           [(repo.name, "cvelist", bytes.fromhex(head), 3, 1, 100)])
+            db.insert_rows("m_cve", ["cve_id", "year", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
+                           [("CVE-2024-0001", 0, 1, 0, 0, 0, 0, "p", "t", b"")])
+            res = ci.ingest(db, repo)
+            self.assertEqual(res["state"], "full")
+            self.assertEqual(db.select_one("m_cve", ["year"], {"cve_id": "CVE-2024-0001"})[0], 2024)
+            self.assertEqual(ci.source_state(db)["format"], cr.RECORD_FORMAT)

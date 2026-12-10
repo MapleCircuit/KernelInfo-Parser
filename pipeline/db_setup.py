@@ -13,7 +13,9 @@ from core.DBLayout import (
     m_commit_email,
     m_file_reference,
     m_db_instance,
+    m_cve,
     m_cve_release,
+    m_release_person,
 )
 from pipeline.state import logger
 
@@ -170,9 +172,38 @@ def drop_outdated_derived_tables(db: Any) -> list[str]:
     return dropped
 
 
+# Tables whose declared columns added after initial schema creation are ensured on existing databases at start
+ENSURED_COLUMN_TABLES: tuple[tuple[Any, tuple[str, ...]], ...] = (
+    (m_cve, ("year",)),
+    (m_release_person, ("lines_added", "lines_removed", "kconfig_added")),
+)
+
+
+def ensure_declared_columns(db: Any, tables: Any = ENSURED_COLUMN_TABLES) -> list[str]:
+    """Add the declared columns of `tables` that an existing database lacks; returns `'table.column'` names."""
+    added: list[str] = []
+    for table, cols in tables:
+        if not db.table_exists(table.table_name):
+            continue
+        try:
+            for col in db.ensure_columns(table, cols):
+                logger.info(f"Added column {table.table_name}.{col} (declared after the table was created).")
+                added.append(f"{table.table_name}.{col}")
+        except Exception as exc:  # noqa: BLE001 - keep startup resilient if a schema extension fails
+            logger.warning(f"Could not ensure columns {cols} on {table.table_name}: {exc}")
+    return added
+
+
 # Tables whose declared secondary indexes are added to existing databases at start (indexes declared
 # after the table was created; create_table() only applies them to new tables)
-ENSURED_INDEX_TABLES = (m_commit_email, m_maintainer_member, m_maintainer_section, m_credits_entry, m_file_reference)
+ENSURED_INDEX_TABLES = (
+    m_commit_email,
+    m_maintainer_member,
+    m_maintainer_section,
+    m_credits_entry,
+    m_file_reference,
+    m_cve,
+)
 
 
 def ensure_declared_indexes(db: Any, tables: Any = ENSURED_INDEX_TABLES) -> list[str]:

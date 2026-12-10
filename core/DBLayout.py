@@ -1455,7 +1455,7 @@ m_cve = Table(
     table_name="m_cve",
     columns=(
         ("cve_id", VARCHAR(24, bin_collation=True)),
-        ("year", SMALLINT(unsigned=True)),
+        ("year", SMALLINT(unsigned=True, default=0)),
         ("kind", TINYINT(unsigned=True)),
         ("published", INT(unsigned=True)),
         ("updated", INT(unsigned=True)),

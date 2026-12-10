@@ -377,6 +377,37 @@ class TestMailingListRange(unittest.TestCase):
         self.assertEqual(out, StepResult(step_tasks.STATUS_FAILED, "down"))
         self.assertEqual(res.call_args.args[1], "v3.0..v3.1")
 
+    def test_resolve_mailing_list_range_handles_closed_global_te(self) -> None:
+        from types import SimpleNamespace
+        from core.DBLayout import m_commit_email
+        from db_engine import SQLiteDB
+        from pipeline import mailing_list_steps as mls
+        from table_engine import TEDirectDB
+
+        db = SQLiteDB(":memory:", foreign_keys=False)
+        db.create_table([m_commit_email])
+        closed_te = TEDirectDB()
+        closed_te.tables = {m_commit_email.table_id: m_commit_email}
+        closed_te.db = None
+
+        fake_commit = SimpleNamespace(commit_hash="a" * 40)
+        saved_db, saved_te = mls.G.DB, mls.G.TE
+        mls.G.DB = lambda: db
+        mls.G.TE = closed_te
+        try:
+            with mock.patch.object(db, "close"), \
+                    mock.patch("parser.git_ast.GitCommitParser.parse_version_commits", return_value=[fake_commit]), \
+                    mock.patch.object(mls, "_lookup_commit_ids", return_value={"a" * 40: 10}), \
+                    mock.patch.object(mls, "resolve_version_mailing_list_commits", return_value=2) as res_fn:
+                staged = mls.resolve_mailing_list_range("/repo", "v3.0..v3.1", network_id=1)
+                self.assertEqual(staged, 2)
+                self.assertIs(mls.G.TE, closed_te)
+                staged2 = mls.resolve_mailing_list_range("/repo", "v3.1..v3.2", network_id=1)
+                self.assertEqual(staged2, 2)
+                self.assertEqual(res_fn.call_count, 2)
+        finally:
+            mls.G.DB, mls.G.TE = saved_db, saved_te
+
 
 class TestMainHelpers(unittest.TestCase):
     def test_skipped_repo_steps_follow_cli_flags(self) -> None:

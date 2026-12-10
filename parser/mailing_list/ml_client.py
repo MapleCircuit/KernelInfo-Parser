@@ -32,7 +32,7 @@ from parser.mailing_list.ml_types import (
 logger = logging.getLogger(__name__)
 
 
-DAEMON_VERSION = "1.4.9"
+DAEMON_VERSION = "1.4.10"
 
 # Total seconds to wait for a freshly launched remote daemon to report healthy
 DAEMON_START_TIMEOUT = 30.0
@@ -753,7 +753,10 @@ class MailingListClient:
         # If target is a Table schema instance (e.g. DBLayout.m_commit_email), stage into G.TE
         if hasattr(target, "table_name"):
             if hasattr(G, "TE") and G.TE is not None:
-                if hasattr(G.TE, "start") and not getattr(G.TE, "tables", None):
+                if hasattr(G.TE, "start") and (
+                    not getattr(G.TE, "tables", None)
+                    or (hasattr(G.TE, "db") and getattr(G.TE, "db", None) is None)
+                ):
                     G.TE.start([target], G.DB)
                 G.TE.set(table_id, row)
             return
@@ -773,7 +776,10 @@ class MailingListClient:
 
         # Fallback to G.TE
         if hasattr(G, "TE") and G.TE is not None:
-            if hasattr(G.TE, "start") and not getattr(G.TE, "tables", None):
+            if hasattr(G.TE, "start") and (
+                not getattr(G.TE, "tables", None)
+                or (hasattr(G.TE, "db") and getattr(G.TE, "db", None) is None)
+            ):
                 from core.DBLayout import m_commit_email
                 G.TE.start([m_commit_email], G.DB)
             G.TE.set(table_id, row)
@@ -798,7 +804,7 @@ class MailingListClient:
                     (
                         commit_id,
                         mid,
-                        ctx.patch_email.tid,
+                        int(ctx.patch_email.tid or 0),
                         int(MLRelationType.Patch),
                         int(ctx.matched_tier),
                         int(ctx.patch_version),
@@ -809,7 +815,7 @@ class MailingListClient:
                 staged_rows.append((
                     commit_id,
                     mid,
-                    ctx.patch_email.tid,
+                    int(ctx.patch_email.tid or 0),
                     int(MLRelationType.Patch),
                 ))
 
@@ -822,7 +828,7 @@ class MailingListClient:
                     (
                         commit_id,
                         c_mid,
-                        ctx.cover_letter.tid,
+                        int(ctx.cover_letter.tid or 0),
                         int(MLRelationType.CoverLetter),
                         int(ctx.matched_tier),
                         int(ctx.patch_version),
@@ -833,7 +839,7 @@ class MailingListClient:
                 staged_rows.append((
                     commit_id,
                     c_mid,
-                    ctx.cover_letter.tid,
+                    int(ctx.cover_letter.tid or 0),
                     int(MLRelationType.CoverLetter),
                 ))
 
@@ -846,7 +852,7 @@ class MailingListClient:
                     (
                         commit_id,
                         pr_mid,
-                        ctx.pull_request.tid,
+                        int(ctx.pull_request.tid or 0),
                         int(MLRelationType.PullRequest),
                         int(MLMatchTier.PullRequest),
                         1,
@@ -857,7 +863,7 @@ class MailingListClient:
                 staged_rows.append((
                     commit_id,
                     pr_mid,
-                    ctx.pull_request.tid,
+                    int(ctx.pull_request.tid or 0),
                     int(MLRelationType.PullRequest),
                 ))
 

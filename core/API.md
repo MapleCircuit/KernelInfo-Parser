@@ -31,18 +31,18 @@ agents.
   - 7.2. SSH Tunnel Manager (`SSHTunnelManager`) [L1312-L1381]
   - 7.3. Interactive Terminal User Interface (TUI) Configuration Subsystem (`core/tui/`) [L1382-L1432]
   - 7.4. Cross-Chunk Deduplication & Multiprocessing Fork Safety [L1433-L1547]
-- 8. Mailing List Commit Resolver Subsystem (`parser/mailing_list/`) [L1548-L1824]
+- 8. Mailing List Commit Resolver Subsystem (`parser/mailing_list/`) [L1548-L1825]
   - 8.1. High-Level Architecture [L1550-L1593]
-  - 8.2. Relational Schema Mapping (Table 43: `m_commit_email`) [L1594-L1619]
-  - 8.3. Public-Inbox Storage & Micro-Daemon (`ml_store.py` & `ml_server.py`) [L1620-L1824]
-- 9. CVE List Ingestion (`parser/cve/`) [L1825-L1883]
-- 10. Release Statistics (`parser/git_ast/release_stats.py`, `parser/git_ast/release_metrics.py`) [L1884-L1960]
-- 11. Distributed Multi-Computer Parsing (`core/distributed.py`) [L1961-L2110]
-  - 11.1. Operational Modes, DB Queue & Singleton Security [L1969-L2000]
-  - 11.2. Concurrency Guarantees & ID Block Leasing [L2001-L2045]
-  - 11.3. Surgical Range-Isolated Crash Recovery [L2046-L2093]
-  - 11.4. Independent Steps as Auxiliary Tasks (`pipeline/step_tasks.py`) [L2094-L2110]
-- 12. Backfills of Derived Tables (`core/backfills.py`) [L2111-L2158]
+  - 8.2. Relational Schema Mapping (Table 43: `m_commit_email`) [L1594-L1620]
+  - 8.3. Public-Inbox Storage & Micro-Daemon (`ml_store.py` & `ml_server.py`) [L1621-L1825]
+- 9. CVE List Ingestion (`parser/cve/`) [L1826-L1886]
+- 10. Release Statistics (`parser/git_ast/release_stats.py`, `parser/git_ast/release_metrics.py`) [L1887-L1963]
+- 11. Distributed Multi-Computer Parsing (`core/distributed.py`) [L1964-L2113]
+  - 11.1. Operational Modes, DB Queue & Singleton Security [L1972-L2003]
+  - 11.2. Concurrency Guarantees & ID Block Leasing [L2004-L2048]
+  - 11.3. Surgical Range-Isolated Crash Recovery [L2049-L2096]
+  - 11.4. Independent Steps as Auxiliary Tasks (`pipeline/step_tasks.py`) [L2097-L2113]
+- 12. Backfills of Derived Tables (`core/backfills.py`) [L2114-L2161]
 <!-- toc:end -->
 
 ---
@@ -1612,8 +1612,9 @@ Merge commit PR links propagated across all child commits (m_parents[0]..m_hash)
 - **Secondary indexes**: `commit_email_mid_idx (message_id)` and `commit_email_tid_idx (thread_id)` (the
   primary key starts with `commit_id`, so mail → commit lookups would scan the table). They are declared on
   the table in `core/DBLayout.py`; a database created before them gets them when the parser starts
-  (`main.ensure_declared_indexes()`, called after `ensure_db_views()`; `ENSURED_INDEX_TABLES`: also
-  `m_maintainer_member`, `m_maintainer_section`, `m_credits_entry` and `m_file_reference`). The webapp's
+  (`main.ensure_declared_columns()` runs first, then `main.ensure_declared_indexes()` after `ensure_db_views()`;
+  `ENSURED_COLUMN_TABLES`: `m_cve.year` and `m_release_person.{lines_added, lines_removed, kconfig_added}`;
+  `ENSURED_INDEX_TABLES`: also `m_maintainer_member`, `m_maintainer_section`, `m_credits_entry`, `m_file_reference`, and `m_cve`). The webapp's
   "merged as" lookup (`GET /api/mail/merged`) uses the table only when both exist, and otherwise falls back to
   `Link:` trailers.
 
@@ -1631,7 +1632,7 @@ Merge commit PR links propagated across all child commits (m_parents[0]..m_hash)
   - `all.git`: Persistent `git cat-file --batch` coprocess for RFC822 raw header verification.
 - **Micro-Daemon (`ml_server.py`)**:
   - Standalone multi-threaded HTTP query service (`ThreadingHTTPServer`) listening on localhost port 8192 on
-    the remote storage host (`DAEMON_VERSION = "1.4.8"`).
+    the remote storage host (`DAEMON_VERSION = "1.4.10"`).
   - Endpoints:
     - `GET /health`: Storage status, directory paths, daemon version, and Xapian availability.
     - `POST /resolve_commit`: Single commit resolution.
@@ -1857,7 +1858,9 @@ webapp only reads them (`webapp/API_ENDPOINTS.md` §4.11).
   table is emptied and the list ingested again (22,023 kernel records of cvelistV5 in ~24 s). Each ingestion
   is one transaction, so the webapp never reads half of one.
 - **Rows** (`record_row()`, `commit_rows()`): `m_cve` keeps the parsed record (zlib JSON, ~1 KB) with the
-  indexed `year` column (`cve_year()` from `CVE-YYYY-...`, `cve_year_idx`) and the
+  indexed `year` column (`cve_year()` from `CVE-YYYY-...`, `cve_year_idx`, added on pre-existing databases at
+  startup by `ensure_declared_columns()` + `ensure_declared_indexes()`, with `RECORD_FORMAT` bumped to `4` so
+  older format-3 catalogs re-ingest to populate `year`) and the
   columns the webapp filters on (kind, publication and update dates, CVSS × 10, KEV listing); `m_cve_commit`
   one row per (commit, role) the record names: the fixing commits (role 1, ~98k rows, abbreviated as the
   record gives them) and the introducing ones (role 2, ~26k rows, always full SHAs).

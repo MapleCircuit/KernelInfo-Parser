@@ -42,7 +42,17 @@ from db_engine import BaseDBEngine, close_engine_pools, gt, pooled_engine
 from pipeline.backfill_steps import run_automatic_backfills, run_requested_backfills
 from pipeline.cli import arg_handling
 from pipeline.daemon import run_daemon_loop
-from pipeline.db_setup import drop_familyless_blob_facts, drop_legacy_symbol_tables, drop_obsolete_kconfig_tables, drop_outdated_derived_tables, ensure_db_instance, ensure_db_views, ensure_declared_indexes, outdated_layout
+from pipeline.db_setup import (
+    drop_familyless_blob_facts,
+    drop_legacy_symbol_tables,
+    drop_obsolete_kconfig_tables,
+    drop_outdated_derived_tables,
+    ensure_db_instance,
+    ensure_db_views,
+    ensure_declared_columns,
+    ensure_declared_indexes,
+    outdated_layout,
+)
 from pipeline.external_steps import processing_cve_list, processing_cve_releases, processing_release_stats, processing_unified_preparse
 from pipeline.git_ingest import EMPTY_TREE, _forget_rolled_back_rows, _purge_partial_version, _resolve_legacy_state, refresh_person_identities
 from pipeline.git_network import feature_enabled, repo_project_slug, resolve_git_network_and_repo
@@ -686,6 +696,7 @@ def _run() -> None:
             if role not in (distributed.ROLE_WORKER, distributed.ROLE_DAEMON):
                 ensure_db_instance(db)
                 ensure_db_views(db)
+                ensure_declared_columns(db)
                 ensure_declared_indexes(db)
                 refresh_person_identities(db, "start", only_if_incomplete=True)
         if is_distributed:

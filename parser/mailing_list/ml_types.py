@@ -35,6 +35,16 @@ class MLMatchTier(IntEnum):
     PullRequest = 6     # Merge commit matched to [GIT PULL] announcement
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    """Coerce `val` to int, returning `default` for None, empty, or invalid values while preserving explicit 0."""
+    if val is None or val == "":
+        return default
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return default
+
+
 @dataclass
 class SmsgRecord:
     """Unpacked overview metadata from public-inbox over.sqlite3 ddd record."""
@@ -70,18 +80,20 @@ class SmsgRecord:
         from_hdr: str | None = None,
         blob: str | None = None,
     ):
-        self.num = num
-        self.tid = tid
-        self.sid = sid
-        self.ts = ts
-        self.ds = ds
-        self.subject = subj if subj is not None else subject
-        self.author = from_hdr if from_hdr is not None else author
+        self.num = _safe_int(num, 0)
+        self.tid = _safe_int(tid, 0)
+        self.sid = _safe_int(sid, 0)
+        self.ts = _safe_int(ts, 0)
+        self.ds = _safe_int(ds, 0)
+        raw_subj = subj if subj is not None else subject
+        self.subject = "" if raw_subj is None else str(raw_subj)
+        raw_auth = from_hdr if from_hdr is not None else author
+        self.author = "" if raw_auth is None else str(raw_auth)
         self.references = list(references or [])
         self.mids = list(mids or [])
         self.git_blob = blob if blob is not None else git_blob
-        self.bytes = bytes
-        self.lines = lines
+        self.bytes = _safe_int(bytes, 0)
+        self.lines = _safe_int(lines, 0)
 
     @property
     def subj(self) -> str:
@@ -126,18 +138,18 @@ class SmsgRecord:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SmsgRecord:
         return cls(
-            num=int(data.get("num", 0)),
-            tid=int(data.get("tid", 0)),
-            sid=int(data.get("sid", 0)),
-            ts=int(data.get("ts", 0)),
-            ds=int(data.get("ds", 0)),
-            subject=str(data.get("subject", "")),
-            author=str(data.get("author", "")),
-            references=list(data.get("references", [])),
-            mids=list(data.get("mids", [])),
+            num=_safe_int(data.get("num"), 0),
+            tid=_safe_int(data.get("tid"), 0),
+            sid=_safe_int(data.get("sid"), 0),
+            ts=_safe_int(data.get("ts"), 0),
+            ds=_safe_int(data.get("ds"), 0),
+            subject=str(data.get("subject") or ""),
+            author=str(data.get("author") or ""),
+            references=list(data.get("references") or []),
+            mids=list(data.get("mids") or []),
             git_blob=data.get("git_blob"),
-            bytes=int(data.get("bytes", 0)),
-            lines=int(data.get("lines", 0)),
+            bytes=_safe_int(data.get("bytes"), 0),
+            lines=_safe_int(data.get("lines"), 0),
         )
 
 
@@ -285,26 +297,22 @@ class CommitFeatures:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CommitFeatures:
-        raw_cid = data.get("commit_id", 0)
-        try:
-            cid = int(raw_cid)
-        except (ValueError, TypeError):
-            cid = 0
+        cid = _safe_int(data.get("commit_id"), 0)
         return cls(
-            sha=str(data.get("sha", "")),
-            author_name=str(data.get("author_name", "")),
-            author_email=str(data.get("author_email", "")),
-            author_ts=int(data.get("author_ts", 0)),
-            commit_ts=int(data.get("commit_ts", 0)),
-            subject=str(data.get("subject", "")),
-            message=str(data.get("message", "")),
-            trailer_mids=list(data.get("trailer_mids", [])),
-            patch_ids=list(data.get("patch_ids", [])),
-            file_blobs=[(b[0], b[1], b[2]) for b in data.get("file_blobs", [])],
+            sha=str(data.get("sha") or ""),
+            author_name=str(data.get("author_name") or ""),
+            author_email=str(data.get("author_email") or ""),
+            author_ts=_safe_int(data.get("author_ts"), 0),
+            commit_ts=_safe_int(data.get("commit_ts"), 0),
+            subject=str(data.get("subject") or ""),
+            message=str(data.get("message") or ""),
+            trailer_mids=list(data.get("trailer_mids") or []),
+            patch_ids=list(data.get("patch_ids") or []),
+            file_blobs=[(b[0], b[1], b[2]) for b in (data.get("file_blobs") or [])],
             is_merge=bool(data.get("is_merge", False)),
-            merge_branch=str(data.get("merge_branch", "")),
-            pull_from_name=str(data.get("pull_from_name", "")),
-            pull_from_email=str(data.get("pull_from_email", "")),
+            merge_branch=str(data.get("merge_branch") or ""),
+            pull_from_name=str(data.get("pull_from_name") or ""),
+            pull_from_email=str(data.get("pull_from_email") or ""),
             commit_id=cid,
         )
 
@@ -337,16 +345,17 @@ class ResolvedCommitContext:
         commit_id: int = 0,
         commit_hash: str | None = None,
     ):
-        self.commit_sha = commit_hash if commit_hash is not None else commit_sha
-        self.matched_tier = int(matched_tier)
+        raw_sha = commit_hash if commit_hash is not None else commit_sha
+        self.commit_sha = "" if raw_sha is None else str(raw_sha)
+        self.matched_tier = _safe_int(matched_tier, 0)
         self.patch_email = patch_email
         self.cover_letter = cover_letter
         self.pull_request = pull_request
         self.sibling_patches = list(sibling_patches or [])
-        self.patch_version = int(patch_version)
-        self.patch_idx = int(patch_idx)
-        self.patch_total = int(patch_total)
-        self.commit_id = commit_id
+        self.patch_version = _safe_int(patch_version, 1)
+        self.patch_idx = _safe_int(patch_idx, 0)
+        self.patch_total = _safe_int(patch_total, 0)
+        self.commit_id = _safe_int(commit_id, 0)
 
     @property
     def commit_hash(self) -> str:
@@ -371,21 +380,16 @@ class ResolvedCommitContext:
         patch_email = SmsgRecord.from_dict(data["patch_email"]) if data.get("patch_email") else None
         cover_letter = SmsgRecord.from_dict(data["cover_letter"]) if data.get("cover_letter") else None
         pull_request = SmsgRecord.from_dict(data["pull_request"]) if data.get("pull_request") else None
-        sibling_patches = [SmsgRecord.from_dict(s) for s in data.get("sibling_patches", [])]
-        raw_cid = data.get("commit_id", 0)
-        try:
-            cid = int(raw_cid)
-        except (ValueError, TypeError):
-            cid = 0
+        sibling_patches = [SmsgRecord.from_dict(s) for s in (data.get("sibling_patches") or []) if isinstance(s, dict)]
         return cls(
-            commit_sha=str(data.get("commit_sha", "")),
-            matched_tier=int(data.get("matched_tier", 0)),
+            commit_sha=str(data.get("commit_sha") or ""),
+            matched_tier=_safe_int(data.get("matched_tier"), 0),
             patch_email=patch_email,
             cover_letter=cover_letter,
             pull_request=pull_request,
             sibling_patches=sibling_patches,
-            patch_version=int(data.get("patch_version", 1)),
-            patch_idx=int(data.get("patch_idx", 0)),
-            patch_total=int(data.get("patch_total", 0)),
-            commit_id=cid,
+            patch_version=_safe_int(data.get("patch_version"), 1),
+            patch_idx=_safe_int(data.get("patch_idx"), 0),
+            patch_total=_safe_int(data.get("patch_total"), 0),
+            commit_id=_safe_int(data.get("commit_id"), 0),
         )

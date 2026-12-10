@@ -18,8 +18,8 @@ import re
 from functools import lru_cache
 from typing import Any, Iterable
 
-# Bumped whenever parse_record() changes what it keeps: the parser then ingests the whole list again
-RECORD_FORMAT = 3
+# Bumped whenever parse_record() or stored m_cve row fields change: the parser then ingests the whole list again
+RECORD_FORMAT = 4
 CVE_ID = re.compile(r"^CVE-\d{4}-\d{4,}$")
 
 
