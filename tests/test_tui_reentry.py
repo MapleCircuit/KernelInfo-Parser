@@ -334,6 +334,7 @@ class TestCVEMailingListReentry(_ReentryCase):
 
     TRUTHY: ClassVar[dict[str, Any]] = {
         "inp_cve_repo_dir": "/data/vulns",
+        "chk_cve_pull": False,
         "inp_ml_storage_dir": "/mnt/lore",
         "inp_ml_port": "9001",
         "chk_ml_auto_start": False,
@@ -346,6 +347,7 @@ class TestCVEMailingListReentry(_ReentryCase):
 
     FALSY: ClassVar[dict[str, Any]] = {
         "inp_cve_repo_dir": "",
+        "chk_cve_pull": True,
         "inp_ml_storage_dir": "",
         "inp_ml_port": "8192",
         "chk_ml_auto_start": True,
@@ -360,6 +362,7 @@ class TestCVEMailingListReentry(_ReentryCase):
         self.round_trip(dict(self.TRUTHY))
         data = json.loads(self.config_path.read_text(encoding="utf-8"))
         self.assertEqual(data["cve"]["repo_dir"], "/data/vulns")
+        self.assertIs(data["cve"]["pull"], False)
         ml = data["mailing_list"]
         self.assertEqual(ml["port"], 9001)
         self.assertIs(ml["auto_start_daemon"], False)
@@ -373,12 +376,17 @@ class TestCVEMailingListReentry(_ReentryCase):
         self.round_trip(dict(self.FALSY))
         data = json.loads(self.config_path.read_text(encoding="utf-8"))
         self.assertEqual(data["cve"]["repo_dir"], "")
+        self.assertIs(data["cve"]["pull"], True)
         self.assertEqual(data["mailing_list"]["ssh_tunnel"]["host"], "")
 
     def test_string_booleans_in_file_are_read_as_booleans(self) -> None:
-        self.write_config({"mailing_list": {"auto_start_daemon": "false", "ssh_tunnel": {"enabled": "off"}}})
+        self.write_config({
+            "cve": {"pull": "false"},
+            "mailing_list": {"auto_start_daemon": "false", "ssh_tunnel": {"enabled": "off"}},
+        })
         app = self.new_app()
         screen = self.open_screen(app)
+        self.assertFalse(screen.chk_cve_pull.is_checked())
         self.assertFalse(screen.chk_ml_auto_start.is_checked())
         self.assertFalse(screen.chk_ssh_enabled.is_checked())
 

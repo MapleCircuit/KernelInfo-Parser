@@ -8,9 +8,9 @@ export const SETUP_HTML = `<h2>CVE records are not configured</h2>
 <p>The CVE view reads CVE records from a local git clone, either the CVE Program's list (every CNA; the Linux kernel's records are picked out) or the kernel CNA's own repository:</p>
 <pre>git clone https://github.com/CVEProject/cvelistV5.git          # in the project root: found by default
 git clone https://git.kernel.org/pub/scm/linux/security/vulns.git /srv/vulns
-# config.json (a relative path is under the project root)
-"cve": { "repo_dir": "/srv/vulns" }</pre>
-<p>Keep the clone current yourself (for example <code>git -C cvelistV5 pull</code> from cron). The parser reads it into the database at the start of every run, only the records changed since its last run; <code>python3 main.py --cve</code> does just that.</p>`;
+# config.json (a relative path is under the project root; pull defaults to true)
+"cve": { "repo_dir": "/srv/vulns", "pull": true }</pre>
+<p>By default (<code>cve.pull: true</code>), the parser runs <code>git pull --ff-only</code> on the clone before ingesting at the start of every run, only reading the records changed since its last run (override with <code>"pull": false</code> or <code>--no-cve-pull</code>); <code>python3 main.py --cve</code> does just that.</p>`;
 
 export const NOT_INGESTED_HTML = `<h2>The CVE list has not been ingested yet</h2>
 <p>The clone is configured, but the database holds no CVE records. The parser ingests the list at the start of every run; to do only that:</p>

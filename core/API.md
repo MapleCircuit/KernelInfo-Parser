@@ -25,24 +25,24 @@ agents.
   - 5.4. Subsystem Verification & Regression Suite (`unit_test/test_table_handling.py`) [L912-L934]
   - 5.5. Test Runner CLI (`python3 main.py -u`, `unit_test/runner.py`) [L935-L958]
 - 6. End-to-End Inter-Module Execution Lifecycle [L959-L1106]
-- 7. Configuration & SSH Port Forwarding Subsystem (`core/config.py` & `core/ssh_tunnel.py`) [L1107-L1546]
-  - 7.1. Unified Configuration Hierarchy [L1109-L1244]
-  - 7.1.1. Repository Auto-Detection & Selection [L1245-L1310]
-  - 7.2. SSH Tunnel Manager (`SSHTunnelManager`) [L1311-L1380]
-  - 7.3. Interactive Terminal User Interface (TUI) Configuration Subsystem (`core/tui/`) [L1381-L1431]
-  - 7.4. Cross-Chunk Deduplication & Multiprocessing Fork Safety [L1432-L1546]
-- 8. Mailing List Commit Resolver Subsystem (`parser/mailing_list/`) [L1547-L1823]
-  - 8.1. High-Level Architecture [L1549-L1592]
-  - 8.2. Relational Schema Mapping (Table 43: `m_commit_email`) [L1593-L1618]
-  - 8.3. Public-Inbox Storage & Micro-Daemon (`ml_store.py` & `ml_server.py`) [L1619-L1823]
-- 9. CVE List Ingestion (`parser/cve/`) [L1824-L1880]
-- 10. Release Statistics (`parser/git_ast/release_stats.py`, `parser/git_ast/release_metrics.py`) [L1881-L1957]
-- 11. Distributed Multi-Computer Parsing (`core/distributed.py`) [L1958-L2107]
-  - 11.1. Operational Modes, DB Queue & Singleton Security [L1966-L1997]
-  - 11.2. Concurrency Guarantees & ID Block Leasing [L1998-L2042]
-  - 11.3. Surgical Range-Isolated Crash Recovery [L2043-L2090]
-  - 11.4. Independent Steps as Auxiliary Tasks (`pipeline/step_tasks.py`) [L2091-L2107]
-- 12. Backfills of Derived Tables (`core/backfills.py`) [L2108-L2155]
+- 7. Configuration & SSH Port Forwarding Subsystem (`core/config.py` & `core/ssh_tunnel.py`) [L1107-L1547]
+  - 7.1. Unified Configuration Hierarchy [L1109-L1245]
+  - 7.1.1. Repository Auto-Detection & Selection [L1246-L1311]
+  - 7.2. SSH Tunnel Manager (`SSHTunnelManager`) [L1312-L1381]
+  - 7.3. Interactive Terminal User Interface (TUI) Configuration Subsystem (`core/tui/`) [L1382-L1432]
+  - 7.4. Cross-Chunk Deduplication & Multiprocessing Fork Safety [L1433-L1547]
+- 8. Mailing List Commit Resolver Subsystem (`parser/mailing_list/`) [L1548-L1824]
+  - 8.1. High-Level Architecture [L1550-L1593]
+  - 8.2. Relational Schema Mapping (Table 43: `m_commit_email`) [L1594-L1619]
+  - 8.3. Public-Inbox Storage & Micro-Daemon (`ml_store.py` & `ml_server.py`) [L1620-L1824]
+- 9. CVE List Ingestion (`parser/cve/`) [L1825-L1882]
+- 10. Release Statistics (`parser/git_ast/release_stats.py`, `parser/git_ast/release_metrics.py`) [L1883-L1959]
+- 11. Distributed Multi-Computer Parsing (`core/distributed.py`) [L1960-L2109]
+  - 11.1. Operational Modes, DB Queue & Singleton Security [L1968-L1999]
+  - 11.2. Concurrency Guarantees & ID Block Leasing [L2000-L2044]
+  - 11.3. Surgical Range-Isolated Crash Recovery [L2045-L2092]
+  - 11.4. Independent Steps as Auxiliary Tasks (`pipeline/step_tasks.py`) [L2093-L2109]
+- 12. Backfills of Derived Tables (`core/backfills.py`) [L2110-L2157]
 <!-- toc:end -->
 
 ---
@@ -1180,7 +1180,8 @@ Main Process (STEP 6.1+: Post-Processing Subsystems) TableEngine (G.TE)         
   - `"cve"`: `repo_dir` (default `"cvelistV5"`, relative to the project root): a local clone of the CVE
     Program's list (`cvelistV5`) or of the kernel CNA's `vulns.git`, ingested into `m_cve` / `m_cve_commit`
     (§9) and read from there by the webapp's CVE features (`webapp/API_ENDPOINTS.md` §4.11); not a source tree (never
-    parsed as one, not under `workspace.repos_dir`).
+    parsed as one, not under `workspace.repos_dir`). `pull` (default `true`): run `git pull --ff-only` on the clone
+    before ingesting (override with `"pull": false` or `--no-cve-pull`); `task_interval` (default `86400` seconds).
   - `"ssh_tunnel"`: Backward compatibility alias mirroring `database.ssh_tunnel` for legacy configurations.
   - `"workspace"`: `repos_dir` (default `"repos"`, relative to the project root) holding the Git repositories
     to parse, and `auto_detect_repos` (default `true`).
@@ -1409,7 +1410,7 @@ Main Process (STEP 6.1+: Post-Processing Subsystems) TableEngine (G.TE)         
   - `RepositoriesScreen`, `RepoDetailScreen`, `RepoFeaturesScreen`, & `RepoInsightsScreen` (`core/tui/screens/repos.py`): Scans `workspace.repos_dir`, manages repository entries, allows interactive multi-select branch checklists, customizes start refs, and manages tag view regex rules (`DEFAULT_TAG_VIEWS`). `RepositoriesScreen` remembers the highlighted repository (`view_state["repositories"]`); `RepoDetailScreen` remembers, per repository path (`view_state["repo_detail:<path>"]`), the focused list and the highlighted branch and tag-rule rows when saving, and restores them on the next visit. The rows between the buttons and the status bar show the full text of the highlighted tag rule (`Rule [<view>]: <regex>`, wrapped). A saved `project` or `default_branch` (an empty string included) is shown as saved; the repository name and `master` only fill a missing key. The last remaining tag rule cannot be deleted, because an empty `tag_views` list means `DEFAULT_TAG_VIEWS` to every reader. `F` or the `Features…` button opens `RepoFeaturesScreen`, which lists every entry in `PROJECT_FEATURE_DEFS` with its effective state, project default (`DEFAULT_KERNEL_FEATURES` / `DEFAULT_MANPAGES_FEATURES`), override marker, and wrapped description; `Space`/`Enter` toggles a feature, `R` resets all overrides to defaults, `S`/Apply passes pruned non-default overrides (`prune_default_feature_overrides()`) back to `RepoDetailScreen` (omitting `"features"` on the repository dict when empty), and `Esc`/`Cancel` confirms before discarding unsaved draft overrides. `I` or the `Insights…` button opens `RepoInsightsScreen`, which lists every entry in `PROJECT_INSIGHTS_DEFS` with its current value, project default (`default_project_insights()`), and override marker; `Space`/`E` edits the highlighted setting (toggling booleans or prompting via `ModalTextInputDialog` with validation), `A` runs `detect_repository_insights()` to populate optimal settings autodetected from the repository's Git tags, `MAINTAINERS` file, and first-parent merge history, `R` resets all overrides to defaults, `Enter`/`D` applies pruned overrides (`prune_default_insights_overrides()`, omitting `"insights"` when empty), and `Esc` confirms before discarding unsaved draft edits. `Esc` / `Cancel` in `RepoDetailScreen` with unsaved edits asks for confirmation before discarding.
   - `DatabaseSSHScreen` (`core/tui/screens/database_ssh.py`): Configures database connection parameters (`host`, `port`, `user`, `password`, `database`, `unix_socket`) and SSH tunnel port forwarding credentials. When `sqlite` is selected as `Engine`, `Host`, `Port`, `User`, `Password`, and `Unix Socket` are hidden from the form and focus order (and DB `Port` validation / mismatch checks are skipped), `Database` moves up under `Engine`, and an inline muted hint next to `Database` indicates that the field holds the path to the SQLite DB file. The forward destination fields are labelled `DB Host @SSH` / `DB Port @SSH` (`ssh_tunnel.remote_host` / `remote_port`: the address the SSH server connects to, `127.0.0.1` when MariaDB runs on the SSH host). With the tunnel enabled and the database `Port` different from the SSH `Local Port` (a `0` local port included), saving shows a "Port Mismatch" confirmation (`Save Anyway` / `Cancel`); `Cancel` keeps the screen open with nothing committed. Saving first validates the port inputs (`Port`, `SSH Port`, `DB Port @SSH`: 1-65535; `Local Port`: 0-65535) and reports invalid ones in an "Invalid Value" dialog without committing; `ssh_tunnel.enabled` is read with `core.config._coerce_bool`. `Esc` with unsaved edits asks before discarding.
   - `ParserDistributedScreen` (`core/tui/screens/parser_dist.py`): Configures TableEngine, memory limits, hugepages, local cache (`cache.engine` via `available_cache_engines()` / `get_cache_engine()` alias normalisation, and `cache.dir`), and distributed worker identification (`worker_id`, `role` across `standalone`/`master`/`worker`/`daemon`, `delegate_stable`). The distributed fields are stored under `parser.distributed`; a key present there (an empty `worker_id` included) is shown as saved, and the flat `parser.<key>` value seeds the form only when the key is absent; with neither, the form shows the parser defaults (empty `worker_id`, i.e. `<role>:<hostname>:<pid>`, and `delegate_stable` on). `Memory Mode` offers `normal`, `low` and `very_low` (`normalize_memory_mode()` in `core/config.py` maps the aliases `compact` and `very-low` to `very_low` and any other value to `normal`, at config load and in `main.py`). When the terminal has room right of the form (≥ 87 columns), a side panel shows help for the focused field from `HELP_TOPICS` (Table Engine, Memory Mode, Max TE Table, Cache Engine, Cache Directory, Distributed; an overview for other fields); `F1`, or `?` outside a text field, shows the same topic in a dialog.
-  - `CVEMailingListScreen` (`core/tui/screens/cve_ml.py`): Configures local CVE catalog clone paths and public-inbox mailing list storage and daemon tunnels.
+  - `CVEMailingListScreen` (`core/tui/screens/cve_ml.py`): Configures local CVE catalog clone paths (`cve.repo_dir`), automatic pre-ingest pull (`cve.pull`, default `true`), and public-inbox mailing list storage and daemon tunnels.
   - `LoggingScreen` (`core/tui/screens/logging_cfg.py`): Configures `logging.parser` (`enabled`, `dir`, `file`, `error_dir`, `error_file`, `level` via `VALID_LOG_LEVELS`) and `logging.webapp` (`enabled`, `request_mode` via `VALID_WEBAPP_REQUEST_MODES`, `dir`, `file`, `error_dir`, `error_file`, `level`). and `logging.api` (the webapp fields, AI API service). Respects `app.config_scope`: `"daemon"` edits only `logging.parser`, `"webapp"` only `logging.webapp`, `"api"` only `logging.api`; `"full"` edits all three, one section at a time chosen by the `Section` selector on row 2 (parser / webapp / api; switching sections is not an edit), so the form fits 24-row terminals, and saves every section together. Normalizes levels and request modes on save via `normalize_log_level()` and `normalize_webapp_request_mode()`. Displays contextual `HELP_TOPICS` in a side panel when terminal width >= 87 columns, or in a modal dialog on `F1` / `?` (outside text inputs). `Esc` / `Cancel` confirms before discarding unsaved edits.
   - `WebappSettingsScreen` (`core/tui/screens/webapp_cfg.py`): Configures `webapp.host`, `webapp.port` (`1..65535`), `webapp.reload`, `cache.engine` (`available_cache_engines()`), `cache.dir`, `webapp.cache.max_mb`, `webapp.jobs.workers`, `webapp.prewarm_indexes`, `webapp.tools.checkpatch.enabled`, `webapp.tools.checkpatch.ref`, `webapp.tools.sandbox`, and `webapp.source_index.{workers,max_mb,revisions}` with contextual `HELP_TOPICS` and input validation, and calls `sync_webapp_repositories()` on save to ensure `webapp.default_version`, `webapp.pool_size`, and any scalar `repo_dir`/`lore_archive_db`/`cve_dir` entries remain synchronized with `webapp.repositories` and top-level `repositories`, `cve.repo_dir`, and `mailing_list.storage_dir`.
   - `OtherSettingsScreen` (`core/tui/screens/other_cfg.py`): Configures `webapp.diff` (`file_diff_max_kb` default `8192`, `commit_diff_max_kb` default `16384`, `commit_diff_max_lines` default `20000`; `0` = unlimited) with whole-number `>= 0` validation and contextual `HELP_TOPICS`. Accessible via `[O] Other` on `MainMenuScreen` and `ScopedConfigMenuScreen` (`"webapp"` scope).
@@ -1828,8 +1829,9 @@ local clone of the CVE list (config `cve.repo_dir`, §7.1; kept current by the o
 webapp only reads them (`webapp/API_ENDPOINTS.md` §4.11).
 - **When**: at the start of every standalone parser run (`main.processing_cve_list()`, after the repository is
   selected), unless `--no-cve`; in distributed mode the master and the daemon publish it as a `repo_cve` task that a
-  worker holding the clone runs (§11.4); `python3 main.py --cve` does only this and exits (with `--cve-pull` to run
-  `git pull --ff-only` first, and `--cve-interval <seconds>` to repeat incremental refreshes on an interval);
+  worker holding the clone runs (§11.4); `python3 main.py --cve` does only this and exits (running `git pull --ff-only`
+  first by default via `cve.pull = true`, disable with `--no-cve-pull` or `cve.pull = false`, and `--cve-interval
+  <seconds>` to repeat incremental refreshes on an interval);
   `--cve-full` ingests the whole list and re-evaluates all release-CVE verdicts again. `processing_cve_releases()`
   also runs after `processing_release_stats()` so newly tagged releases are pre-evaluated immediately. A failure
   is logged and never stops parsing. A run on a repository of a project that is not a kernel
@@ -2097,7 +2099,7 @@ strict local capability matching, and singleton PID lock exclusivity.
   | `kapi` | `step_kapi` | version | `api` | git repository | `processing_kapi(tag, commit_id)` |
   | `insights` | `step_insights` | version (tag) | `insights`, kernel tree | git repository | `processing_unified_preparse(tags=[ref], include_api=False)` |
   | `release_stats` | `repo_release_stats` | repository | `commits` or `insights` | git repository | `processing_release_stats()` |
-  | `cve` | `repo_cve` | repository | `cve`, kernel tree | `cve_ingest.repo_dir()` clone | `processing_cve_list()` (ingest, prefixes, release verdict sync; `cve.pull` pulls first) |
+  | `cve` | `repo_cve` | repository | `cve`, kernel tree | `cve_ingest.repo_dir()` clone | `processing_cve_list()` (ingest, prefixes, release verdict sync; `cve.pull` defaults to `true`, pulls first unless `false`) |
 - **Outcomes (`StepResult.status`)**: `ok`, `skipped` (not selected / nothing to do), `disabled` (feature off in this node's configuration), `incapable` (enabled, but this node lacks the capability), `failed` (error state or exception), `deferred` (release statistics while a version ingestion is interrupted).
 - **Partial success of a version task**: `update()` resets `gp.step_outcomes`; Step 6.5 (`inline_step_gate("mailing_list")`: a distributed node without the capability skips the step without opening a client) and the KAPI tail record their outcome, a `preparse` task maps its per-tag errors (`kapi:` to `kapi`, the rest to `insights`, `preparse_outcomes()`). Only `incapable` and `failed` outcomes of version-scope steps become follow-ups: the worker (or master) publishes them with `queue_followups_safely()` before completing the version task, so dependent versions unlock as usual. A follow-up copies the version's `repo_id`, `repo_name`, `ref_name`, `track_name`, `target_sha`, `commit_id`, `base_ref_name`, `base_commit_id`, and `seq_order`, and takes the step's task type, `PRIORITY_FOLLOWUP`, and `required_capability`; the unique key deduplicates it. A disabled or skipped step publishes nothing. A standalone run logs the steps it ingested a version without (`summarize_standalone_failures()`).
 - **Repository-level tasks**: `sync_and_enqueue_repo_tasks(repo_feature_lookup=...)` (master and daemon; `--no-cve` / `--no-release-stats` leave a step out) publishes `repo_cve` and `repo_release_stats` (`ref_name = "@repo"`, no `track_name`, `PRIORITY_REPO`) through `enqueue_repo_tasks()`. Their `target_sha` is `repo_fingerprint()`: a digest of the repository's tags, plus for the CVE list the enqueuing node's clone HEAD and the `cve.task_interval` period (default 86400 s); a row is written only when missing or its fingerprint moved (a claimed row is left to its owner), so a completed task reopens only on change.

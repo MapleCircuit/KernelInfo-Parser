@@ -36,6 +36,7 @@ from parser.cve.cve_records import (  # noqa: F401 - re-exported for callers and
     RECORD_FORMAT,
     ROLE_FIX,
     ROLE_INTRODUCED,
+    cve_id_sort_key,
     description_bound,
     kernel_commits,
     parse_record,
@@ -65,7 +66,7 @@ from webapp.backend.services.jobs import jobs
 
 logger = logging.getLogger(__name__)
 
-REPORT_FORMAT = 5
+REPORT_FORMAT = 6
 SOURCE_TTL = 60.0
 _FULL = re.compile(r"^[0-9a-f]{40}$")
 _CVSS_OP_ALIASES = {
@@ -187,7 +188,7 @@ def catalog_rows() -> list[dict[str, Any]]:
             "unfixed": summary["unfixed"],
             "files": (rec.get("files") or [])[:5],
         })
-    rows.sort(key=lambda r: r["id"], reverse=True)
+    rows.sort(key=lambda r: cve_id_sort_key(r["id"]), reverse=True)
     with _LOCK:
         _CATALOG.update(built_at=src["built_at"], head=src["head"], rows=rows)
     return rows
@@ -299,10 +300,10 @@ def for_commit(sha: str, upstream: Iterable[str] = ()) -> dict[str, list[str]]:
     except Exception as exc:  # noqa: BLE001
         logger.debug("m_cve_commit unavailable: %s", exc)
         return empty
-    own = hits.get(sha, {}).get(ROLE_FIX, [])
-    intro = hits.get(sha, {}).get(ROLE_INTRODUCED, [])
-    up = [c for u in ups for c in hits.get(u, {}).get(ROLE_FIX, []) if c not in own]
-    return {"fixes": own, "introduced": intro, "fixes_upstream": list(dict.fromkeys(up))}
+    own = sorted(hits.get(sha, {}).get(ROLE_FIX, []), key=cve_id_sort_key)
+    intro = sorted(hits.get(sha, {}).get(ROLE_INTRODUCED, []), key=cve_id_sort_key)
+    up = sorted({c for u in ups for c in hits.get(u, {}).get(ROLE_FIX, []) if c not in own}, key=cve_id_sort_key)
+    return {"fixes": own, "introduced": intro, "fixes_upstream": up}
 
 
 # ------------------------------------------------------------------------------------- releases
@@ -758,7 +759,7 @@ def db_release_report(release: str) -> dict[str, Any] | None:
         logger.debug("db_release_report(%s) unavailable: %s", release, exc)
         return None
 
-    rows.sort(key=lambda r: r["id"], reverse=True)
+    rows.sort(key=lambda r: cve_id_sort_key(r["id"]), reverse=True)
     counts = {k: sum(r["state"] == k for r in rows) for k in ("affected", "possibly", "fixed")}
     counts["fixed_here"] = sum(1 for r in rows if r["fixed_here"])
     return {
@@ -811,7 +812,7 @@ def release_report(release: str, progress: Callable | None = None) -> dict[str, 
         )
         for rec, state, basis, fixed_here in matched
     ]
-    rows.sort(key=lambda r: r["id"], reverse=True)
+    rows.sort(key=lambda r: cve_id_sort_key(r["id"]), reverse=True)
     counts = {k: sum(r["state"] == k for r in rows) for k in ("affected", "possibly", "fixed")}
     counts["fixed_here"] = sum(1 for r in rows if r["fixed_here"])
     return {"release": release, "head": src["head"], "layout": src["layout"], "kinds": kinds(all_recs),
@@ -948,7 +949,12 @@ def cves_for_file(version: str, file_path: str) -> dict[str, Any]:
             "severity": cvss.get("severity") or "",
             "score": cvss.get("score"),
         })
-    results.sort(key=lambda r: (0 if r["state"] == "affected" else (1 if r["state"] == "possibly" else 2), r["cve_id"]))
+    def _file_cve_key(r: dict[str, Any]) -> tuple[int, int, int, str]:
+        rank = 0 if r["state"] == "affected" else (1 if r["state"] == "possibly" else 2)
+        year, num, raw = cve_id_sort_key(r["cve_id"])
+        return (rank, -year, -num, raw)
+
+    results.sort(key=_file_cve_key)
     return {
         "version": version,
         "file_path": clean_path,

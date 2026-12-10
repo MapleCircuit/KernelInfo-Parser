@@ -38,11 +38,11 @@ ES-Module IDE frontend.
 - 4. REST API Endpoint Catalog (`webapp/API_ENDPOINTS.md`) [L1106-L1111]
 - 5. Frontend Client Architecture & Module Specifications (`webapp/API_FRONTEND.md`) [L1112-L1117]
 - 6. Using the Services from Python [L1118-L1135]
-- 7. Configuration & Execution [L1136-L1232]
-  - 7.1. Configuration Precedence & Resolution [L1138-L1194]
-  - 7.2. Starting the Server [L1195-L1232]
-- 8. Error Handling, Status Codes & Resilience [L1233-L1269]
-  - 8.1. Client-Side Offline Storage & Fallbacks (`IndexedDB`) [L1251-L1269]
+- 7. Configuration & Execution [L1136-L1233]
+  - 7.1. Configuration Precedence & Resolution [L1138-L1195]
+  - 7.2. Starting the Server [L1196-L1233]
+- 8. Error Handling, Status Codes & Resilience [L1234-L1270]
+  - 8.1. Client-Side Offline Storage & Fallbacks (`IndexedDB`) [L1252-L1270]
 <!-- toc:end -->
 
 ---
@@ -1172,8 +1172,9 @@ Webapp keys of `config.json` beyond the bindings (`"webapp"` section):
   env `KERNELINFO_COMMIT_DIFF_MAX_LINES`), resolved via `get_backend_diff_config()` (`webapp/backend/config.py`):
   caps on unified file and commit diff responses (`0` disables the corresponding cap).
 - `cve.repo_dir` (top-level `"cve"` section, default `"cvelistV5"`; a relative path is under the project
-  root): local clone of the CVE list (`cvelistV5`) or of the kernel CNA's `vulns.git`, which the parser
-  ingests for the CVE features (§4.11); the operator keeps it current. No clone there: the features are off.
+  root) and `cve.pull` (default `true`): local clone of the CVE list (`cvelistV5`) or of the kernel CNA's `vulns.git`,
+  which the parser pulls (`git pull --ff-only` when `cve.pull` is true) and ingests for the CVE features (§4.11). No
+  clone there: the features are off.
 - `logging.webapp` (top-level `"logging"` section, resolved via `webapp/backend/config.py:get_backend_logging_config()`,
   delegating to `core.config.get_logging_config("webapp")`; `core/API.md` §7.1):
   - `enabled` (default `false`; env `KIP_WEBAPP_LOG_ENABLED`): enables webapp file logging.

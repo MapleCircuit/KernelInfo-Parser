@@ -1816,6 +1816,35 @@ class TestServiceConfigIsolation(unittest.TestCase):
         self.assertNotIn("parser", pruned)
         self.assertEqual(pruned["webapp"]["diff"]["file_diff_max_kb"], 2048)
 
+    def test_cve_pull_defaults_to_true(self) -> None:
+        from core.config import DEFAULT_CONFIG, REPO_ROOT, ensure_standalone_config
+
+        self.assertIs(DEFAULT_CONFIG["cve"]["pull"], True)
+        example = json.loads((REPO_ROOT / "config.example.json").read_text(encoding="utf-8"))
+        self.assertIs(example["cve"]["pull"], True)
+
+        # Missing cve section or omitted pull defaults to True
+        cfg_path = self.root / "cve_default.json"
+        cfg_path.write_text(json.dumps({"cve": {"repo_dir": "vulns"}}), encoding="utf-8")
+        loaded = init_config(cfg_path)
+        self.assertIs(loaded["cve"]["pull"], True)
+        self.assertEqual(loaded["cve"]["task_interval"], 86400)
+
+        # String booleans coerce and explicit False is respected
+        cfg_path.write_text(json.dumps({"cve": {"repo_dir": "vulns", "pull": "false"}}), encoding="utf-8")
+        self.assertIs(init_config(cfg_path)["cve"]["pull"], False)
+
+        cfg_path.write_text(json.dumps({"cve": {"repo_dir": "vulns", "pull": False}}), encoding="utf-8")
+        self.assertIs(init_config(cfg_path)["cve"]["pull"], False)
+
+        # Standalone daemon bootstrap preserves default pull=True when omitted in base config
+        base_cfg = self.root / "base_cve.json"
+        base_cfg.write_text(json.dumps({"cve": {"repo_dir": "cvelistV5"}}), encoding="utf-8")
+        daemon_cfg = self.root / "config_daemon.json"
+        ensure_standalone_config("daemon", config_path=daemon_cfg, base_config_path=base_cfg)
+        daemon_data = json.loads(daemon_cfg.read_text(encoding="utf-8"))
+        self.assertIs(daemon_data["cve"]["pull"], True)
+
 
 if __name__ == "__main__":
     unittest.main()

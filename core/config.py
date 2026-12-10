@@ -221,16 +221,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "clients": [],
         },
     },
-    # CVE records: a local clone of the CVE Program's list (cvelistV5) or of the kernel CNA's vulns.git, kept
-    # current by the operator (git pull). The parser ingests it into m_cve / m_cve_commit when its HEAD changed
+    # CVE records: a local clone of the CVE Program's list (cvelistV5) or of the kernel CNA's vulns.git.
+    # The parser pulls (git pull --ff-only) and ingests it into m_cve / m_cve_commit when its HEAD changed
     # (at the start of every run, or alone with --cve; core/API.md section 9); the webapp reads those tables
     # (webapp/API.md section 4.11). A relative path is under the project root; empty, or no clone there: off.
+    # `pull` defaults to True (skip with `"pull": false` or `--no-cve-pull`).
     # In distributed mode the master and the daemon publish the CVE list as a `repo_cve` task (pipeline/step_tasks.py):
     # it reopens when the kernel tags or the local clone's HEAD moved, and at least every `task_interval` seconds
     # (0: never on time alone); a worker running it pulls the clone first when `pull` is set.
     "cve": {
         "repo_dir": "cvelistV5",
-        "pull": False,
+        "pull": True,
         "task_interval": 86400,
     },
     "parser": {
@@ -998,6 +999,13 @@ def load_config(config_path: str | Path | None = None) -> dict[str, dict[str, An
     else:
         if not ml_sec["ssh_tunnel"].get("remote_port"):
             ml_sec["ssh_tunnel"]["remote_port"] = 8192
+
+    if "cve" not in merged or not isinstance(merged["cve"], dict):
+        merged["cve"] = copy.deepcopy(DEFAULT_CONFIG["cve"])
+    cve_sec = merged["cve"]
+    cve_sec.setdefault("repo_dir", "cvelistV5")
+    cve_sec["pull"] = _coerce_bool(cve_sec.get("pull"), True)
+    cve_sec["task_interval"] = _coerce_int(cve_sec.get("task_interval"), 86400)
 
     if "logging" not in merged or not isinstance(merged["logging"], dict):
         merged["logging"] = copy.deepcopy(DEFAULT_CONFIG["logging"])

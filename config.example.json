@@ -89,6 +89,11 @@
       "clients": []
     }
   },
+  "cve": {
+    "repo_dir": "cvelistV5",
+    "pull": true,
+    "task_interval": 86400
+  },
   "parser": {
     "table_engine": "cached",
     "memory_mode": "normal",

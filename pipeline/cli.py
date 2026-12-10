@@ -341,8 +341,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cve-pull",
         dest="cve_pull",
-        action="store_true",
-        help="Run git pull --ff-only on the configured CVE clone before ingesting",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run git pull --ff-only on the configured CVE clone before ingesting (default: from config cve.pull, true)",
     )
     parser.add_argument(
         "--cve-interval",

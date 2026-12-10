@@ -510,11 +510,13 @@ class TestCveReleases(unittest.TestCase):
 
         # Verify CLI arguments parse properly without initializing G/DB
         parser = cli.build_arg_parser()
+        self.assertIsNone(parser.parse_args(["--cve"]).cve_pull)
         parsed = parser.parse_args(["--cve", "--cve-pull", "--cve-interval", "60", "--backfill-cve-releases"])
         self.assertTrue(parsed.cve)
-        self.assertTrue(parsed.cve_pull)
+        self.assertIs(parsed.cve_pull, True)
         self.assertEqual(parsed.cve_interval, 60)
         self.assertTrue(parsed.backfill_cve_releases)
+        self.assertIs(parser.parse_args(["--cve", "--no-cve-pull"]).cve_pull, False)
 
     def test_next_tag_containment_and_backport_tags(self) -> None:
         sha_main = "1" * 40

@@ -57,6 +57,7 @@ class CVEMailingListScreen(BaseScreen):
 
         # Initial values
         cur_cve_dir = str(self.cve_cfg.get("repo_dir", "cvelistV5"))
+        cur_cve_pull = _coerce_bool(self.cve_cfg.get("pull"), True)
         cur_ml_dir = str(self.ml_cfg.get("storage_dir", "/srv/lore"))
         cur_ml_port = str(self.ml_cfg.get("port", 8192))
         cur_auto_daemon = _coerce_bool(self.ml_cfg.get("auto_start_daemon"), True)
@@ -71,40 +72,43 @@ class CVEMailingListScreen(BaseScreen):
         self.inp_cve_repo_dir = TextInput(
             y=4, x=4, width=36, label="CVE Catalog Repo", value=cur_cve_dir, label_width=20
         )
-        self.btn_test_cve = Button(y=5, x=4, label="Test CVE Catalog [C]", on_click=self.test_cve)
+        self.chk_cve_pull = Checkbox(
+            y=5, x=4, label="Auto pull before ingest", checked=cur_cve_pull
+        )
+        self.btn_test_cve = Button(y=6, x=4, label="Test CVE Catalog [C]", on_click=self.test_cve)
 
         # Mailing list widgets
         self.inp_ml_storage_dir = TextInput(
-            y=8, x=4, width=36, label="Lore Storage Dir", value=cur_ml_dir, label_width=20
+            y=9, x=4, width=36, label="Lore Storage Dir", value=cur_ml_dir, label_width=20
         )
         self.inp_ml_port = TextInput(
-            y=9, x=4, width=12, label="Daemon Port", value=cur_ml_port, label_width=20
+            y=10, x=4, width=12, label="Daemon Port", value=cur_ml_port, label_width=20
         )
         self.chk_ml_auto_start = Checkbox(
-            y=10, x=4, label="Auto start daemon", checked=cur_auto_daemon
+            y=11, x=4, label="Auto start daemon", checked=cur_auto_daemon
         )
 
         # SSH Tunnel for ML widgets
         self.chk_ssh_enabled = Checkbox(
-            y=11, x=4, label="Enable SSH Tunnel for Mailing List", checked=cur_ssh_enabled
+            y=12, x=4, label="Enable SSH Tunnel for Mailing List", checked=cur_ssh_enabled
         )
         self.inp_ssh_host = TextInput(
-            y=12, x=4, width=28, label="SSH Host", value=cur_ssh_host, label_width=20
+            y=13, x=4, width=28, label="SSH Host", value=cur_ssh_host, label_width=20
         )
         self.inp_ssh_port = TextInput(
-            y=13, x=4, width=12, label="SSH Port", value=cur_ssh_port, label_width=20
+            y=14, x=4, width=12, label="SSH Port", value=cur_ssh_port, label_width=20
         )
         self.inp_ssh_user = TextInput(
-            y=14, x=4, width=24, label="SSH User", value=cur_ssh_user, label_width=20
+            y=15, x=4, width=24, label="SSH User", value=cur_ssh_user, label_width=20
         )
         self.inp_ssh_key_file = TextInput(
-            y=15, x=4, width=36, label="SSH Key File", value=cur_ssh_key, label_width=20
+            y=16, x=4, width=36, label="SSH Key File", value=cur_ssh_key, label_width=20
         )
-        self.btn_test_ml = Button(y=16, x=4, label="Test Mailing List [M]", on_click=self.test_mailing_list)
+        self.btn_test_ml = Button(y=17, x=4, label="Test Mailing List [M]", on_click=self.test_mailing_list)
 
         # Actions
-        self.btn_save = Button(y=18, x=4, label="Save Settings", on_click=self.save)
-        self.btn_cancel = Button(y=18, x=24, label="Cancel", on_click=self.cancel)
+        self.btn_save = Button(y=19, x=4, label="Save Settings", on_click=self.save)
+        self.btn_cancel = Button(y=19, x=24, label="Cancel", on_click=self.cancel)
 
         # Status Bar
         self.status_bar = StatusBar(
@@ -120,6 +124,7 @@ class CVEMailingListScreen(BaseScreen):
 
         self.widgets = [
             self.inp_cve_repo_dir,
+            self.chk_cve_pull,
             self.btn_test_cve,
             self.inp_ml_storage_dir,
             self.inp_ml_port,
@@ -147,10 +152,10 @@ class CVEMailingListScreen(BaseScreen):
         box_w = max(40, min(76, max_x - 4))
 
         # Section 1: CVE Catalog
-        draw_box(self.stdscr, 3, 2, 4, box_w, title="CVE Catalog Settings", color_pair=PAIR_BORDER)
+        draw_box(self.stdscr, 3, 2, 5, box_w, title="CVE Catalog Settings", color_pair=PAIR_BORDER)
 
         # Section 2: Mailing List
-        draw_box(self.stdscr, 7, 2, 11, box_w, title="Mailing List (Lore) & SSH Tunnel", color_pair=PAIR_BORDER)
+        draw_box(self.stdscr, 8, 2, 11, box_w, title="Mailing List (Lore) & SSH Tunnel", color_pair=PAIR_BORDER)
 
         for widget in self.widgets:
             if hasattr(widget, "draw"):
@@ -326,6 +331,7 @@ class CVEMailingListScreen(BaseScreen):
             ml_cfg = self.ml_cfg
 
         cve_cfg["repo_dir"] = self.inp_cve_repo_dir.get_value().strip()
+        cve_cfg["pull"] = self.chk_cve_pull.is_checked()
 
         ml_cfg["storage_dir"] = self.inp_ml_storage_dir.get_value().strip()
         ml_cfg["port"] = ports["ml_port"]

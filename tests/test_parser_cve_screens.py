@@ -211,6 +211,7 @@ class TestCVEMailingListScreen(unittest.TestCase):
 
     def test_initial_values_loaded(self) -> None:
         self.assertEqual(self.screen.inp_cve_repo_dir.get_value(), "cvelistV5")
+        self.assertTrue(self.screen.chk_cve_pull.is_checked())
         self.assertEqual(self.screen.inp_ml_storage_dir.get_value(), "/srv/lore")
         self.assertEqual(self.screen.inp_ml_port.get_value(), "8192")
         self.assertTrue(self.screen.chk_ml_auto_start.is_checked())
@@ -228,7 +229,7 @@ class TestCVEMailingListScreen(unittest.TestCase):
             details="Latest commit: 2026-03-01",
         )
         self.screen.inp_cve_repo_dir.set_value("vulns.git")
-        self.screen.focus_widget(1)  # On btn_test_cve
+        self.screen.focus_widget(self.screen.widgets.index(self.screen.btn_test_cve))
 
         # Press 'c' to trigger test
         handled = self.screen.handle_key(ord("c"))
@@ -249,7 +250,7 @@ class TestCVEMailingListScreen(unittest.TestCase):
         self.screen.inp_ml_port.set_value("9000")
         self.screen.chk_ssh_enabled.set_checked(True)
         self.screen.inp_ssh_host.set_value("tunnel.internal")
-        self.screen.focus_widget(10)  # On btn_test_ml
+        self.screen.focus_widget(self.screen.widgets.index(self.screen.btn_test_ml))
 
         # Press 'm' to trigger ML test
         handled = self.screen.handle_key(ord("m"))
@@ -282,6 +283,7 @@ class TestCVEMailingListScreen(unittest.TestCase):
 
     def test_save_persists_config(self) -> None:
         self.screen.inp_cve_repo_dir.set_value("custom_cve")
+        self.screen.chk_cve_pull.set_checked(False)
         self.screen.inp_ml_storage_dir.set_value("/mnt/storage/lore")
         self.screen.inp_ml_port.set_value("8500")
         self.screen.chk_ml_auto_start.set_checked(False)
@@ -296,6 +298,7 @@ class TestCVEMailingListScreen(unittest.TestCase):
         self.assertTrue(self.app.popped)
 
         self.assertEqual(self.app.config["cve"]["repo_dir"], "custom_cve")
+        self.assertIs(self.app.config["cve"]["pull"], False)
         ml_cfg = self.app.config["mailing_list"]
         self.assertEqual(ml_cfg["storage_dir"], "/mnt/storage/lore")
         self.assertEqual(ml_cfg["port"], 8500)

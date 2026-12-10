@@ -42,7 +42,7 @@ from db_engine import (
 )
 from db_engine.spec import Agg, Join
 from parser.cve.cve_ingest import LAYOUTS, _ids_of, changed_paths
-from parser.cve.cve_records import HEXSHA, normalize_record_tuples, version_status
+from parser.cve.cve_records import HEXSHA, cve_id_sort_key, normalize_record_tuples, version_status
 from parser.git_ast.commit_relations import (
     BACKFILL_DONE,
     KIND_BACKFILL_STATE,
@@ -871,7 +871,7 @@ def _load_records(db: Any, cve_ids: list[str] | None = None) -> list[dict[str, A
             continue
         if isinstance(rec, dict) and rec.get("id"):
             out.append(normalize_record_tuples(rec))
-    out.sort(key=lambda r: r["id"])
+    out.sort(key=lambda r: cve_id_sort_key(r["id"]))
     return out
 
 

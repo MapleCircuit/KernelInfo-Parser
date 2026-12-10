@@ -23,7 +23,9 @@ from core.DBLayout import (
     m_v_main,
 )
 from core.config import (
+    _coerce_bool,
     default_project_features,
+    get_config,
     get_default_repo_path,
     get_mailing_list_config,
     get_parser_config,
@@ -719,7 +721,12 @@ def _run() -> None:
         or (role == distributed.ROLE_STANDALONE and cve_enabled and not getattr(args, "no_cve", False))
     ):
         _cve_net, cve_repo_id = resolve_git_network_and_repo(repo_path)
-        cve_pull = bool(getattr(args, "cve_pull", False))
+        cli_cve_pull = getattr(args, "cve_pull", None)
+        cve_pull = (
+            _coerce_bool((get_config().get("cve") or {}).get("pull"), True)
+            if cli_cve_pull is None
+            else bool(cli_cve_pull)
+        )
         summary = processing_cve_list(
             force=bool(getattr(args, "cve_full", False)),
             kernel_repo=repo_path,

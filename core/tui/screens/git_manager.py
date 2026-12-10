@@ -422,6 +422,7 @@ class GitManagerScreen(BaseScreen):
         if not isinstance(cve_cfg, dict) or str(cve_cfg.get("repo_dir") or "") == value:
             return False
         cve_cfg["repo_dir"] = value
+        cve_cfg.setdefault("pull", True)
         if self.app is not None:
             self.app.is_dirty = True
         return True

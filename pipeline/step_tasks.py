@@ -26,6 +26,7 @@ from typing import Any
 
 from core import distributed
 from core.config import (
+    _coerce_bool,
     get_config,
     get_mailing_list_config,
     get_ssh_tunnel_config,
@@ -210,7 +211,7 @@ def _run_cve(ctx: StepContext) -> StepResult:
         force=False,
         kernel_repo=ctx.repo_path,
         repo_id=ctx.repo_id,
-        pull=bool(cve_cfg.get("pull", False)),
+        pull=_coerce_bool(cve_cfg.get("pull"), True),
     )
     return _result_from_summary(summary, none_status=STATUS_INCAPABLE)
 

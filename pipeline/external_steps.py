@@ -99,7 +99,7 @@ def processing_cve_list(
     force: bool = False,
     kernel_repo: str | None = None,
     repo_id: int | None = None,
-    pull: bool = False,
+    pull: bool = True,
 ) -> dict[str, Any] | None:
     """Bring m_cve / m_cve_commit to the HEAD of the CVE list clone (config cve.repo_dir, parser/cve/cve_ingest.py),
     resolve abbreviated commit hashes in the kernel repository (m_cve_commit_hash), and incrementally sync

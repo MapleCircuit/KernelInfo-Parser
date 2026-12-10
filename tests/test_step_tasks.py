@@ -317,8 +317,23 @@ class TestRepoTasks(unittest.TestCase):
             res = step_tasks.run_step_task(task, "/repo", 1)
         self.assertEqual(res.status, step_tasks.STATUS_OK)
         self.assertEqual(cve.call_args.kwargs["kernel_repo"], "/repo")
+        self.assertIs(cve.call_args.kwargs["pull"], True)
         self.assertEqual(step_tasks.finish_step_task(sched, task, res, db=self.db), "completed")
         self.assertEqual(self.db.dist_task(task["task_id"])["status"], "completed")
+
+    def test_run_cve_task_respects_pull_override(self) -> None:
+        self._enqueue({"cve": True})
+        sched = _scheduler(self.db, "w1")
+        sched.register_capabilities(_caps("cve"), db=self.db)
+        task = sched.claim_next(db=self.db)
+        with mock.patch.object(step_tasks, "feature_enabled", lambda f: True), \
+                mock.patch.object(step_tasks, "kernel_steps_apply", lambda: True), \
+                mock.patch.object(step_tasks, "probe_step", lambda step, path, refresh=False: (True, "")), \
+                mock.patch.object(step_tasks, "get_config", return_value={"cve": {"pull": False}}), \
+                mock.patch("pipeline.external_steps.processing_cve_list", return_value={"state": "current"}) as cve:
+            res = step_tasks.run_step_task(task, "/repo", 1)
+        self.assertEqual(res.status, step_tasks.STATUS_OK)
+        self.assertIs(cve.call_args.kwargs["pull"], False)
 
     def test_failed_and_incapable_results_back_off(self) -> None:
         self._enqueue({"cve": True})

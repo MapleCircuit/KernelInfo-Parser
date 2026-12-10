@@ -568,6 +568,81 @@ class TestCveCatalogAndEndpoints(unittest.TestCase):
                 t.join()
         self.assertEqual(results, [None, None, None, None])
 
+    def test_cve_id_numeric_sorting_across_digit_widths(self) -> None:
+        import zlib
+        from parser.cve.cve_records import cve_id_sort_key
+
+        ids = ["CVE-2026-9999", "CVE-2026-99270", "CVE-2026-99999", "CVE-2026-100070", "CVE-2025-99999"]
+        self.assertEqual(
+            sorted(ids, key=cve_id_sort_key, reverse=True),
+            ["CVE-2026-100070", "CVE-2026-99999", "CVE-2026-99270", "CVE-2026-9999", "CVE-2025-99999"],
+        )
+        self.assertEqual(cve_id_sort_key("not-a-cve"), (-1, -1, "not-a-cve"))
+
+        # Insert 4-, 5-, and 6-digit 2026 CVEs into DB and verify catalog, release reports, for_commit, and cves_for_file
+        recs_to_add = []
+        for cid in ("CVE-2026-9999", "CVE-2026-99270", "CVE-2026-99999", "CVE-2026-100070"):
+            rec = cs.parse_record(cna_record(cid))
+            recs_to_add.append(rec)
+        self.db.insert_rows(
+            "m_cve",
+            ["cve_id", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
+            [(r["id"], 1, 0, 0, 0, 0, "", "", zlib.compress(json.dumps(r).encode())) for r in recs_to_add],
+        )
+        for cid in ("CVE-2026-9999", "CVE-2026-99270", "CVE-2026-99999", "CVE-2026-100070"):
+            self.db.insert_rows("m_cve_commit", ["commit_hash", "role", "cve_id"], [(FIX, cs.ROLE_FIX, cid)])
+            self.db.insert_rows("m_cve_file", ["cve_id", "file_path"], [(cid, "net/core/x.c")])
+        self.db.update_rows("m_cve_source", {"built_at": 1700000099, "records": 8}, {"name": "cvelistV5"})
+        cs._SOURCE.update(checked=0.0, row=None)
+        cs._MEM.update(built_at=None, head=None, records={})
+        cs._CATALOG.update(built_at=None, head=None, rows=[])
+
+        expected_desc = ["CVE-2026-100070", "CVE-2026-99999", "CVE-2026-99270", "CVE-2026-9999"]
+        cat_ids = [r["id"] for r in cs.catalog()["cves"]]
+        self.assertEqual(cat_ids[:4], expected_desc)
+
+        with patch.object(cs.rs, "parse_tag", return_value={"pre": False, "stable": 0, "series": (6, 6)}), \
+                patch.object(cs.rs, "release_key", return_value=(6, 6)), \
+                patch.object(cs.rs, "series_name", return_value="v6.6"), \
+                patch.object(cs.rs, "release_token", return_value="tok"), \
+                patch.object(cs.rs, "release_lookup", return_value={}), \
+                patch.object(cs.rs, "db_covers_all", return_value=False):
+            rep = cs.release_report("v6.6")
+        self.assertEqual([r["id"] for r in rep["cves"]][:4], expected_desc)
+
+        # db_release_report() preserves numeric descending order even when rows were stored unsorted
+        self.db.insert_rows("m_git_network", ["network_id", "project_id", "name", "root_commit_hash"],
+                            [(1, 1, "linux", bytes.fromhex("0" * 40))])
+        self.db.insert_rows("m_repository", ["repo_id", "network_id", "name", "git_url", "default_branch"],
+                            [(1, 1, "linux", "", "master")])
+        tag_sha = "1" * 40
+        self.db.insert_rows(
+            "m_release_segment",
+            ["segment_id", "repo_id", "tag", "tag_hash", "chain", "base_tag", "base_hash", "commits", "merges",
+             "diff_base_tag", "files_changed", "lines_added", "lines_removed", "format"],
+            [(10, 1, "v6.6", bytes.fromhex(tag_sha), 1, "v6.5", bytes.fromhex("2" * 40), 1, 0, "v6.5", 0, 0, 0, 2)],
+        )
+        self.db.insert_rows(
+            "m_cve_release_state",
+            ["segment_id", "repo_id", "tag_hash", "cve_head", "cve_layout", "cve_format", "rel_format", "built_at", "max_segment_id"],
+            [(10, 1, bytes.fromhex(tag_sha), bytes.fromhex("e" * 40), "cvelist", cs.RECORD_FORMAT, cs.CVE_RELEASE_FORMAT, 1700000099, 10)],
+        )
+        for cid in ("CVE-2026-9999", "CVE-2026-99270", "CVE-2026-99999", "CVE-2026-100070"):
+            self.db.insert_rows("m_cve_release", ["segment_id", "cve_id", "state", "basis", "fixed_here"], [(10, cid, 1, 1, 0)])
+        with patch("webapp.backend.database.helpers.get_active_repo_id", return_value=1), \
+                patch.object(cs.rs, "tag_commits", return_value={"v6.6": tag_sha}):
+            db_rep = cs.db_release_report("v6.6")
+        self.assertEqual([r["id"] for r in db_rep["cves"]], expected_desc)
+
+        fc = cs.for_commit(FIX)
+        self.assertEqual(
+            fc["fixes"],
+            ["CVE-2026-9999", "CVE-2026-99270", "CVE-2026-99999", "CVE-2026-100070"],
+        )
+
+        f_cves = cs.cves_for_file("v6.6", "net/core/x.c")
+        self.assertEqual([r["cve_id"] for r in f_cves["cves"]][:4], expected_desc)
+
 
 if __name__ == "__main__":
     unittest.main()
