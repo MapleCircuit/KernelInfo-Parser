@@ -10,6 +10,7 @@
 import { state } from "../../state.js";
 import { toast } from "../../components/toast.js";
 import { isDocumentationPath } from "../docs/rst_renderer.js";
+import { cveYearFromId } from "../../routes.js";
 
 /** Tab types a tab node does not embed (the canvas itself). */
 export const NON_EMBEDDABLE_TABS = new Set(["nodemap"]);
@@ -201,8 +202,10 @@ export function tabForNode(node, loaded = null, fallback = {}) {
       return { type: "kconfig", title: `KConfig (${d.arch})`, symbol: d.symbol, arch: d.arch, ...base };
     case "maintainer":
       return { type: "maintainers", title: d.title ? `Maintainers: ${d.title}` : "Maintainers", ...(d.secId ? { secId: d.secId } : {}), ...(d.title ? { section: d.title } : {}), ...base };
-    case "cve":
-      return { type: "cve", title: d.cveId ? `CVE · ${d.cveId}` : "CVE Records", ...(d.cveId ? { sel: d.cveId } : {}), ...(d.release ? { cveVersion: d.release } : {}), ...base };
+    case "cve": {
+      const cy = cveYearFromId(d.cveId);
+      return { type: "cve", title: d.cveId ? `CVE · ${d.cveId}` : "CVE Records", ...(d.cveId ? { sel: d.cveId } : {}), ...(cy ? { cveYear: cy } : {}), ...(d.release ? { cveVersion: d.release } : {}), ...base };
+    }
     case "kapi":
       return { type: "api", title: `Kernel API · ${d.catalog || "summary"}`, view: d.catalog || "summary", arch: d.arch || "x86_64", ...(d.query ? { query: d.query } : {}), ...(d.symbol ? { sel: d.symbol } : {}), ...base };
     case "doc":

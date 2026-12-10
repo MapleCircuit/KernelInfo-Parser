@@ -14,6 +14,7 @@ import { groupByFile, grepSummary, highlightRanges } from "../utils/grep_format.
 import { viewOf } from "../utils/active_views.js";
 import { KIND_ICONS, matchSymbols } from "../views/code_view/outline_model.js";
 import { hasFeature } from "../utils/projects.js";
+import { cveYearFromId } from "../routes.js";
 
 const MODE_FEATURE = { "#": "commits", "?": "kconfig", "@": "mail" };
 
@@ -251,12 +252,13 @@ class CommandPalette {
       const repo = state.activeRepo();
       if (mode === "" && /^CVE-\d{4}-\d{4,}$/i.test(query) && hasFeature(repo, "cve")) {
         const cveId = query.toUpperCase();
+        const cveYear = cveYearFromId(cveId);
         items.push({
           section: "CVE",
           icon: "🛡️",
           title: cveId,
           detail: "Open in CVE tab",
-          run: (nt) => state.openTab({ type: "cve", title: `CVE · ${cveId}`, sel: cveId, forceNew: Boolean(nt) }),
+          run: (nt) => state.openTab({ type: "cve", title: `CVE · ${cveId}`, sel: cveId, ...(cveYear ? { cveYear } : {}), forceNew: Boolean(nt) }),
         });
       }
       const wantFiles = mode === "";

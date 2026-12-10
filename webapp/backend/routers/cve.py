@@ -27,16 +27,23 @@ def get_cve_file(
     return cve_service.cves_for_file(version, file_path)
 
 
+@router.get("/years")
+def get_cve_years() -> dict[str, Any]:
+    """Available 4-digit CVE ID years present in m_cve (newest first)."""
+    return cve_service.years_payload()
+
+
 @router.get("/list")
 def get_cve_list(
     q: str = "",
     kind: Annotated[str, Query(pattern="^(|cna|commit|text)$")] = "",
     version: Annotated[str, Query(max_length=64)] = "",
+    year: Annotated[str | None, Query(max_length=16)] = None,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=50000)] = 50000,
 ) -> dict[str, Any]:
-    """Filterable, paginated catalog of all ingested kernel CVE records."""
-    return cve_service.catalog(q=q, kind=kind, version=version, offset=offset, limit=limit)
+    """Filterable, paginated single-year catalog of ingested kernel CVE records."""
+    return cve_service.catalog(q=q, kind=kind, version=version, year=year, offset=offset, limit=limit)
 
 
 @router.get("/{cve_id}")

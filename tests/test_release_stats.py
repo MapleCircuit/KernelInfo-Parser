@@ -635,8 +635,8 @@ class TestInsightsDeltas(unittest.TestCase):
         self.git("checkout", "-q", "master")
 
         # Seed CVE fix record matching upstream commit of v3.1.1
-        self.db.insert_rows("m_cve", ["cve_id", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
-                            [("CVE-2026-0001", "commit", 0, 0, 0, 0, "p", "t", b"{}")])
+        self.db.insert_rows("m_cve", ["cve_id", "year", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
+                            [("CVE-2026-0001", 2026, "commit", 0, 0, 0, 0, "p", "t", b"{}")])
         self.db.insert_rows("m_cve_commit", ["commit_hash", "role", "cve_id"],
                             [(self.sha_upstream_cve, 1, "CVE-2026-0001")])
 

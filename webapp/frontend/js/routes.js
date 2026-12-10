@@ -122,27 +122,36 @@ registerTabRoute("man", {
 });
 
 // ---------------------------------------------------------------- independent CVE tab
+export function cveYearFromId(cveId) {
+  const m = /^CVE-(\d{4})-\d{4,}$/i.exec(String(cveId || "").trim());
+  return m ? m[1] : "";
+}
+
 registerTabRoute("cve", {
   badge: "[V]",
   versionless: true,
-  keys: ["sel", "query", "filter", "cveVersion", "listCollapsed"],
+  keys: ["sel", "query", "filter", "cveVersion", "cveYear", "listCollapsed"],
   fromHash: (params) => {
     const sel = params.get("id") || params.get("sel") || params.get("cve") || "";
+    const rawYear = (params.get("year") || "").trim();
+    const cveYear = /^\d{4}$/.test(rawYear) ? rawYear : cveYearFromId(sel);
     return {
       sel,
       query: params.get("q") || "",
       filter: params.get("f") || "",
       cveVersion: params.get("ver") || "",
+      cveYear,
       listCollapsed: hashBool(params, "lc"),
       title: sel ? `CVE · ${sel}` : "CVEs",
     };
   },
   toHash: (tab, params) => {
     setIf(params, "id", tab.sel);
+    setIf(params, "year", tab.cveYear);
     setIf(params, "ver", tab.cveVersion);
     setIf(params, "q", tab.query);
     setIf(params, "f", tab.filter);
     setIf(params, "lc", tab.listCollapsed);
   },
-  navKey: (tab) => `${tab.sel || ""}:${tab.cveVersion || ""}`,
+  navKey: (tab) => `${tab.sel || ""}:${tab.cveYear || ""}:${tab.cveVersion || ""}`,
 });

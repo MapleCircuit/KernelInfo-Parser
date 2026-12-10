@@ -14,6 +14,7 @@ import { contextMenu } from "../../components/context_menu.js";
 import { COLLAPSE_ICON } from "../../utils/icons.js";
 import { hasFeature } from "../../utils/projects.js";
 import { buildDeepLink } from "../../tab_routes.js";
+import { cveYearFromId } from "../../routes.js";
 import { generateImpactMap } from "../nodemap/impact_map.js";
 import { safeHttpUrl } from "../../utils/url_safety.js";
 
@@ -820,7 +821,9 @@ export class CommitsView {
     const cve = e.target.closest(".rel-cve[data-cve]");
     if (cve && hasFeature(this.api?.repo, "cve")) {
       e.preventDefault();
-      state.openTab({ type: "cve", title: `CVE · ${cve.dataset.cve}`, sel: cve.dataset.cve, forceNew: forceNew || e.ctrlKey || e.metaKey });
+      const cveId = cve.dataset.cve;
+      const cveYear = cveYearFromId(cveId);
+      state.openTab({ type: "cve", title: `CVE · ${cveId}`, sel: cveId, ...(cveYear ? { cveYear } : {}), forceNew: forceNew || e.ctrlKey || e.metaKey });
       return true;
     }
     const mail = e.target.closest(".rel-mail[data-mid]");

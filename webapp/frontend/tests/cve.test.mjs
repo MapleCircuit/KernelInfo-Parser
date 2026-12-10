@@ -20,7 +20,9 @@ globalThis.setTimeout = (...args) => {
 
 await import("../js/routes.js");
 const { tabRoute } = await import("../js/tab_routes.js");
-const { isTabFeatureEnabled, setProjects } = await import("../js/utils/projects.js");
+const { state } = await import("../js/state.js");
+const { urlSync } = await import("../js/url_sync.js");
+const { setProjects, isTabFeatureEnabled } = await import("../js/utils/projects.js");
 const {
   SETUP_HTML,
   NOT_INGESTED_HTML,
@@ -40,14 +42,15 @@ const {
 } = await import("../js/views/cve/cve_view.js");
 const { filterRows, parseChips } = await import("../js/views/sections/section_model.js");
 
-test("tabRoute('cve') roundtrips id/sel/cve aliases, ver, q, f, lc and navKey", () => {
+test("tabRoute('cve') roundtrips id/sel/cve aliases, year, ver, q, f, lc and navKey", () => {
   const route = tabRoute("cve");
   assert.ok(route);
   assert.equal(route.badge, "[V]");
-  assert.deepEqual(route.keys, ["sel", "query", "filter", "cveVersion", "listCollapsed"]);
+  assert.deepEqual(route.keys, ["sel", "query", "filter", "cveVersion", "cveYear", "listCollapsed"]);
 
-  const fromId = route.fromHash(new URLSearchParams("id=CVE-2024-12345&ver=6.6.15&q=net&f=kev,high&lc=1"));
+  const fromId = route.fromHash(new URLSearchParams("id=CVE-2024-12345&year=2024&ver=6.6.15&q=net&f=kev,high&lc=1"));
   assert.equal(fromId.sel, "CVE-2024-12345");
+  assert.equal(fromId.cveYear, "2024");
   assert.equal(fromId.cveVersion, "6.6.15");
   assert.equal(fromId.query, "net");
   assert.equal(fromId.filter, "kev,high");
@@ -56,23 +59,27 @@ test("tabRoute('cve') roundtrips id/sel/cve aliases, ver, q, f, lc and navKey", 
 
   const fromSel = route.fromHash(new URLSearchParams("sel=CVE-2024-99999"));
   assert.equal(fromSel.sel, "CVE-2024-99999");
+  assert.equal(fromSel.cveYear, "2024");
 
   const fromCve = route.fromHash(new URLSearchParams("cve=CVE-2023-0001"));
   assert.equal(fromCve.sel, "CVE-2023-0001");
+  assert.equal(fromCve.cveYear, "2023");
 
   const empty = route.fromHash(new URLSearchParams(""));
   assert.equal(empty.sel, "");
+  assert.equal(empty.cveYear, "");
   assert.equal(empty.title, "CVEs");
 
   const out = new URLSearchParams();
   route.toHash(fromId, out);
   assert.equal(out.get("id"), "CVE-2024-12345");
+  assert.equal(out.get("year"), "2024");
   assert.equal(out.get("ver"), "6.6.15");
   assert.equal(out.get("q"), "net");
   assert.equal(out.get("f"), "kev,high");
   assert.equal(out.get("lc"), "1");
 
-  assert.equal(route.navKey(fromId), "CVE-2024-12345:6.6.15");
+  assert.equal(route.navKey(fromId), "CVE-2024-12345:2024:6.6.15");
 });
 
 test("isTabFeatureEnabled gates 'cve' per project", () => {
@@ -211,6 +218,7 @@ function makeFakeCveHost() {
   listEl.querySelector = (sel) => vlEls[sel] || null;
   const els = {
     ".sv-container": mk("div"),
+    ".cve-year-select": mk("select"),
     ".sv-search": mk("input"),
     ".cve-version-input": mk("input"),
     ".sv-chips": mk("div"),
@@ -230,8 +238,12 @@ function makeFakeCveHost() {
     querySelector: (sel) => els[sel] || null,
     querySelectorAll: () => [],
   };
-  return { containerEl, detailEl: els[".sv-detail"] };
+  return { containerEl, detailEl: els[".sv-detail"], els, vlRows: vlEls[".vl-rows"] };
 }
+
+const flush = async (n = 8) => {
+  for (let i = 0; i < n; i++) await Promise.resolve();
+};
 
 test("CveView fetches detail immediately when sel is set and skips list fetch when listCollapsed", async () => {
   const { containerEl, detailEl } = makeFakeCveHost();
@@ -241,7 +253,7 @@ test("CveView fetches detail immediately when sel is set and skips list fetch wh
   view.api = {
     async getCveList() {
       calls.list++;
-      return { configured: true, ingested: true, total: 0, cves: [] };
+      return { configured: true, ingested: true, year: 2024, years: [2024], total: 0, cves: [] };
     },
     async getCveDetail(cveId, release) {
       calls.detail.push({ cveId, release });
@@ -260,7 +272,145 @@ test("CveView fetches detail immediately when sel is set and skips list fetch wh
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(calls.list, 0);
+  assert.equal(view.selectedYear, "2024");
   assert.deepEqual(calls.detail, [{ cveId: "CVE-2024-55555", release: "" }]);
   assert.match(detailEl.innerHTML, /Fast detail/);
   view.dispose();
+});
+
+test("CveView populates mandatory year selector without All years, defaults to latest, and switches years cleanly", async () => {
+  const { containerEl, els } = makeFakeCveHost();
+  const listCalls = [];
+  const rowsByYear = {
+    2025: [{ id: "CVE-2025-0001", title: "2025 bug", kind: "cna", score: 7.5, cwes: [], files: [] }],
+    2024: [{ id: "CVE-2024-0002", title: "2024 bug", kind: "commit", score: 5.0, cwes: [], files: [] }],
+  };
+  const tab = { id: "tab-cve-yr", type: "cve", title: "CVEs" };
+  state.panes = [{ id: "p1", activeTabId: tab.id, tabs: [tab] }];
+  state.activePaneId = "p1";
+
+  const view = new CveView();
+  view.api = {
+    async getCveList(opts) {
+      listCalls.push(opts);
+      const yr = Number(opts.year || 2025);
+      const cves = rowsByYear[yr] || [];
+      return { configured: true, ingested: true, year: yr, years: [2025, 2024], total: cves.length, cves };
+    },
+    async getCveDetail(cveId) {
+      return { id: cveId, title: `Detail ${cveId}`, description: "ok" };
+    },
+  };
+
+  view.render(containerEl, tab);
+  await flush();
+
+  assert.equal(listCalls.length, 1);
+  assert.equal(listCalls[0].year, "");
+  assert.equal(view.selectedYear, "2025");
+  assert.equal(tab.cveYear, "2025");
+  const yearSelect = els[".cve-year-select"];
+  assert.equal(yearSelect.disabled, false);
+  assert.equal(yearSelect.value, "2025");
+  assert.match(yearSelect.innerHTML, /<option value="2025">2025<\/option><option value="2024">2024<\/option>/);
+  assert.doesNotMatch(yearSelect.innerHTML, /all/i);
+  assert.deepEqual(view.rows.map((r) => r.id), ["CVE-2025-0001"]);
+
+  // Switch year to 2024
+  yearSelect.value = "2024";
+  yearSelect.dispatchEvent({ type: "change" });
+  await flush();
+
+  assert.equal(listCalls.length, 2);
+  assert.equal(listCalls[1].year, "2024");
+  assert.equal(view.selectedYear, "2024");
+  assert.equal(tab.cveYear, "2024");
+  assert.deepEqual(view.rows.map((r) => r.id), ["CVE-2024-0002"]);
+  view.dispose();
+});
+
+test("CveView falls back to latest year when persisted year is absent and switches year on cross-year CVE ID search", async () => {
+  const { containerEl, els, detailEl } = makeFakeCveHost();
+  const listCalls = [];
+  const detailCalls = [];
+  const rowsByYear = {
+    2026: [{ id: "CVE-2026-0001", title: "2026 issue", kind: "cna", score: 8.0, cwes: [], files: [] }],
+    2024: [{ id: "CVE-2024-9876", title: "2024 target", kind: "cna", score: 7.2, cwes: [], files: [] }],
+  };
+  const tab = { id: "tab-cve-fb", type: "cve", title: "CVEs", cveYear: "2019" };
+  state.panes = [{ id: "p1", activeTabId: tab.id, tabs: [tab] }];
+  state.activePaneId = "p1";
+
+  const view = new CveView();
+  view.api = {
+    async getCveList(opts) {
+      listCalls.push(opts);
+      const yr = Number(opts.year || 2026);
+      const cves = rowsByYear[yr] || [];
+      return { configured: true, ingested: true, year: yr, years: [2026, 2024], total: cves.length, cves };
+    },
+    async getCveDetail(cveId) {
+      detailCalls.push(cveId);
+      return { id: cveId, title: `Loaded ${cveId}`, description: "Found cross-year" };
+    },
+  };
+
+  view.render(containerEl, tab);
+  await flush();
+
+  // Stale year 2019 triggers fallback to latest year 2026
+  assert.deepEqual(listCalls.map((c) => c.year), ["2019", "2026"]);
+  assert.equal(view.selectedYear, "2026");
+  assert.equal(tab.cveYear, "2026");
+
+  // Search explicit CVE-2024-9876 from another year via Enter
+  const searchInput = els[".sv-search"];
+  searchInput.value = "CVE-2024-9876";
+  searchInput.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flush();
+
+  assert.equal(view.selectedYear, "2024");
+  assert.equal(els[".cve-year-select"].value, "2024");
+  assert.equal(tab.cveYear, "2024");
+  assert.equal(tab.sel, "CVE-2024-9876");
+  assert.equal(listCalls.at(-1).year, "2024");
+  assert.deepEqual(detailCalls, ["CVE-2024-9876"]);
+  assert.match(detailEl.innerHTML, /Loaded CVE-2024-9876/);
+  assert.match(els[".sv-list"].querySelector(".vl-rows").innerHTML, /vl-row selected.*CVE-2024-9876/);
+  view.dispose();
+});
+
+test("CveView handles empty DB without errors or redundant fetches and urlSync deep links switch year", async () => {
+  const { containerEl, els } = makeFakeCveHost();
+  let calls = 0;
+  const tab = { id: "tab-cve-empty", type: "cve", title: "CVEs" };
+  state.panes = [{ id: "p1", activeTabId: tab.id, tabs: [tab] }];
+  state.activePaneId = "p1";
+
+  const view = new CveView();
+  view.api = {
+    async getCveList() {
+      calls++;
+      return { configured: true, ingested: true, year: null, years: [], total: 0, cves: [] };
+    },
+    async getCveDetail() {
+      return {};
+    },
+  };
+  view.render(containerEl, tab);
+  await flush();
+
+  assert.equal(calls, 1);
+  assert.equal(els[".cve-year-select"].disabled, true);
+  assert.equal(els[".sv-status"].textContent, "No CVE records in database.");
+  view.dispose();
+
+  // Deep link to CVE-2023-4444 updates existing CVE tab's cveYear to 2023
+  state.currentRepo = "linux";
+  state.panes = [{ id: "p1", activeTabId: "t1", tabs: [{ id: "t1", type: "cve", title: "CVEs", cveYear: "2026" }] }];
+  state.activePaneId = "p1";
+  urlSync.applyHash("repo=linux&tab=cve&id=CVE-2023-4444");
+  const active = state.getActiveTab();
+  assert.equal(active.sel, "CVE-2023-4444");
+  assert.equal(active.cveYear, "2023");
 });

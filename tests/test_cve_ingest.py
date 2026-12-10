@@ -49,14 +49,16 @@ class TestRows(unittest.TestCase):
     def test_record_and_commit_rows(self) -> None:
         rec = cr.parse_record(cna_record("CVE-2024-0001"))
         row = ci.record_row("cves/2024/0xxx/CVE-2024-0001.json", rec)
-        self.assertEqual(row[:7], ("CVE-2024-0001", cr.KINDS["cna"], 1714521600, 0, 78, 0, "cves/2024/0xxx/CVE-2024-0001.json"))
-        self.assertEqual(json.loads(zlib.decompress(row[8])), json.loads(json.dumps(rec)))
+        self.assertEqual(row[:8], ("CVE-2024-0001", 2024, cr.KINDS["cna"], 1714521600, 0, 78, 0, "cves/2024/0xxx/CVE-2024-0001.json"))
+        self.assertEqual(json.loads(zlib.decompress(row[9])), json.loads(json.dumps(rec)))
         self.assertEqual(sorted(ci.commit_rows(rec)), sorted([(FIX, cr.ROLE_FIX, "CVE-2024-0001"), (INTRO, cr.ROLE_INTRODUCED, "CVE-2024-0001"),
                                                               (STABLE_FIX, cr.ROLE_FIX, "CVE-2024-0001")]))
         other = cr.parse_record(other_record("CVE-2016-5195", "Linux kernel before 4.8.3",
                                              ["https://git.kernel.org/linus/" + FIX[:12]]))
         self.assertEqual(ci.commit_rows(other), [(FIX[:12], cr.ROLE_FIX, "CVE-2016-5195")])
-        self.assertEqual(ci.record_row("x", other)[5], 1, "listed in CISA's KEV")
+        other_row = ci.record_row("x", other)
+        self.assertEqual(other_row[1], 2016)
+        self.assertEqual(other_row[6], 1, "listed in CISA's KEV")
 
     def test_cve_short_sha_and_cwe(self) -> None:
         data = {
@@ -124,8 +126,8 @@ class TestIngest(unittest.TestCase):
             head1 = self.commit(tmp)
 
             db = cve_db()
-            db.insert_rows("m_cve", ["cve_id", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
-                           [("CVE-1999-0001", 1, 0, 0, 0, 0, "old.json", "stale", b"")])
+            db.insert_rows("m_cve", ["cve_id", "year", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
+                           [("CVE-1999-0001", 1999, 1, 0, 0, 0, 0, "old.json", "stale", b"")])
             db.insert_rows("m_cve_commit", ["commit_hash", "role", "cve_id"], [("a" * 40, 1, "CVE-1999-0001")])
             res = ci.ingest(db, repo)
             self.assertEqual((res["state"], res["layout"], res["records"]), ("full", "cvelist", 2))
@@ -206,8 +208,8 @@ class TestCommitPrefixes(unittest.TestCase):
         db = cve_db()
         db.insert_rows("m_cve_commit_hash", ["repo_id", "prefix", "commit_hash"], [(7, "abcdef012345", b"\x01" * 20)])
         db.insert_rows("m_cve_file", ["cve_id", "file_path"], [("CVE-1", "a.c")])
-        db.insert_rows("m_cve", ["cve_id", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
-                       [("CVE-1", 1, 0, 0, 0, 0, "p", "t", b"")])
+        db.insert_rows("m_cve", ["cve_id", "year", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
+                       [("CVE-1", 0, 1, 0, 0, 0, 0, "p", "t", b"")])
         db.insert_rows("m_cve_release", ["segment_id", "cve_id", "state", "basis", "fixed_here"], [(1, "CVE-1", 1, 1, 0)])
         db.insert_rows("m_cve_release_state", ["segment_id", "repo_id", "tag_hash", "cve_head", "cve_layout", "cve_format", "rel_format", "built_at", "max_segment_id"],
                        [(1, 7, b"\x01" * 20, b"\x02" * 20, "cvelist", 4, 1, 100, 1)])

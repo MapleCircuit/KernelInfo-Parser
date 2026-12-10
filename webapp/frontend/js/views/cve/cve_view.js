@@ -1,6 +1,6 @@
 /**
- * cve_view.js - Independent CVE tab (`type: "cve"`): release-independent catalog of all ingested
- * Linux kernel CVEs, with version filtering, fast deep-linked detail lookup, and on-demand release checking.
+ * cve_view.js - Independent CVE tab (`type: "cve"`): single-year scoped catalog of ingested
+ * Linux kernel CVEs, with mandatory year selector, version filtering, fast detail lookup, and release checking.
  */
 import { api } from "../../api.js";
 import { state } from "../../state.js";
@@ -10,6 +10,7 @@ import { VirtualList } from "../../components/virtual_list.js";
 import { COLLAPSE_ICON } from "../../utils/icons.js";
 import { copyToClipboard } from "../../utils/clipboard.js";
 import { buildDeepLink } from "../../tab_routes.js";
+import { cveYearFromId } from "../../routes.js";
 import { chipCounts, filterRows, formatChips, parseChips, toTsv } from "../sections/section_model.js";
 import { hasFeature } from "../../utils/projects.js";
 import { cveSpec, sendToNodemap } from "../nodemap/nodemap_bridge.js";
@@ -55,6 +56,9 @@ export class CveView {
     this.list = null;
     this.rows = [];
     this.filtered = [];
+    this.availableYears = [];
+    this.selectedYear = "";
+    this._pendingCveId = "";
     this.listSeq = 0;
     this.detailSeq = 0;
     this.abort = null;
@@ -65,12 +69,33 @@ export class CveView {
     this.checkedRelease = "";
   }
 
-  persist(patch) {
+  persist(patch, { replace } = {}) {
     if (!this.containerEl?.isConnected) return;
-    state.updateTabState(this.tabId, patch, { replace: !("sel" in patch || "cveVersion" in patch) });
+    const shouldReplace = replace ?? !("sel" in patch || "cveVersion" in patch || "cveYear" in patch);
+    state.updateTabState(this.tabId, patch, { replace: shouldReplace });
     for (const [k, v] of Object.entries(patch)) {
       if (v === null || v === undefined || v === "" || v === false) delete this.tab[k];
       else this.tab[k] = v;
+    }
+  }
+
+  renderYearSelect() {
+    const selEl = this.containerEl?.querySelector(".cve-year-select");
+    if (!selEl) return;
+    if (this.availableYears.length > 0) {
+      selEl.innerHTML = this.availableYears
+        .map((y) => `<option value="${escapeHtml(y)}">${escapeHtml(y)}</option>`)
+        .join("");
+      selEl.disabled = false;
+      selEl.value = this.availableYears.includes(this.selectedYear) ? this.selectedYear : this.availableYears[0];
+    } else if (this.selectedYear) {
+      selEl.innerHTML = `<option value="${escapeHtml(this.selectedYear)}">${escapeHtml(this.selectedYear)}</option>`;
+      selEl.disabled = false;
+      selEl.value = this.selectedYear;
+    } else {
+      selEl.innerHTML = '<option value="">—</option>';
+      selEl.disabled = true;
+      selEl.value = "";
     }
   }
 
@@ -85,6 +110,14 @@ export class CveView {
     this.tabId = tabData.id;
     this.tab = tabData;
     this.version = tabData.version || "";
+    this.availableYears = [];
+    this._pendingCveId = "";
+    const rawTabYear = /^\d{4}$/.test(String(tabData.cveYear || "").trim()) ? String(tabData.cveYear).trim() : "";
+    const selYear = cveYearFromId(tabData.sel);
+    this.selectedYear = rawTabYear || selYear || "";
+    if (this.selectedYear && !tabData.cveYear) {
+      this.tab.cveYear = this.selectedYear;
+    }
     this.checkedRelease = "";
 
     containerEl.innerHTML = `
@@ -95,6 +128,7 @@ export class CveView {
         <div class="sv-list-col">
           <div class="sv-head">
             <div class="sv-controls">
+              <select class="cve-year-select" aria-label="CVE year" title="Filter CVEs by ID year"></select>
               <input type="search" class="sv-search" placeholder="Filter…" spellcheck="false" aria-label="Filter CVEs" />
               <input type="search" class="cve-version-input" placeholder="Version (e.g. 6.6.15)" spellcheck="false" aria-label="Filter by kernel version" />
               <button type="button" class="code-btn sv-download" title="Download the filtered list (TSV)">⬇</button>
@@ -109,14 +143,64 @@ export class CveView {
         <div class="sv-detail-col"><div class="sv-detail"><div class="sv-empty">Select a CVE.</div></div></div>
       </div>`;
 
+    const yearSelect = containerEl.querySelector(".cve-year-select");
+    this.renderYearSelect();
+    yearSelect?.addEventListener("change", () => {
+      const nextYear = String(yearSelect.value || "").trim();
+      if (!/^\d{4}$/.test(nextYear) || nextYear === this.selectedYear) return;
+      this.selectedYear = nextYear;
+      this._pendingCveId = "";
+      const patch = { cveYear: nextYear };
+      const qm = /^(CVE-(\d{4})-\d{4,})$/i.exec((this.tab.query || "").trim());
+      if (qm && qm[2] !== nextYear) {
+        patch.query = "";
+        q.value = "";
+      }
+      this.persist(patch);
+      this.loadList();
+    });
+
     const q = containerEl.querySelector(".sv-search");
     q.value = tabData.query || "";
+    const handleQueryChange = () => {
+      const qStr = q.value.trim();
+      this.persist({ query: qStr });
+      const m = /^(CVE-(\d{4})-\d{4,})$/i.exec(qStr);
+      if (m) {
+        const cveId = m[1].toUpperCase();
+        const targetYear = m[2];
+        if (targetYear !== this.selectedYear && (!this.availableYears.length || this.availableYears.includes(targetYear))) {
+          this._pendingCveId = cveId;
+          this.selectedYear = targetYear;
+          this.persist({ cveYear: targetYear, sel: cveId, title: `CVE · ${cveId}` });
+          this.renderYearSelect();
+          this.loadList();
+          return;
+        }
+        if (this.rows.some((r) => r.id === cveId)) {
+          this.persist({ sel: cveId, title: `CVE · ${cveId}` });
+          this.applyFilter();
+          this.showDetail(cveId, this.checkedRelease || this.tab.cveVersion || "");
+          return;
+        }
+        if (this.availableYears.length && !this.availableYears.includes(targetYear)) {
+          this.applyFilter();
+          this.showDetail(cveId, this.checkedRelease || this.tab.cveVersion || "");
+          return;
+        }
+      }
+      this.applyFilter();
+    };
     q.addEventListener("input", () => {
       clearTimeout(this.queryTimer);
-      this.queryTimer = setTimeout(() => {
-        this.persist({ query: q.value.trim() });
-        this.applyFilter();
-      }, 150);
+      this.queryTimer = setTimeout(handleQueryChange, 150);
+    });
+    q.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        clearTimeout(this.queryTimer);
+        this.queryTimer = null;
+        handleQueryChange();
+      }
     });
 
     const verInput = containerEl.querySelector(".cve-version-input");
@@ -142,8 +226,9 @@ export class CveView {
 
     containerEl.querySelector(".sv-download").onclick = () => {
       const text = cveTsv(this.filtered);
+      const yearTag = this.selectedYear ? `-${this.selectedYear}` : "";
       const verTag = this.tab.cveVersion ? `-${this.tab.cveVersion.replace(/[^A-Za-z0-9._-]/g, "_")}` : "";
-      downloadText(`cves${verTag}.tsv`, text, "text/plain");
+      downloadText(`cves${yearTag}${verTag}.tsv`, text, "text/plain");
       toast.success(`Downloaded ${this.filtered.length} CVEs`);
     };
 
@@ -200,7 +285,7 @@ export class CveView {
     let res;
     try {
       res = await (this.api || api).getCveList(
-        { version: this.tab.cveVersion || "" },
+        { year: this.selectedYear || "", version: this.tab.cveVersion || "" },
         { signal: this.abort.signal },
       );
     } catch (err) {
@@ -214,6 +299,9 @@ export class CveView {
     this.result = res || {};
     const summary = this.containerEl.querySelector(".sv-summary");
     if (res?.configured === false || res?.ingested === false) {
+      this.availableYears = [];
+      this.selectedYear = "";
+      this.renderYearSelect();
       this.rows = [];
       summary.hidden = false;
       summary.innerHTML = res.configured === false ? SETUP_HTML : NOT_INGESTED_HTML;
@@ -223,8 +311,39 @@ export class CveView {
     }
     summary.hidden = true;
     summary.innerHTML = "";
+    const years = Array.isArray(res?.years)
+      ? res.years.map((y) => String(y)).filter((y) => /^\d{4}$/.test(y))
+      : [];
+    this.availableYears = years;
+    if (years.length === 0) {
+      this.selectedYear = "";
+      this.persist({ cveYear: "" }, { replace: true });
+      this.renderYearSelect();
+      this.rows = [];
+      this.applyFilter();
+      return;
+    }
+    if (!this.selectedYear) {
+      const resolved = res?.year != null && years.includes(String(res.year)) ? String(res.year) : years[0];
+      this.selectedYear = resolved;
+      this.persist({ cveYear: resolved }, { replace: true });
+    } else if (!years.includes(this.selectedYear)) {
+      const fallback = years[0];
+      this.selectedYear = fallback;
+      this.persist({ cveYear: fallback }, { replace: true });
+      this.renderYearSelect();
+      if (String(res?.year ?? "") !== fallback) {
+        return this.loadList();
+      }
+    }
+    this.renderYearSelect();
     this.rows = res.cves || [];
-    this.applyFilter({ keepSelection: true });
+    const pendingId = this._pendingCveId;
+    this._pendingCveId = "";
+    this.applyFilter({ keepSelection: !pendingId });
+    if (pendingId) {
+      this.showDetail(pendingId, this.checkedRelease || this.tab.cveVersion || "");
+    }
   }
 
   applyFilter({ keepSelection = false } = {}) {
@@ -239,15 +358,20 @@ export class CveView {
     this.list?.setRows(this.filtered, { keepScroll: keepSelection, selectKey: this.tab.sel || null });
     const r = this.result || {};
     if (r.configured === false || r.ingested === false) return;
+    if (Array.isArray(r.years) && r.years.length === 0 && !this.rows.length) {
+      this.setStatus("No CVE records in database.");
+      return;
+    }
     const total = r.total ?? this.rows.length;
     const shown = this.filtered.length === this.rows.length
       ? `${this.rows.length.toLocaleString("en-US")}`
       : `${this.filtered.length.toLocaleString("en-US")} of ${this.rows.length.toLocaleString("en-US")}`;
     const source = r.layout === "vulns" ? "vulns.git" : "CVE list";
+    const yearNote = this.selectedYear ? `${this.selectedYear} · ` : "";
     const verNote = this.tab.cveVersion ? ` · version ${this.tab.cveVersion}` : "";
     this.setStatus(this.rows.length || total
-      ? `${shown}${total > this.rows.length ? ` (of ${total.toLocaleString("en-US")})` : ""}${verNote} · ${source}${r.head ? ` ${String(r.head).slice(0, 12)}` : ""}`
-      : `No CVE records match.${verNote}`);
+      ? `${yearNote}${shown}${total > this.rows.length ? ` (of ${total.toLocaleString("en-US")})` : ""}${verNote} · ${source}${r.head ? ` ${String(r.head).slice(0, 12)}` : ""}`
+      : `${yearNote}No CVE records match.${verNote}`);
   }
 
   selectRow(row, forceNew = false) {
@@ -257,6 +381,7 @@ export class CveView {
         type: "cve",
         title: `CVE · ${key}`,
         sel: key,
+        cveYear: this.selectedYear || cveYearFromId(key) || "",
         cveVersion: this.tab.cveVersion || "",
         forceNew: true,
       });
@@ -310,6 +435,8 @@ export class CveView {
       if (repo) p.set("repo", repo);
       p.set("tab", "cve");
       p.set("id", cveId);
+      const yr = cveYearFromId(cveId) || this.selectedYear;
+      if (yr) p.set("year", yr);
       copyToClipboard(buildDeepLink(p)).then((ok) => {
         if (ok) toast.success(`Copied link to ${cveId}`);
         else toast.error("Failed to copy link to clipboard");

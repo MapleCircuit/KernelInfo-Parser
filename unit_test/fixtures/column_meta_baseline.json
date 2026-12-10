@@ -893,10 +893,11 @@
   },
   "m_cve": {
     "binary": [
-      8
+      9
     ],
     "est_bytes": [
       26,
+      2,
       1,
       4,
       4,
@@ -908,7 +909,7 @@
     ],
     "has_auto_increment": false,
     "large": [
-      8
+      9
     ],
     "not_null": [
       0,
@@ -919,7 +920,8 @@
       5,
       6,
       7,
-      8
+      8,
+      9
     ],
     "primary": [
       0

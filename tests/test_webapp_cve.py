@@ -201,8 +201,8 @@ class TestCveFromDatabase(unittest.TestCase):
         self.db = MockDB(use_global=False)
         self.db.insert_rows("m_cve_source", ["name", "layout", "head", "format", "records", "built_at"],
                             [("cvelistV5", "cvelist", bytes.fromhex("e" * 40), cs.RECORD_FORMAT, 2, 1700000000)])
-        self.db.insert_rows("m_cve", ["cve_id", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
-                            [(r["id"], 0, 0, 0, 0, 0, "", "", zlib.compress(json.dumps(r).encode())) for r in (rec, other)])
+        self.db.insert_rows("m_cve", ["cve_id", "year", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
+                            [(r["id"], cs.cve_year(r["id"]), 0, 0, 0, 0, 0, "", "", zlib.compress(json.dumps(r).encode())) for r in (rec, other)])
         self.db.insert_rows("m_cve_commit", ["commit_hash", "role", "cve_id"], [
             (FIX, cs.ROLE_FIX, "CVE-2024-0001"), (INTRO, cs.ROLE_INTRODUCED, "CVE-2024-0001"),
             (FIX[:12], cs.ROLE_FIX, "CVE-2016-5195"), (STABLE_FIX, cs.ROLE_FIX, "CVE-2024-0001")])
@@ -214,15 +214,11 @@ class TestCveFromDatabase(unittest.TestCase):
 
         self.patch = patch.object(cs, "get_reader", reader)
         self.patch.start()
-        cs._SOURCE.update(checked=0.0, row=None)
-        cs._MEM.update(built_at=None, head=None, records={})
-        cs._CATALOG.update(built_at=None, head=None, rows=[])
+        cs.clear_cache()
 
     def tearDown(self) -> None:
         self.patch.stop()
-        cs._SOURCE.update(checked=0.0, row=None)
-        cs._MEM.update(built_at=None, head=None, records={})
-        cs._CATALOG.update(built_at=None, head=None, rows=[])
+        cs.clear_cache()
 
     def test_status_and_records(self) -> None:
         st = cs.status()
@@ -386,6 +382,14 @@ class TestCveCatalogAndEndpoints(unittest.TestCase):
             "files": ["mm/slub.c"], "references": [], "cvss": {"score": 5.5, "severity": "MEDIUM"},
             "kev": None, "exploitation": None, "cwes": ["CWE-476"],
         }
+        self.cna_2025_second = {
+            "id": "CVE-2025-0002", "kind": "commit", "title": "net: 2025 commit fix",
+            "description": "Commit fix in 2025", "published": "2025-02-01", "updated": "2025-02-01",
+            "ranges": [{"introduced": None, "fixed": FIX, "files": ["net/core/dev.c"]}],
+            "entries": [],
+            "files": ["net/core/dev.c"], "references": [], "cvss": {"score": 8.1, "severity": "HIGH"},
+            "kev": "2025-03-01", "exploitation": None, "cwes": ["CWE-416"],
+        }
         self.commit_rec = cs.parse_record(other_record(
             "CVE-2016-5195", "Dirty COW in the Linux kernel before 4.8.3",
             [f"https://github.com/torvalds/linux/commit/{FIX[:12]}"],
@@ -396,79 +400,138 @@ class TestCveCatalogAndEndpoints(unittest.TestCase):
 
         self.db = MockDB(use_global=False)
         self.db.insert_rows("m_cve_source", ["name", "layout", "head", "format", "records", "built_at"],
-                            [("cvelistV5", "cvelist", bytes.fromhex("e" * 40), cs.RECORD_FORMAT, 4, 1700000000)])
+                            [("cvelistV5", "cvelist", bytes.fromhex("e" * 40), cs.RECORD_FORMAT, 5, 1700000000)])
         self.db.insert_rows(
             "m_cve",
-            ["cve_id", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
-            [(r["id"], 0, 0, 0, 0, 0, "", "", zlib.compress(json.dumps(r).encode()))
-             for r in (self.cna_fixed, self.cna_unfixed, self.commit_rec, self.text_rec)],
+            ["cve_id", "year", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
+            [(r["id"], cs.cve_year(r["id"]), 0, 0, 0, 0, 0, "", "", zlib.compress(json.dumps(r).encode()))
+             for r in (self.cna_fixed, self.cna_unfixed, self.cna_2025_second, self.commit_rec, self.text_rec)],
         )
         self.patch = patch.object(cs, "get_reader", lambda: self.db.reader())
         self.patch.start()
-        cs._SOURCE.update(checked=0.0, row=None)
-        cs._MEM.update(built_at=None, head=None, records={})
-        cs._CATALOG.update(built_at=None, head=None, rows=[])
+        cs.clear_cache()
 
     def tearDown(self) -> None:
         self.patch.stop()
-        cs._SOURCE.update(checked=0.0, row=None)
-        cs._MEM.update(built_at=None, head=None, records={})
-        cs._CATALOG.update(built_at=None, head=None, rows=[])
+        cs.clear_cache()
 
     def test_catalog_ingested_filtering_and_pagination(self) -> None:
+        # Omitting year defaults server-side to the newest year in DB (2025)
         res = cs.catalog()
         self.assertTrue(res["configured"])
         self.assertTrue(res["ingested"])
-        self.assertEqual(res["total"], 4)
+        self.assertEqual(res["year"], 2025)
+        self.assertEqual(res["years"], [2025, 2024, 2016, 2014])
+        self.assertEqual(res["total"], 2)
         self.assertEqual(res["counts"], {
-            "total": 4, "cna": 2, "commit": 1, "text": 1, "kev": 2, "high": 3, "unfixed": 1,
+            "total": 2, "cna": 1, "commit": 1, "text": 0, "kev": 1, "high": 1, "unfixed": 1,
         })
-        self.assertEqual([c["id"] for c in res["cves"]],
-                         ["CVE-2025-0001", "CVE-2024-0002", "CVE-2016-5195", "CVE-2014-3180"])
-        self.assertEqual(res["cves"][1]["versions"], "5.4.262–<5.4.269, 6.5–<6.8")
-        self.assertEqual(res["cves"][1]["cwes"], ["CWE-416"])
-        self.assertEqual(res["cves"][1]["files"], ["net/core/x.c"])
+        self.assertEqual([c["id"] for c in res["cves"]], ["CVE-2025-0002", "CVE-2025-0001"])
 
-        # kind filter
-        self.assertEqual([c["id"] for c in cs.catalog(kind="commit")["cves"]], ["CVE-2016-5195"])
-        # q filter (multi-word across fields: cwe + file)
-        self.assertEqual([c["id"] for c in cs.catalog(q="cwe-476 slub.c")["cves"]], ["CVE-2025-0001"])
-        # version filter (pure tuple math, with/without v)
-        self.assertEqual([c["id"] for c in cs.catalog(version="v6.6")["cves"]], ["CVE-2024-0002"])
-        self.assertEqual([c["id"] for c in cs.catalog(version="6.11")["cves"]], ["CVE-2025-0001"])
-        self.assertEqual(cs.catalog(version="not-a-version")["total"], 0)
-        # pagination preserves total and full counts
-        page = cs.catalog(offset=1, limit=2)
-        self.assertEqual(page["total"], 4)
-        self.assertEqual([c["id"] for c in page["cves"]], ["CVE-2024-0002", "CVE-2016-5195"])
+        # Explicit year=2024 strictly scopes rows, counts, and filters to 2024
+        res_2024 = cs.catalog(year=2024)
+        self.assertEqual(res_2024["year"], 2024)
+        self.assertEqual(res_2024["total"], 1)
+        self.assertEqual(res_2024["counts"], {
+            "total": 1, "cna": 1, "commit": 0, "text": 0, "kev": 0, "high": 1, "unfixed": 0,
+        })
+        self.assertEqual([c["id"] for c in res_2024["cves"]], ["CVE-2024-0002"])
+        self.assertEqual(res_2024["cves"][0]["versions"], "5.4.262–<5.4.269, 6.5–<6.8")
+        self.assertEqual(res_2024["cves"][0]["cwes"], ["CWE-416"])
+        self.assertEqual(res_2024["cves"][0]["files"], ["net/core/x.c"])
 
-    def test_catalog_uningested(self) -> None:
+        # kind filter scoped to year
+        self.assertEqual([c["id"] for c in cs.catalog(year=2025, kind="commit")["cves"]], ["CVE-2025-0002"])
+        self.assertEqual([c["id"] for c in cs.catalog(year=2024, kind="commit")["cves"]], [])
+        self.assertEqual([c["id"] for c in cs.catalog(year=2016, kind="commit")["cves"]], ["CVE-2016-5195"])
+        # q filter (multi-word across fields: cwe + file) scoped to year
+        self.assertEqual([c["id"] for c in cs.catalog(year=2025, q="cwe-476 slub.c")["cves"]], ["CVE-2025-0001"])
+        self.assertEqual([c["id"] for c in cs.catalog(year=2024, q="cwe-476 slub.c")["cves"]], [])
+        # version filter scoped to year
+        self.assertEqual([c["id"] for c in cs.catalog(year=2024, version="v6.6")["cves"]], ["CVE-2024-0002"])
+        self.assertEqual([c["id"] for c in cs.catalog(year=2025, version="v6.6")["cves"]], [])
+        self.assertEqual([c["id"] for c in cs.catalog(year=2025, version="6.11")["cves"]], ["CVE-2025-0001"])
+        self.assertEqual(cs.catalog(year=2025, version="not-a-version")["total"], 0)
+        # pagination preserves single-year total and counts
+        page = cs.catalog(year=2025, offset=1, limit=1)
+        self.assertEqual(page["total"], 2)
+        self.assertEqual(page["counts"]["total"], 2)
+        self.assertEqual([c["id"] for c in page["cves"]], ["CVE-2025-0001"])
+
+        # Explicit CVE-YYYY-NNNN lookup resolves across years when year is omitted, but is excluded under mismatched year
+        cross = cs.catalog(q="CVE-2016-5195")
+        self.assertEqual(cross["year"], 2016)
+        self.assertEqual([c["id"] for c in cross["cves"]], ["CVE-2016-5195"])
+        self.assertEqual(cs.catalog(year=2025, q="CVE-2016-5195")["total"], 0)
+
+    def test_catalog_uningested_and_empty_db(self) -> None:
         self.db.delete_rows("m_cve_source", None, all_rows=True)
         with patch("parser.cve.cve_ingest.repo_dir", lambda raw=None: Path("/srv/cves")):
             res = cs.catalog()
+            yrs = cs.years_payload()
         self.assertEqual(res, {
-            "configured": True, "ingested": False, "total": 0,
+            "configured": True, "ingested": False, "year": None, "years": [], "total": 0,
             "counts": {"total": 0, "cna": 0, "commit": 0, "text": 0, "kev": 0, "high": 0, "unfixed": 0},
             "cves": [],
         })
+        self.assertEqual(yrs, {"configured": True, "ingested": False, "years": [], "latest_year": None})
+
+        # Source row exists, but m_cve table is empty
+        self.db.delete_rows("m_cve", None, all_rows=True)
+        self.db.insert_rows("m_cve_source", ["name", "layout", "head", "format", "records", "built_at"],
+                            [("cvelistV5", "cvelist", bytes.fromhex("e" * 40), cs.RECORD_FORMAT, 0, 1700000001)])
+        cs.clear_cache()
+        empty_cat = cs.catalog()
+        self.assertEqual(empty_cat["ingested"], True)
+        self.assertIsNone(empty_cat["year"])
+        self.assertEqual(empty_cat["years"], [])
+        self.assertEqual(empty_cat["total"], 0)
+        self.assertEqual(empty_cat["cves"], [])
+        self.assertEqual(cs.years_payload()["years"], [])
+        self.assertIsNone(cs.years_payload()["latest_year"])
+
+    def test_invalid_year_rejected_and_cache_isolated_per_year(self) -> None:
+        from fastapi import HTTPException
+        for bad in ("abc", "all", "24", "20245", "0000", "1899", "-2024", " "):
+            with self.assertRaises(HTTPException) as ctx:
+                cs.catalog(year=bad)
+            self.assertEqual(ctx.exception.status_code, 400)
+
+        # Verify year cache isolation and that tab loads query only the single resolved year (never records())
+        with patch.object(cs, "records", side_effect=AssertionError("catalog must not scan full m_cve")):
+            y2025 = cs.catalog(year=2025)
+            y2024 = cs.catalog(year=2024)
+            y2016 = cs.catalog(year=2016)
+        self.assertEqual([c["id"] for c in y2025["cves"]], ["CVE-2025-0002", "CVE-2025-0001"])
+        self.assertEqual([c["id"] for c in y2024["cves"]], ["CVE-2024-0002"])
+        self.assertEqual([c["id"] for c in y2016["cves"]], ["CVE-2016-5195"])
+
+        # Re-read from per-year cache with DB reader blocked
+        with patch.object(cs, "get_reader", side_effect=AssertionError("should hit per-year cache")):
+            cached_2024 = cs.catalog(year=2024)
+            self.assertEqual([c["id"] for c in cached_2024["cves"]], ["CVE-2024-0002"])
 
     def test_head_change_at_same_built_at_reloads(self) -> None:
-        self.assertEqual(len(cs.records()), 4)
+        self.assertEqual(len(cs.records()), 5)
         self.db.delete_rows("m_cve", {"cve_id": "CVE-2014-3180"})
         self.db.delete_rows("m_cve_source", None, all_rows=True)
         self.db.insert_rows("m_cve_source", ["name", "layout", "head", "format", "records", "built_at"],
-                            [("cvelistV5", "cvelist", bytes.fromhex("f" * 40), cs.RECORD_FORMAT, 3, 1700000000)])
+                            [("cvelistV5", "cvelist", bytes.fromhex("f" * 40), cs.RECORD_FORMAT, 4, 1700000000)])
         cs._SOURCE.update(checked=0.0, row=None)
-        self.assertEqual(len(cs.records()), 3)
-        self.assertEqual(cs.catalog()["total"], 3)
+        self.assertEqual(len(cs.records()), 4)
+        self.assertNotIn(2014, cs.available_years())
+        self.assertEqual(cs.catalog(year=2014)["total"], 0)
 
-    def test_record_includes_version_summary(self) -> None:
-        with patch("webapp.backend.services.commit_facts.git_facts", return_value={}), \
+    def test_record_includes_version_summary_without_full_table_scan(self) -> None:
+        with patch.object(cs, "records", side_effect=AssertionError("record() must not scan full m_cve")), \
+                patch("webapp.backend.services.commit_facts.git_facts", return_value={}), \
                 patch("webapp.backend.services.commit_facts.release_badges", return_value={}), \
                 patch.object(cs.rs, "release_lookup", return_value={}):
             detail = cs.record("CVE-2024-0002")
+            old_detail = cs.record("CVE-2014-3180")
         self.assertIn("version_summary", detail)
         self.assertEqual(detail["version_summary"]["affected"], ["5.4.262–<5.4.269", "6.5–<6.8"])
+        self.assertEqual(old_detail["id"], "CVE-2014-3180")
 
     def test_router_list_before_detail_and_feature_gate(self) -> None:
         from fastapi import FastAPI
@@ -481,11 +544,31 @@ class TestCveCatalogAndEndpoints(unittest.TestCase):
         client = TestClient(app)
 
         with patch("webapp.backend.config.repo_feature_enabled", return_value=True):
-            r_list = client.get("/webapi/cve/list?kind=cna&limit=1")
+            r_years = client.get("/webapi/cve/years")
+            self.assertEqual(r_years.status_code, 200)
+            self.assertEqual(r_years.json()["years"], [2025, 2024, 2016, 2014])
+            self.assertEqual(r_years.json()["latest_year"], 2025)
+
+            r_default = client.get("/webapi/cve/list")
+            self.assertEqual(r_default.status_code, 200)
+            self.assertEqual(r_default.json()["year"], 2025)
+            self.assertEqual(r_default.json()["years"], [2025, 2024, 2016, 2014])
+            self.assertEqual(r_default.json()["total"], 2)
+
+            r_list = client.get("/webapi/cve/list?year=2025&kind=cna&limit=1")
             self.assertEqual(r_list.status_code, 200)
             body = r_list.json()
-            self.assertEqual(body["total"], 2)
+            self.assertEqual(body["year"], 2025)
+            self.assertEqual(body["total"], 1)
             self.assertEqual(len(body["cves"]), 1)
+
+            r_cross = client.get("/webapi/cve/list?q=CVE-2016-5195")
+            self.assertEqual(r_cross.status_code, 200)
+            self.assertEqual(r_cross.json()["year"], 2016)
+            self.assertEqual([c["id"] for c in r_cross.json()["cves"]], ["CVE-2016-5195"])
+
+            r_bad_year = client.get("/webapi/cve/list?year=all")
+            self.assertEqual(r_bad_year.status_code, 400)
 
             r_bad_id = client.get("/webapi/cve/not-a-cve")
             self.assertEqual(r_bad_id.status_code, 400)
@@ -493,6 +576,7 @@ class TestCveCatalogAndEndpoints(unittest.TestCase):
         with patch("webapp.backend.config.repo_feature_enabled", return_value=False):
             r_disabled = client.get("/webapi/cve/list")
             self.assertEqual(r_disabled.status_code, 403)
+            self.assertEqual(client.get("/webapi/cve/years").status_code, 403)
 
     def test_release_report_includes_cwes(self) -> None:
         with patch.object(cs.rs, "parse_tag", return_value={"pre": False, "stable": 0, "series": (6, 6)}), \
@@ -538,7 +622,7 @@ class TestCveCatalogAndEndpoints(unittest.TestCase):
             self.assertEqual(res_cold["result"]["source"], "database")
             self.assertEqual([c["id"] for c in res_cold["result"]["cves"]], ["CVE-2024-0002"])
             self.assertEqual(res_cold["result"]["counts"], {"affected": 1, "possibly": 0, "fixed": 0, "fixed_here": 0})
-            self.assertEqual(res_cold["result"]["kinds"], {"cna": 2, "commit": 1, "text": 1})
+            self.assertEqual(res_cold["result"]["kinds"], {"cna": 2, "commit": 2, "text": 1})
 
             # Warm _MEM path
             cs.records()
@@ -586,20 +670,18 @@ class TestCveCatalogAndEndpoints(unittest.TestCase):
             recs_to_add.append(rec)
         self.db.insert_rows(
             "m_cve",
-            ["cve_id", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
-            [(r["id"], 1, 0, 0, 0, 0, "", "", zlib.compress(json.dumps(r).encode())) for r in recs_to_add],
+            ["cve_id", "year", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
+            [(r["id"], cs.cve_year(r["id"]), 1, 0, 0, 0, 0, "", "", zlib.compress(json.dumps(r).encode())) for r in recs_to_add],
         )
         for cid in ("CVE-2026-9999", "CVE-2026-99270", "CVE-2026-99999", "CVE-2026-100070"):
             self.db.insert_rows("m_cve_commit", ["commit_hash", "role", "cve_id"], [(FIX, cs.ROLE_FIX, cid)])
             self.db.insert_rows("m_cve_file", ["cve_id", "file_path"], [(cid, "net/core/x.c")])
-        self.db.update_rows("m_cve_source", {"built_at": 1700000099, "records": 8}, {"name": "cvelistV5"})
-        cs._SOURCE.update(checked=0.0, row=None)
-        cs._MEM.update(built_at=None, head=None, records={})
-        cs._CATALOG.update(built_at=None, head=None, rows=[])
+        self.db.update_rows("m_cve_source", {"built_at": 1700000099, "records": 9}, {"name": "cvelistV5"})
+        cs.clear_cache()
 
         expected_desc = ["CVE-2026-100070", "CVE-2026-99999", "CVE-2026-99270", "CVE-2026-9999"]
         cat_ids = [r["id"] for r in cs.catalog()["cves"]]
-        self.assertEqual(cat_ids[:4], expected_desc)
+        self.assertEqual(cat_ids, expected_desc)
 
         with patch.object(cs.rs, "parse_tag", return_value={"pre": False, "stable": 0, "series": (6, 6)}), \
                 patch.object(cs.rs, "release_key", return_value=(6, 6)), \

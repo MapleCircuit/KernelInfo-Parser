@@ -31,12 +31,13 @@ from typing import Any
 
 from db_engine.spec import Length, NotExists, Pred, lt
 from parser.cve.cve_records import (
+    GREP_MARKERS,
     KINDS,
     RECORD_FORMAT,
+    cve_year,
     may_be_kernel,
     parse_record,
     record_commits,
-    GREP_MARKERS,
 )
 
 logger = logging.getLogger(__name__)
@@ -260,8 +261,9 @@ def record_row(path: str, rec: dict[str, Any]) -> tuple[Any, ...]:
     except (TypeError, ValueError):
         score = 0
     data = zlib.compress(json.dumps(rec, separators=(",", ":"), sort_keys=True).encode("utf-8"), 6)
-    return (rec["id"], KINDS.get(rec.get("kind"), 3), _epoch(rec.get("published") or ""), _epoch(rec.get("updated") or ""),
-            score, 1 if rec.get("kev") else 0, path[:255], str(rec.get("title") or "")[:512], data)
+    return (rec["id"], cve_year(rec["id"]), KINDS.get(rec.get("kind"), 3), _epoch(rec.get("published") or ""),
+            _epoch(rec.get("updated") or ""), score, 1 if rec.get("kev") else 0,
+            path[:255], str(rec.get("title") or "")[:512], data)
 
 
 def commit_rows(rec: dict[str, Any]) -> list[tuple[str, int, str]]:
@@ -322,7 +324,7 @@ def _insert(db: Any, records: dict[str, tuple[str, dict[str, Any]]]) -> None:
     for i in range(0, len(rows), _BATCH):
         db.insert_rows(
             "m_cve",
-            ["cve_id", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
+            ["cve_id", "year", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
             rows[i:i + _BATCH],
             on_conflict="update",
         )

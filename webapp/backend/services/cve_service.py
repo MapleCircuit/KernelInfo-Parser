@@ -23,6 +23,7 @@ import math
 import re
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -37,6 +38,7 @@ from parser.cve.cve_records import (  # noqa: F401 - re-exported for callers and
     ROLE_FIX,
     ROLE_INTRODUCED,
     cve_id_sort_key,
+    cve_year,
     description_bound,
     kernel_commits,
     parse_record,
@@ -69,6 +71,10 @@ logger = logging.getLogger(__name__)
 REPORT_FORMAT = 6
 SOURCE_TTL = 60.0
 _FULL = re.compile(r"^[0-9a-f]{40}$")
+_YEAR_RE = re.compile(r"^\d{4}$")
+_YEAR_MIN = 1990
+_YEAR_MAX = 2999
+_YEAR_CACHE_MAX = 8
 _CVSS_OP_ALIASES = {
     "<": "lt",
     "lt": "lt",
@@ -86,17 +92,19 @@ _DISK = DiskCache("cve-index", max_bytes=256 << 20, max_entries=6)
 _PREFETCH_CACHE: RepoScopedCache = RepoScopedCache(maxsize=4)
 _SOURCE: dict[str, Any] = {"checked": 0.0, "row": None}
 _MEM: dict[str, Any] = {"built_at": None, "head": None, "records": {}}
-_CATALOG: dict[str, Any] = {"built_at": None, "head": None, "rows": []}
+_YEARS: dict[str, Any] = {"built_at": None, "head": None, "years": []}
+_YEAR_CATALOG: OrderedDict[tuple[int, str, int], tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]] = OrderedDict()
 _LOCK = threading.Lock()
 
 
 def clear_cache() -> None:
-    """Clear in-memory CVE record, catalog, source, and prefetch caches."""
+    """Clear in-memory CVE record, per-year catalog, years, source, and prefetch caches."""
     _PREFETCH_CACHE.clear()
     with _LOCK:
         _SOURCE.update(checked=0.0, row=None)
         _MEM.update(built_at=None, head=None, records={})
-        _CATALOG.update(built_at=None, head=None, rows=[])
+        _YEARS.update(built_at=None, head=None, years=[])
+        _YEAR_CATALOG.clear()
 
 
 # ------------------------------------------------------------------------------------- the ingested list
@@ -159,54 +167,166 @@ def records() -> dict[str, dict[str, Any]]:
     return out
 
 
-def catalog_rows() -> list[dict[str, Any]]:
-    """Cached, id-descending summary rows for all ingested CVE records."""
+def normalize_year(year: int | str | None) -> int | None:
+    """Validate and normalize an optional 4-digit CVE year filter (`None` when omitted)."""
+    if year is None or year == "":
+        return None
+    if isinstance(year, bool):
+        raise HTTPException(status_code=400, detail=f"Invalid year: {year!r}; expected a 4-digit year")
+    raw = str(year).strip()
+    if not _YEAR_RE.fullmatch(raw):
+        raise HTTPException(status_code=400, detail=f"Invalid year: {year!r}; expected a 4-digit year")
+    val = int(raw)
+    if not (_YEAR_MIN <= val <= _YEAR_MAX):
+        raise HTTPException(status_code=400, detail=f"Year out of range: {val}; expected {_YEAR_MIN}..{_YEAR_MAX}")
+    return val
+
+
+def available_years() -> list[int]:
+    """Sorted (newest-first) 4-digit CVE ID years present in `m_cve` (cached per ingestion)."""
     src = source()
     if src is None:
         return []
     key = (src["built_at"], src["head"])
     with _LOCK:
-        if (_CATALOG["built_at"], _CATALOG["head"]) == key:
-            return _CATALOG["rows"]
-    all_recs = records()
-    rows: list[dict[str, Any]] = []
-    for rec in all_recs.values():
-        cvss = rec.get("cvss") or {}
-        summary = summarize_versions(rec)
-        rows.append({
-            "id": rec["id"],
-            "title": rec.get("title") or (rec.get("description") or "")[:160],
-            "kind": rec.get("kind", ""),
-            "published": rec.get("published", ""),
-            "score": cvss.get("score"),
-            "severity": cvss.get("severity") or "",
-            "kev": rec.get("kev"),
-            "cwes": rec.get("cwes") or [],
-            "versions": summary["text"],
-            "affected_ranges": summary["affected"],
-            "fixed_versions": summary["fixed"],
-            "unfixed": summary["unfixed"],
-            "files": (rec.get("files") or [])[:5],
-        })
-    rows.sort(key=lambda r: cve_id_sort_key(r["id"]), reverse=True)
+        if (_YEARS["built_at"], _YEARS["head"]) == key:
+            return list(_YEARS["years"])
+    with get_reader() as reader:
+        raw = reader.select_values("m_cve", "year", distinct=True, order_by=["-year"])
+    years = sorted({int(y) for y in raw if y is not None and _YEAR_MIN <= int(y) <= _YEAR_MAX}, reverse=True)
     with _LOCK:
-        _CATALOG.update(built_at=src["built_at"], head=src["head"], rows=rows)
-    return rows
+        _YEARS.update(built_at=src["built_at"], head=src["head"], years=years)
+    return list(years)
 
 
-def catalog(q: str = "", kind: str = "", version: str = "", offset: int = 0, limit: int = 50000) -> dict[str, Any]:
-    """Filterable, paginated CVE catalog built purely from ingested records (no git, no release_index)."""
+def years_payload() -> dict[str, Any]:
+    """Lightweight payload of available 4-digit CVE years (newest first)."""
+    src = source()
+    if src is None:
+        from parser.cve.cve_ingest import repo_dir
+        return {"configured": repo_dir() is not None, "ingested": False, "years": [], "latest_year": None}
+    years = available_years()
+    return {
+        "configured": True,
+        "ingested": True,
+        "head": src["head"],
+        "years": years,
+        "latest_year": years[0] if years else None,
+    }
+
+
+def _format_catalog_row(rec: dict[str, Any]) -> dict[str, Any]:
+    cvss = rec.get("cvss") or {}
+    summary = summarize_versions(rec)
+    return {
+        "id": rec["id"],
+        "title": rec.get("title") or (rec.get("description") or "")[:160],
+        "kind": rec.get("kind", ""),
+        "published": rec.get("published", ""),
+        "score": cvss.get("score"),
+        "severity": cvss.get("severity") or "",
+        "kev": rec.get("kev"),
+        "cwes": rec.get("cwes") or [],
+        "versions": summary["text"],
+        "affected_ranges": summary["affected"],
+        "fixed_versions": summary["fixed"],
+        "unfixed": summary["unfixed"],
+        "files": (rec.get("files") or [])[:5],
+    }
+
+
+def _year_catalog_data(year: int) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Cached, id-descending summary rows and version entries for a single CVE ID year."""
+    src = source()
+    if src is None:
+        return [], {}
+    key = (src["built_at"], src["head"], int(year))
+    with _LOCK:
+        cached = _YEAR_CATALOG.get(key)
+        if cached is not None:
+            _YEAR_CATALOG.move_to_end(key)
+            return cached
+    rows: list[dict[str, Any]] = []
+    entries_by_id: dict[str, list[dict[str, Any]]] = {}
+    with get_reader() as reader:
+        for r in reader.select_rows("m_cve", ["cve_id", "data"], {"year": int(year)}):
+            rec = _decode(r["data"])
+            if rec is None:
+                continue
+            rows.append(_format_catalog_row(rec))
+            entries_by_id[rec["id"]] = rec.get("entries") or []
+    rows.sort(key=lambda r: cve_id_sort_key(r["id"]), reverse=True)
+    entry = (rows, entries_by_id)
+    with _LOCK:
+        stale_keys = [k for k in _YEAR_CATALOG if k[:2] != (src["built_at"], src["head"])]
+        for k in stale_keys:
+            del _YEAR_CATALOG[k]
+        _YEAR_CATALOG[key] = entry
+        _YEAR_CATALOG.move_to_end(key)
+        while len(_YEAR_CATALOG) > _YEAR_CACHE_MAX:
+            _YEAR_CATALOG.popitem(last=False)
+    return entry
+
+
+def catalog_rows_for_year(year: int) -> list[dict[str, Any]]:
+    """Cached, id-descending summary rows for ingested CVE records of a single `year`."""
+    return _year_catalog_data(year)[0]
+
+
+def catalog(
+    q: str = "",
+    kind: str = "",
+    version: str = "",
+    year: int | str | None = None,
+    offset: int = 0,
+    limit: int = 50000,
+) -> dict[str, Any]:
+    """Filterable, paginated single-year CVE catalog built purely from `m_cve` (no full-table scan)."""
+    norm_year = normalize_year(year)
+    empty_counts = {"total": 0, "cna": 0, "commit": 0, "text": 0, "kev": 0, "high": 0, "unfixed": 0}
     src = source()
     if src is None:
         from parser.cve.cve_ingest import repo_dir
         return {
             "configured": repo_dir() is not None,
             "ingested": False,
+            "year": norm_year,
+            "years": [],
             "total": 0,
-            "counts": {"total": 0, "cna": 0, "commit": 0, "text": 0, "kev": 0, "high": 0, "unfixed": 0},
+            "counts": empty_counts,
             "cves": [],
         }
-    rows = catalog_rows()
+
+    years = available_years()
+    q_stripped = q.strip()
+    q_upper = q_stripped.upper()
+    if norm_year is not None:
+        resolved_year: int | None = norm_year
+    elif not years:
+        resolved_year = None
+    elif CVE_ID.fullmatch(q_upper):
+        resolved_year = cve_year(q_upper)
+    else:
+        resolved_year = years[0]
+
+    if resolved_year is None:
+        return {
+            "configured": True,
+            "ingested": True,
+            "head": src["head"],
+            "layout": src["layout"],
+            "year": None,
+            "years": [],
+            "total": 0,
+            "counts": empty_counts,
+            "cves": [],
+        }
+
+    if resolved_year not in years:
+        rows, entries_by_id = [], {}
+    else:
+        rows, entries_by_id = _year_catalog_data(resolved_year)
+
     counts = {
         "total": len(rows),
         "cna": sum(1 for r in rows if r["kind"] == "cna"),
@@ -226,12 +346,11 @@ def catalog(q: str = "", kind: str = "", version: str = "", offset: int = 0, lim
         if not _VERSION_TEXT.fullmatch(ver):
             filtered = []
         else:
-            all_recs = records()
             filtered = [
                 r for r in filtered
-                if version_status((all_recs.get(r["id"]) or {}).get("entries") or [], ver) == "affected"
+                if version_status(entries_by_id.get(r["id"]) or [], ver) == "affected"
             ]
-    terms = q.strip().lower().split()
+    terms = q_stripped.lower().split()
     if terms and filtered:
         filtered = [
             r for r in filtered
@@ -252,6 +371,8 @@ def catalog(q: str = "", kind: str = "", version: str = "", offset: int = 0, lim
         "ingested": True,
         "head": src["head"],
         "layout": src["layout"],
+        "year": resolved_year,
+        "years": years,
         "total": len(filtered),
         "counts": counts,
         "cves": filtered[offset:offset + limit],
@@ -847,12 +968,48 @@ def report(release: str, wait: float = 0.0) -> dict[str, Any]:
     return state
 
 
+def _single_record(cve_id: str) -> dict[str, Any] | None:
+    """Load one CVE record by primary key without scanning the full `m_cve` table."""
+    src = source()
+    if src is None:
+        return None
+    key = (src["built_at"], src["head"])
+    with _LOCK:
+        if (_MEM["built_at"], _MEM["head"]) == key:
+            return _MEM["records"].get(cve_id)
+    with get_reader() as reader:
+        row = reader.select_one("m_cve", ["data"], {"cve_id": cve_id})
+    if not row or not row.get("data"):
+        return None
+    return _decode(row["data"])
+
+
+def _records_by_ids(cve_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Load a specific set of CVE records by primary key without scanning the full table."""
+    if not cve_ids:
+        return {}
+    src = source()
+    if src is None:
+        return {}
+    key = (src["built_at"], src["head"])
+    with _LOCK:
+        if (_MEM["built_at"], _MEM["head"]) == key:
+            return {cid: _MEM["records"][cid] for cid in cve_ids if cid in _MEM["records"]}
+    out: dict[str, dict[str, Any]] = {}
+    with get_reader() as reader:
+        for r in reader.select_rows("m_cve", ["cve_id", "data"], {"cve_id": cve_ids}):
+            rec = _decode(r["data"])
+            if rec is not None:
+                out[_text(r["cve_id"])] = rec
+    return out
+
+
 def record(cve_id: str, release: str = "") -> dict[str, Any]:
     if not CVE_ID.match(cve_id or ""):
         raise HTTPException(status_code=400, detail="CVE id must look like CVE-2024-12345")
     if source() is None:
         raise HTTPException(status_code=404, detail="The CVE list has not been ingested (python3 main.py --cve)")
-    rec = records().get(cve_id)
+    rec = _single_record(cve_id)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"{cve_id} is not a Linux kernel record of the CVE list")
     from webapp.backend.services.commit_facts import git_facts, release_badges
@@ -923,20 +1080,20 @@ def cves_for_file(version: str, file_path: str) -> dict[str, Any]:
             rel = rs.resolve_release_tag(rel).get("tag") or ""
         except HTTPException:
             rel = ""
-    all_recs = records()
+    matched_recs = _records_by_ids(cve_ids)
     ctx = Context(rel) if rel and rs.parse_tag(rel) else None
     if ctx is not None:
         ctx.prefetch(
             s
             for cid in cve_ids
-            if (rec := all_recs.get(cid))
+            if (rec := matched_recs.get(cid))
             for r in (rec.get("ranges") or ())
             for s in (r.get("introduced"), r.get("fixed"))
             if s
         )
     results = []
     for cid in cve_ids:
-        rec = all_recs.get(cid)
+        rec = matched_recs.get(cid)
         if not rec:
             continue
         state, basis = affects(rec, rel, ctx) if ctx else ("unknown", "")

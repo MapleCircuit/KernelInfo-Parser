@@ -478,9 +478,15 @@ class ApiClient {
     return this.request(`/webapi/cve/file?${q}`, {}, "tools", `cve_file_${this._vk(ver)}_${filePath}`);
   }
 
-  /** Fast, release-independent catalog of all ingested CVEs (`GET /webapi/cve/list`). */
+  /** Available 4-digit CVE years present in the database, newest first (`GET /webapi/cve/years`). */
+  async getCveYears(reqOpts = {}) {
+    return this.request("/webapi/cve/years", reqOpts);
+  }
+
+  /** Single-year catalog of ingested CVEs (`GET /webapi/cve/list`). */
   async getCveList(opts = {}, reqOpts = {}) {
     const params = new URLSearchParams();
+    if (opts.year) params.set("year", String(opts.year));
     if (opts.q) params.set("q", opts.q);
     if (opts.kind) params.set("kind", opts.kind);
     if (opts.version) params.set("version", opts.version);

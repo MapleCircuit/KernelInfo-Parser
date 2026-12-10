@@ -30,6 +30,15 @@ def cve_id_sort_key(cve_id: str) -> tuple[int, int, str]:
     if len(parts) == 3 and parts[0].upper() == "CVE" and parts[1].isdigit() and parts[2].isdigit():
         return (int(parts[1]), int(parts[2]), raw)
     return (-1, -1, raw)
+
+
+def cve_year(cve_id: str) -> int:
+    """Return the 4-digit year from a CVE ID (`CVE-YYYY-...`), or 0 if invalid."""
+    raw = str(cve_id or "")
+    parts = raw.split("-")
+    if len(parts) == 3 and parts[0].upper() == "CVE" and len(parts[1]) == 4 and parts[1].isdigit() and parts[2].isdigit():
+        return int(parts[1])
+    return 0
 KERNEL_CNA_ORG = "416baaa9-dc9f-4396-8d5f-8c081fb06d67"
 # The initial import of Linux history (v2.6.12-rc2): "introduced by" it means "since the beginning"
 ROOT_COMMIT = "1da177e4c3f41524e886b7f1b8a0c1fc7321cac2"

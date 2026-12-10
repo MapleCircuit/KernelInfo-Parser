@@ -27,6 +27,7 @@ class FakeElement extends FakeEventTarget {
   appendChild(c) { this.children.push(c); return c; }
   remove() {}
   setAttribute() {}
+  removeAttribute() {}
   getAttribute() { return null; }
   querySelector() { return null; }
   querySelectorAll() { return []; }

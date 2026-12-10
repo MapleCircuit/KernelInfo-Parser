@@ -263,10 +263,7 @@ class TestCveReleases(unittest.TestCase):
     @staticmethod
     def _reset_webapp_caches() -> None:
         db_helpers._REPO_ID_CACHE.clear()
-        cs._SOURCE.update(checked=0.0, row=None)
-        cs._MEM.update(built_at=None, head=None, records={})
-        cs._CATALOG.update(built_at=None, head=None, rows=[])
-        cs._PREFETCH_CACHE.clear()
+        cs.clear_cache()
         rs._TAGS_CACHE.clear()
         rs._CONTAINS_CACHE.clear()
         rs._LATEST_CACHE.clear()

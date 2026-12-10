@@ -101,6 +101,11 @@
 .dev-match a { color: var(--accent-blue); text-decoration: none; }
 
 /* Independent CVE tab */
+.cve-year-select {
+  flex: none; min-width: calc(74px * var(--ui-layout-scale, 1)); padding: 4px 6px;
+  background: var(--bg-primary); color: var(--text-primary);
+  border: 1px solid var(--border-color); border-radius: 4px; font-size: var(--fs-12, 12px);
+}
 .cve-version-input {
   width: calc(145px * var(--ui-layout-scale, 1)); flex: none; padding: 4px 8px;
   background: var(--bg-primary); color: var(--text-primary);

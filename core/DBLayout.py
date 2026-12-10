@@ -77,7 +77,7 @@ SCHEMA ENTITY-RELATIONSHIP GRAPH:
    m_kapi_release_summary (commit_id, arch, catalog_format, kapi_format, syscalls_count, exports_count, params_count,
                            tracepoints_count, modules_count, devices_count, subsystems_json, built_at)
    m_cve_source (name, layout, head, format, records, built_at)   -- the CVE list ingested
-     └── m_cve (cve_id, kind, published, updated, score, kev, record_path, title, data)
+     └── m_cve (cve_id, year, kind, published, updated, score, kev, record_path, title, data)
            ├── m_cve_commit (commit_hash, role, cve_id)
            ├── m_cve_file (cve_id, file_path)                     -- affected kernel source and header files
            └── m_cve_release (segment_id, cve_id, state, basis, fixed_here)  -- pre-evaluated release verdicts
@@ -1455,6 +1455,7 @@ m_cve = Table(
     table_name="m_cve",
     columns=(
         ("cve_id", VARCHAR(24, bin_collation=True)),
+        ("year", SMALLINT(unsigned=True)),
         ("kind", TINYINT(unsigned=True)),
         ("published", INT(unsigned=True)),
         ("updated", INT(unsigned=True)),
@@ -1470,7 +1471,10 @@ m_cve = Table(
     no_duplicate=False,
     te_cached=False,
     idempotent_pk=True,
-    indexes=(("cve_path_idx", ("record_path",)),),
+    indexes=(
+        ("cve_year_idx", ("year",)),
+        ("cve_path_idx", ("record_path",)),
+    ),
     hashing_table=False,
 )
 

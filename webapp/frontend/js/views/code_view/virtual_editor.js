@@ -19,6 +19,7 @@ import { isDocumentationPath } from "../docs/rst_renderer.js";
 import { isManPagePath } from "../man/man_model.js";
 import { mountManDocument } from "../man/man_view.js";
 import { hasFeature, isManPagesRepo } from "../../utils/projects.js";
+import { cveYearFromId } from "../../routes.js";
 
 /** A page file of the man-pages project renders as a man page (§5.38). */
 const isManDocument = (path, repo) => isManPagesRepo(repo) && isManPagePath(path);
@@ -1454,11 +1455,13 @@ export class VirtualEditor {
             badge.title = `${total} CVE${total === 1 ? "" : "s"} associated with ${this.currentFilePath} (click to view in CVE tab)`;
             badge.onclick = () => {
               const single = cveRes?.cves?.length === 1 ? cveRes.cves[0].cve_id : "";
+              const cveYear = single ? cveYearFromId(single) : "";
               state.openTab({
                 type: "cve",
                 title: single ? `CVE · ${single}` : "CVEs",
                 query: this.currentFilePath,
                 sel: single,
+                ...(cveYear ? { cveYear } : {}),
                 listCollapsed: false,
               });
             };

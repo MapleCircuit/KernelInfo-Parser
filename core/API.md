@@ -35,14 +35,14 @@ agents.
   - 8.1. High-Level Architecture [L1550-L1593]
   - 8.2. Relational Schema Mapping (Table 43: `m_commit_email`) [L1594-L1619]
   - 8.3. Public-Inbox Storage & Micro-Daemon (`ml_store.py` & `ml_server.py`) [L1620-L1824]
-- 9. CVE List Ingestion (`parser/cve/`) [L1825-L1882]
-- 10. Release Statistics (`parser/git_ast/release_stats.py`, `parser/git_ast/release_metrics.py`) [L1883-L1959]
-- 11. Distributed Multi-Computer Parsing (`core/distributed.py`) [L1960-L2109]
-  - 11.1. Operational Modes, DB Queue & Singleton Security [L1968-L1999]
-  - 11.2. Concurrency Guarantees & ID Block Leasing [L2000-L2044]
-  - 11.3. Surgical Range-Isolated Crash Recovery [L2045-L2092]
-  - 11.4. Independent Steps as Auxiliary Tasks (`pipeline/step_tasks.py`) [L2093-L2109]
-- 12. Backfills of Derived Tables (`core/backfills.py`) [L2110-L2157]
+- 9. CVE List Ingestion (`parser/cve/`) [L1825-L1883]
+- 10. Release Statistics (`parser/git_ast/release_stats.py`, `parser/git_ast/release_metrics.py`) [L1884-L1960]
+- 11. Distributed Multi-Computer Parsing (`core/distributed.py`) [L1961-L2110]
+  - 11.1. Operational Modes, DB Queue & Singleton Security [L1969-L2000]
+  - 11.2. Concurrency Guarantees & ID Block Leasing [L2001-L2045]
+  - 11.3. Surgical Range-Isolated Crash Recovery [L2046-L2093]
+  - 11.4. Independent Steps as Auxiliary Tasks (`pipeline/step_tasks.py`) [L2094-L2110]
+- 12. Backfills of Derived Tables (`core/backfills.py`) [L2111-L2158]
 <!-- toc:end -->
 
 ---
@@ -573,7 +573,7 @@ For authoritative table definitions, primary keys, indexes, and the full relatio
 - **Symbol Definitions & Cross-References** (Tables 26–28, 36–39, 44, 48, 61, 70–71): `m_blob_symbol_def`, `m_blob_symbol_ref`, `m_file_reference`, `m_tag_def`, `m_tag_ref`, `m_blob_symbol`, `m_symbol_own`, `m_blob_symbol_file`, `m_blob_facts`, `m_kbuild_symbol`, `m_kapi_catalog`, `m_kapi_release_summary`. Joined views `m_symbol_def` and `m_symbol_ref` exposed via `core/SymbolRows.py`. Tables 70–71 store materialized per-revision Kernel API catalogs (`(commit_id, arch, kind)` -> zlib JSON BLOB + summary) and per-release cross-kind summaries (`(commit_id, arch)` -> per-kind counts and subsystem breakdowns).
 - **Ingestion State, Watermarks, Checkpoints & Distributed Coordination** (Tables 29, 35, 40–41, 47, 55–58, 75–77): `m_db_instance`, `m_ingest_state`, `m_ingest_watermark`, `m_ingest_blob`, `m_checkpoint_base`, `m_table_sequence`, `m_ingest_id_range`, `m_parse_node`, `m_parse_task`, `distributed_tasks`, `distributed_worker_capabilities`, `distributed_worker_step_caps`. Table 58 `m_parse_task` holds legacy secondary work items (`(network_id, ref_name)` unique key). Table 75 `distributed_tasks` stores prioritized coordination queue items (`pending`, `claimed`, `completed`, `failed`, priorities 10/8/5/3/1, `heartbeat_ts`, `available_ts` retry backoff, `required_capability` of auxiliary step/repo tasks, unique key `(network_id, repo_name, task_type, ref_name)`). Table 76 `distributed_worker_capabilities` stores per-node repository, track, and ordinal boundary capabilities keyed by `(worker_id, network_id, repo_name, track_name)`. Table 77 `distributed_worker_step_caps` stores the independent steps (§11.4) a node runs per repository, keyed by `(worker_id, network_id, repo_name, capability)`.
 - **Build Layouts & Statistics** (Tables 42, 45–46, 52–54, 59, 66–67, 72–74, 78–79): `m_arch_root`, `m_arch_layout`, `m_arch_layout_entry`, `m_release_segment`, `m_release_person`, `m_person_first_release`, `m_person_identity`, `m_release_pull`, `m_release_section_health`, `insights_subsystem_version_delta`, `insights_subsystem_author_delta`, `insights_stable_version_delta`, `m_release_kconfig_add`, `m_release_employer`. Tables 72–74 store incremental, disjoint release deltas keyed by `(version_tag, subsystem_name)` (and `author_identity_id`) and indexed by `(series_track, series_ord)` for O(1)-slice aggregation across tag windows. Tables 78–79 store per-segment newly added Kconfig symbols (`(segment_id, person_id, symbol)`) and precomputed per-employer metrics (`(segment_id, org)`).
-- **CVE Catalogs & Tracking** (Tables 49–51, 62, 65, 68–69): `m_cve_source`, `m_cve`, `m_cve_commit`, `m_cve_commit_hash`, `m_cve_file`, `m_cve_release_state`, `m_cve_release`. Table 65 `m_cve_file` maps CVE records to affected kernel source and header file paths: `(cve_id, file_path)`, indexed by `file_path`. Tables 68–69 store pre-evaluated release-to-CVE verdicts (`(segment_id, cve_id) -> (state, basis, fixed_here)`) and each segment's evaluated `cve_head` / `tag_hash` / format / `max_segment_id` state for incremental refreshes.
+- **CVE Catalogs & Tracking** (Tables 49–51, 62, 65, 68–69): `m_cve_source`, `m_cve`, `m_cve_commit`, `m_cve_commit_hash`, `m_cve_file`, `m_cve_release_state`, `m_cve_release`. Table 50 `m_cve` includes a `year` (`SMALLINT UNSIGNED`) column derived from the `CVE-YYYY-...` ID and indexed by `cve_year_idx (year)` for single-year queries and `DISTINCT year` lookups. Table 65 `m_cve_file` maps CVE records to affected kernel source and header file paths: `(cve_id, file_path)`, indexed by `file_path`. Tables 68–69 store pre-evaluated release-to-CVE verdicts (`(segment_id, cve_id) -> (state, basis, fixed_here)`) and each segment's evaluated `cve_head` / `tag_hash` / format / `max_segment_id` state for incremental refreshes.
 
 > [!NOTE]
 > **Kconfig has no tables of its own.** Kconfig entries are tags like any other construct (`m_ast` named after
@@ -1857,6 +1857,7 @@ webapp only reads them (`webapp/API_ENDPOINTS.md` §4.11).
   table is emptied and the list ingested again (22,023 kernel records of cvelistV5 in ~24 s). Each ingestion
   is one transaction, so the webapp never reads half of one.
 - **Rows** (`record_row()`, `commit_rows()`): `m_cve` keeps the parsed record (zlib JSON, ~1 KB) with the
+  indexed `year` column (`cve_year()` from `CVE-YYYY-...`, `cve_year_idx`) and the
   columns the webapp filters on (kind, publication and update dates, CVSS × 10, KEV listing); `m_cve_commit`
   one row per (commit, role) the record names: the fixing commits (role 1, ~98k rows, abbreviated as the
   record gives them) and the introducing ones (role 2, ~26k rows, always full SHAs).

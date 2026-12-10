@@ -220,8 +220,10 @@ test("urlSync omits v= for versionless commit, mail, CVE, watch, bookmarks, and 
   assert.equal(tab.type, "cve");
   assert.equal(tab.version, "");
   assert.equal(tab.sel, "CVE-2024-9999");
+  assert.equal(tab.cveYear, "2024");
   assert.equal(lastParams().get("v"), null);
   assert.equal(lastParams().get("id"), "CVE-2024-9999");
+  assert.equal(lastParams().get("year"), "2024");
 
   urlSync.applyHash("repo=linux&v=v3.0&tab=cve&id=CVE-2024-8888");
   assert.equal(state.getActiveTab().version, "");
@@ -376,6 +378,7 @@ test("CommitsView and CveView keep versionless tabs independent of state.current
   };
   const cveEls = {
     ".sv-container": mk("div"),
+    ".cve-year-select": mk("select"),
     ".sv-search": mk("input"),
     ".cve-version-input": mk("input"),
     ".sv-chips": mk("div"),
