@@ -26,7 +26,7 @@ globalThis.setTimeout = (...args) => {
 const M = await import("../js/views/nodemap/canvas_model.js");
 const { NodeMapController } = await import("../js/views/nodemap/nodemap_controller.js");
 const { pickerValue } = await import("../js/views/nodemap/nodemap_inspector.js");
-const { computeAlignmentGuides, hasTextSelection } = await import("../js/views/nodemap/nodemap_gestures.js");
+const { computeAlignmentGuides, computeResizeAlignmentGuides, hasTextSelection } = await import("../js/views/nodemap/nodemap_gestures.js");
 const { SHORTCUT_SECTIONS } = await import("../js/views/nodemap/nodemap_dialogs.js");
 const { hasIndexedDbBackend, pruneOrphanedCanvases } = await import("../js/views/nodemap/nodemap_persistence.js");
 const {
@@ -699,4 +699,129 @@ test("Regression fixes: toggleExpandNode, sub-map loadCanvasDocument undo, recen
   assert.match(impDot, /ltail="cluster_n_/);
   const subMmd = canvasToMermaid(subTpl);
   assert.match(subMmd, /_portal\["\[portal\] Core Internals \(Sub-Map Portal\)"\]/);
+});
+
+test("resize alignment guides: edge/center snapping, opposite-edge anchoring, limits, autoFit, snap bypass, sub-canvas scoping & cleanup", () => {
+  const cands = [{ x: 250, y: 400, w: 100, h: 80 }]; // left=250, cx=300, right=350; top=400, cy=440, bottom=480
+  const lim = M.SIZE_LIMITS.note; // minW=120, minH=60
+
+  // 1. East edge handle snaps dragged right edge to sibling's left edge (250), left stays anchored at 100
+  const eSnap = computeResizeAlignmentGuides({ x: 100, y: 100, w: 120, h: 60 }, "e", 27, 15, cands, { limits: lim });
+  assert.deepEqual(eSnap.rect, { x: 100, y: 100, w: 150, h: 60 });
+  assert.equal(eSnap.guides.length, 1);
+  assert.equal(eSnap.guides[0].axis, "x");
+  assert.equal(eSnap.guides[0].pos, 250);
+
+  // 2. West edge handle snaps dragged left edge to sibling's left edge (250), right edge stays anchored at 400
+  const wSnap = computeResizeAlignmentGuides({ x: 300, y: 100, w: 100, h: 60 }, "w", -47, 0, cands, { limits: lim });
+  assert.equal(wSnap.rect.x, 250);
+  assert.equal(wSnap.rect.x + wSnap.rect.w, 400, "right edge strictly anchored");
+  assert.equal(wSnap.guides[0].pos, 250);
+
+  // 3. Updated center alignment: resizing right edge shifts center cx onto sibling center (300) while left stays at 100
+  // rect x=100, w=300 => right=400, cx=250; dx=96 => w=396, cx=298 (2px from 300) => w=400, cx=300
+  const cxSnap = computeResizeAlignmentGuides({ x: 100, y: 100, w: 300, h: 60 }, "e", 96, 0, cands, { limits: lim });
+  assert.equal(cxSnap.rect.x, 100);
+  assert.equal(cxSnap.rect.x + cxSnap.rect.w / 2, 300, "updated center snaps to sibling center");
+  assert.equal(cxSnap.guides[0].pos, 300);
+
+  // 4. North and South handles align Y edge/center only (no X guides)
+  const sSnap = computeResizeAlignmentGuides({ x: 100, y: 200, w: 150, h: 120 }, "s", 0, 77, cands, { limits: lim });
+  assert.equal(sSnap.rect.y, 200);
+  assert.equal(sSnap.rect.y + sSnap.rect.h, 400, "bottom edge snaps to sibling top=400");
+  assert.equal(sSnap.guides.length, 1);
+  assert.equal(sSnap.guides[0].axis, "y");
+
+  const nSnap = computeResizeAlignmentGuides({ x: 100, y: 500, w: 150, h: 120 }, "n", 0, -23, cands, { limits: lim });
+  assert.equal(nSnap.rect.y, 480, "top edge snaps to sibling bottom=480");
+  assert.equal(nSnap.rect.y + nSnap.rect.h, 620, "bottom edge strictly anchored");
+
+  // 5. Corner handle (se) snaps X and Y independently; NW corner anchors bottom-right
+  const seSnap = computeResizeAlignmentGuides({ x: 100, y: 200, w: 120, h: 120 }, "se", 28, 78, cands, { limits: lim });
+  assert.deepEqual(seSnap.rect, { x: 100, y: 200, w: 150, h: 200 });
+  assert.equal(seSnap.guides.length, 2);
+
+  // 6. Min-size clamping prevents snapping below lim.minW
+  const minClamp = computeResizeAlignmentGuides(
+    { x: 100, y: 100, w: 150, h: 60 },
+    "e",
+    -35,
+    0,
+    [{ x: 214, y: 400, w: 100, h: 60 }], // right=214 would need w=114 < minW(120)
+    { limits: lim },
+  );
+  assert.equal(minClamp.rect.w, 120, "minW=120 never violated");
+  assert.equal(minClamp.guides.length, 0);
+
+  // 7. No equal-width / equal-height matching guides (same width=100 at different X produces no guide)
+  const noSizeMatch = computeResizeAlignmentGuides(
+    { x: 10, y: 10, w: 120, h: 60 },
+    "e",
+    -20,
+    0,
+    [{ x: 500, y: 500, w: 120, h: 60 }],
+    { limits: lim },
+  );
+  assert.equal(noSizeMatch.guides.length, 0);
+
+  // 8. AutoFit aspect-locked resize snaps while preserving aspect ratio
+  const afRes = computeResizeAlignmentGuides(
+    { x: 100, y: 100, w: 120, h: 60 },
+    "e",
+    28,
+    0,
+    cands,
+    { autoFit: true, base: { baseW: 200, baseH: 100 } },
+  );
+  assert.deepEqual(afRes.rect, { x: 100, y: 100, w: 150, h: 75, scale: 0.75 });
+  assert.equal(afRes.guides.length, 1);
+
+  // 9. Controller gesture lifecycle: snap bypass (grid snap), sub-canvas scoping, hidden-layer exclusion, pointercancel & Escape cleanup
+  const c = makeController();
+  c.canvas.settings.snap = false;
+  const hiddenLayer = M.addLayer(c.canvas.settings, "Hidden");
+  M.setLayerVisibility(c.canvas.settings, hiddenLayer.id, false);
+  const rootAnchor = c.addNode({ type: "note", x: 300, y: 300, w: 100, h: 60, data: { text: "RootAnchor" } });
+  const hiddenAnchor = c.addNode({ type: "note", x: 248, y: 300, w: 100, h: 60, layerId: hiddenLayer.id, data: { text: "Hidden" } });
+  Object.assign(rootAnchor, { x: 300, y: 300, w: 100, h: 60 });
+  Object.assign(hiddenAnchor, { x: 248, y: 300, w: 100, h: 60 });
+
+  const grp = c.addNode({ type: "group", x: 10, y: 10, w: 400, h: 300, customTitle: "Sub" });
+  c.enterSubMap(grp.id);
+  const subAnchor = c.addNode({ type: "note", x: 260, y: 300, w: 100, h: 60, data: { text: "SubAnchor" } });
+  const subTarget = c.addNode({ type: "note", x: 100, y: 100, w: 120, h: 60, data: { text: "SubTarget" } });
+  Object.assign(subAnchor, { x: 260, y: 300, w: 100, h: 60 });
+  Object.assign(subTarget, { x: 100, y: 100, w: 120, h: 60 });
+
+  const rzTarget = (id, handle) => ({
+    closest: (s) => (s === ".nm-rz" ? { dataset: { rz: handle } } : s === ".nm-node" ? { dataset: { nodeId: id } } : null),
+  });
+  c.onPointerDown({ button: 0, clientX: 0, clientY: 0, preventDefault() {}, target: rzTarget(subTarget.id, "e") });
+  // Moving +38 => right=258, snaps to subAnchor.x=260 (ignores rootAnchor=300 and hiddenAnchor=248)
+  c.onPointerMove({ buttons: 1, clientX: 38, clientY: 0 });
+  assert.equal(subTarget.w, 160, "snapped to sub-canvas sibling at x=260");
+  assert.ok(c.guideEl && !c.guideEl.hidden && c.guideEl.innerHTML.includes("nm-guide-x"));
+
+  // Escape aborts resize, restores original geometry, and clears guide lines
+  c.onKeyDown({ key: "Escape", target: { closest: () => null }, preventDefault() {} });
+  assert.equal(c.gesture, null);
+  assert.equal(subTarget.w, 120, "Escape restores pre-resize geometry");
+  assert.equal(c.guideEl.hidden, true);
+  assert.equal(c.guideEl.innerHTML, "");
+
+  // pointercancel also clears guides cleanly
+  c.onPointerDown({ button: 0, clientX: 0, clientY: 0, preventDefault() {}, target: rzTarget(subTarget.id, "e") });
+  c.onPointerMove({ buttons: 1, clientX: 38, clientY: 0 });
+  assert.equal(c.guideEl.hidden, false);
+  c.onPointerUp({ type: "pointercancel" });
+  assert.equal(c.guideEl.hidden, true);
+  assert.equal(c.guideEl.innerHTML, "");
+
+  // Grid snap active suppresses alignment guides during resize
+  c.canvas.settings.snap = true;
+  c.canvas.settings.grid = 20;
+  c.onPointerDown({ button: 0, clientX: 0, clientY: 0, preventDefault() {}, target: rzTarget(subTarget.id, "e") });
+  c.onPointerMove({ buttons: 1, clientX: 19, clientY: 0 });
+  assert.equal(c.guideEl.hidden, true, "alignment guides cleared when grid snap is active");
+  c.onPointerUp({ type: "pointerup" });
 });

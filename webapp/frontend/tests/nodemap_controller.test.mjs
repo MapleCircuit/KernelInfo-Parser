@@ -27,6 +27,7 @@ const { NodeMapController } = await import("../js/views/nodemap/nodemap_controll
 const M = await import("../js/views/nodemap/canvas_model.js");
 const { state } = await import("../js/state.js");
 const { canvasToSvg, pngSize, svgSize } = await import("../js/views/nodemap/nodemap_export.js");
+const { renderInspector, onInspectorInput, onInspectorClick } = await import("../js/views/nodemap/nodemap_inspector.js");
 const { structRows } = await import("../js/views/nodemap/struct_view.js");
 
 const hashOf = (t) => `v=${t.version}&tab=${t.type}`;
@@ -1841,4 +1842,178 @@ test("loadDiff passes node path to getCommitDiff only when set", async () => {
   });
   await c.loadDiff(fullCommitNode);
   assert.deepEqual(calls[1], { version: "v6.6", commitHash: "deadbeef1234", context: 3, path: "" });
+});
+
+test("multi-select connections: click toggles, mutual exclusivity, marquee fallback, wire highlight, and bulk delete undo", () => {
+  const { c } = controller();
+  withViewport(c);
+  c.rootEl = { focus() {}, classList: { add() {}, remove() {}, toggle() {} } };
+  const a = c.addNode({ type: "note", data: { text: "A" } });
+  const b = c.addNode({ type: "note", data: { text: "B" } });
+  const d = c.addNode({ type: "note", data: { text: "D" } });
+  Object.assign(a, { x: 0, y: 0, w: 100, h: 60 });
+  Object.assign(b, { x: 300, y: 0, w: 100, h: 60 });
+  Object.assign(d, { x: 300, y: 200, w: 100, h: 60 });
+  const e1 = M.createEdge({ from: a.id, to: b.id, curve: "straight", label: "one", color: "blue", style: "solid" });
+  const e2 = M.createEdge({ from: a.id, to: d.id, curve: "straight", label: "two", color: "red", style: "dashed" });
+  c.canvas.edges.push(e1, e2);
+  c.commit();
+
+  const edgeTarget = (id) => ({ closest: (s) => (s === ".nm-edge[data-edge-id]" ? { dataset: { edgeId: id } } : null) });
+  const nodeHeadTarget = (id) => ({ closest: (s) => (s === ".nm-node-head" ? {} : s === ".nm-node" ? { dataset: { nodeId: id } } : null) });
+
+  // Plain click on edge selects only that edge and clears node selection
+  c.selected = new Set([a.id]);
+  c.onPointerDown({ button: 0, clientX: 0, clientY: 0, target: edgeTarget(e1.id), preventDefault() {} });
+  assert.deepEqual([...c.selectedEdges], [e1.id]);
+  assert.equal(c.selected.size, 0);
+
+  // Ctrl+click and Shift+click toggle edges in selectedEdges
+  c.onPointerDown({ button: 0, ctrlKey: true, clientX: 0, clientY: 0, target: edgeTarget(e2.id), preventDefault() {} });
+  assert.deepEqual([...c.selectedEdges].sort(), [e1.id, e2.id].sort());
+  c.onPointerDown({ button: 0, shiftKey: true, clientX: 0, clientY: 0, target: edgeTarget(e1.id), preventDefault() {} });
+  assert.deepEqual([...c.selectedEdges], [e2.id]);
+  c.onPointerDown({ button: 0, metaKey: true, clientX: 0, clientY: 0, target: edgeTarget(e1.id), preventDefault() {} });
+  assert.deepEqual([...c.selectedEdges].sort(), [e1.id, e2.id].sort());
+
+  // Mutual exclusivity: selecting a node clears edge selection
+  c.onPointerDown({ button: 0, clientX: 0, clientY: 0, target: nodeHeadTarget(a.id), preventDefault() {} });
+  c.onPointerUp({ type: "pointerup" });
+  assert.deepEqual([...c.selected], [a.id]);
+  assert.equal(c.selectedEdges.size, 0);
+
+  // Plain click on e2 replaces with only e2
+  c.onPointerDown({ button: 0, clientX: 0, clientY: 0, target: edgeTarget(e2.id), preventDefault() {} });
+  assert.deepEqual([...c.selectedEdges], [e2.id]);
+
+  // Marquee over zero nodes intersecting e1 selects e1
+  c.tool = "select";
+  c.onPointerDown({ button: 0, clientX: 150, clientY: 10, target: { closest: () => null }, preventDefault() {} });
+  c.onPointerMove({ buttons: 1, clientX: 250, clientY: 50 });
+  c.onPointerUp({ type: "pointerup" });
+  assert.equal(c.selected.size, 0);
+  assert.deepEqual([...c.selectedEdges], [e1.id]);
+
+  // Additive Shift+marquee over e2 (zero nodes) adds e2
+  c.onPointerDown({ button: 0, shiftKey: true, clientX: 150, clientY: 80, target: { closest: () => null }, preventDefault() {} });
+  c.onPointerMove({ buttons: 1, clientX: 250, clientY: 160 });
+  c.onPointerUp({ type: "pointerup" });
+  assert.deepEqual([...c.selectedEdges].sort(), [e1.id, e2.id].sort());
+
+  // Marquee touching node b AND e1 prioritizes nodes and clears edge selection
+  c.onPointerDown({ button: 0, clientX: 150, clientY: 10, target: { closest: () => null }, preventDefault() {} });
+  c.onPointerMove({ buttons: 1, clientX: 350, clientY: 50 });
+  c.onPointerUp({ type: "pointerup" });
+  assert.deepEqual([...c.selected], [b.id]);
+  assert.equal(c.selectedEdges.size, 0);
+
+  // Escape clears multi-edge selection
+  c.selectedEdges = new Set([e1.id, e2.id]);
+  c.selected.clear();
+  c.onKeyDown({ key: "Escape", target: { closest: () => null }, preventDefault() {} });
+  assert.equal(c.selectedEdges.size, 0);
+
+  // Empty canvas click (pan mode) clears connection selection
+  c.tool = "pan";
+  c.selectedEdges = new Set([e1.id, e2.id]);
+  c.onPointerDown({ button: 0, clientX: 500, clientY: 500, target: { closest: () => null }, preventDefault() {} });
+  c.onPointerUp({ type: "pointerup" });
+  assert.equal(c.selectedEdges.size, 0);
+
+  // Selected highlight rendered on every selected edge simultaneously (fallback innerHTML renderWires)
+  const wireSvg = { style: {}, attrs: {}, innerHTML: "", setAttribute(k, v) { this.attrs[k] = v; } };
+  c.wireSvg = wireSvg;
+  c.selectedEdges = new Set([e1.id, e2.id]);
+  NodeMapController.prototype.renderWires.call(c);
+  assert.equal((wireSvg.innerHTML.match(/class="nm-edge selected"/g) || []).length, 2);
+
+  // Delete key removes all selected connections in a single undoable step
+  c.onKeyDown({ key: "Delete", target: { closest: () => null }, preventDefault() {} });
+  assert.equal(c.canvas.edges.length, 0);
+  assert.equal(c.selectedEdges.size, 0);
+  assert.equal(c.undo(), true);
+  assert.equal(c.canvas.edges.length, 2, "single undo step restores all bulk-deleted connections");
+});
+
+test("bulk connection inspector: count, hidden labels, mixed vs common state, single undo step, and sub-canvas scoping", () => {
+  const { c } = controller();
+  c.inspectorEl = { innerHTML: "", querySelectorAll: () => [], querySelector: () => null };
+  const a = c.addNode({ type: "note", data: { text: "A" } });
+  const b = c.addNode({ type: "note", data: { text: "B" } });
+  const d = c.addNode({ type: "note", data: { text: "D" } });
+  const e1 = M.createEdge({
+    from: a.id, to: b.id, label: "calls foo", color: "blue", style: "solid",
+    curve: "bezier", arrow: "forward", lockKind: "rcu", waypoints: [{ x: 150, y: 50 }],
+  });
+  const e2 = M.createEdge({
+    from: a.id, to: d.id, label: "embeds bar", color: "red", style: "dashed",
+    curve: "bezier", arrow: "both", lockKind: "",
+  });
+  c.canvas.edges.push(e1, e2);
+  c.selected.clear();
+  c.selectedEdges = new Set([e1.id, e2.id]);
+  c.commit();
+
+  renderInspector(c);
+  const html = c.inspectorEl.innerHTML;
+  assert.match(html, /2 connections/, "multi-selection indicator shows count");
+  assert.ok(!html.includes('data-insp="edge-label"'), "label field hidden during bulk edge selection");
+  assert.match(html, /<select data-insp="edge-curve"[^>]*>[^]*<option value="bezier" selected>bezier<\/option>/, "common curve value selected");
+  assert.match(html, /<select data-insp="edge-style"[^>]*><option value="__mixed__" selected>— mixed —<\/option>/, "mixed line style shows mixed state");
+  assert.match(html, /<select data-insp="edge-lockKind"[^>]*><option value="__mixed__" selected>— mixed —<\/option>/, "mixed lockKind shows mixed state");
+  assert.match(html, /Color \(mixed\)/, "mixed color indicated");
+  assert.ok(!/nm-swatch on"/.test(html), "no color swatch marked active when mixed");
+
+  // Changing curve applies to all selected edges without overwriting mixed fields or individual labels
+  onInspectorInput(c, { target: { closest: () => ({ dataset: { insp: "edge-curve" }, tagName: "SELECT", value: "orthogonal" }) } }, true);
+  assert.equal(e1.curve, "orthogonal");
+  assert.equal(e2.curve, "orthogonal");
+  assert.equal(e1.style, "solid", "untouched mixed style preserved");
+  assert.equal(e2.style, "dashed", "untouched mixed style preserved");
+  assert.equal(e1.color, "blue", "untouched mixed color preserved");
+  assert.equal(e2.color, "red", "untouched mixed color preserved");
+  assert.equal(e1.label, "calls foo", "individual label preserved");
+  assert.equal(e2.label, "embeds bar", "individual label preserved");
+  assert.equal(c.undo(), true);
+  assert.equal(e1.curve, "bezier");
+  assert.equal(e2.curve, "bezier");
+
+  // Changing color applies to all selected edges in one undo step
+  onInspectorClick(c, { target: { closest: () => ({ dataset: { insp: "color", value: "green" } }) } });
+  assert.equal(e1.color, "green");
+  assert.equal(e2.color, "green");
+  assert.equal(e1.style, "solid");
+  assert.equal(e2.style, "dashed");
+  assert.equal(c.undo(), true);
+  assert.equal(e1.color, "blue");
+  assert.equal(e2.color, "red");
+
+  // Bulk clear waypoints + bulk reverse + bulk delete via inspector button
+  onInspectorClick(c, { target: { closest: () => ({ dataset: { insp: "edge-clear-wp" } }) } });
+  assert.deepEqual(e1.waypoints, []);
+  onInspectorClick(c, { target: { closest: () => ({ dataset: { insp: "edge-reverse" } }) } });
+  assert.equal(e1.from, b.id);
+  assert.equal(e2.from, d.id);
+  onInspectorClick(c, { target: { closest: () => ({ dataset: { insp: "delete" } }) } });
+  assert.equal(c.canvas.edges.length, 0);
+  assert.equal(c.undo(), true);
+  assert.equal(c.canvas.edges.length, 2);
+
+  // Sub-canvas scoping: bulk delete inside a sub-map does not touch root edges
+  const grp = c.addNode({ type: "group", x: 10, y: 10, w: 300, h: 200 });
+  assert.equal(c.enterSubMap(grp.id), true);
+  const sn1 = c.addNode({ type: "note", x: 20, y: 20, data: { text: "S1" } });
+  const sn2 = c.addNode({ type: "note", x: 200, y: 20, data: { text: "S2" } });
+  const sn3 = c.addNode({ type: "note", x: 200, y: 140, data: { text: "S3" } });
+  const se1 = M.createEdge({ from: sn1.id, to: sn2.id });
+  const se2 = M.createEdge({ from: sn1.id, to: sn3.id });
+  c.canvas.edges.push(se1, se2);
+  c.selected.clear();
+  c.selectedEdges = new Set([se1.id, se2.id]);
+  c.commit();
+  c.deleteSelection();
+  assert.equal(c.canvas.edges.length, 0);
+  assert.equal(c.rootCanvas.edges.length, 2, "root edges remain untouched");
+  assert.equal(c.undo(), true);
+  assert.equal(c.canvas.edges.length, 2);
 });

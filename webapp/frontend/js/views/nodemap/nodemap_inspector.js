@@ -17,9 +17,27 @@ import { revisionOf } from "./version_diff.js";
 
 /** A bulk "Expand … to Nodes" that adds more nodes than this asks first (`nodemap_gestures.js`). */
 export const BULK_CONFIRM_ABOVE = 20;
+const MIXED_VAL = "__mixed__";
+
+function selectedEdgesOf(ctrl) {
+  if (typeof ctrl.selectedEdgeList === "function") return ctrl.selectedEdgeList();
+  if (ctrl.selectedEdges instanceof Set && ctrl.canvas?.edges) {
+    return ctrl.canvas.edges.filter((e) => ctrl.selectedEdges.has(e.id));
+  }
+  return ctrl.selectedEdge && ctrl.canvas?.edges ? ctrl.canvas.edges.filter((e) => e.id === ctrl.selectedEdge) : [];
+}
+
+function commonEdgeValue(edges, getter) {
+  const first = getter(edges[0]);
+  for (let i = 1; i < edges.length; i++) {
+    if (getter(edges[i]) !== first) return { mixed: true, value: MIXED_VAL };
+  }
+  return { mixed: false, value: first };
+}
 
 /** `#rrggbb` a color input starts at: the custom color, else what the accent resolves to. */
 export function pickerValue(color, fallback = "var(--accent-blue)") {
+  if (color === MIXED_VAL) color = "";
   if (M.isCustomColor(color)) return color.toLowerCase();
   let hex = null;
   try {
@@ -99,10 +117,18 @@ export function renderInspector(ctrl) {
       `<input type="number" data-insp="content-scale" min="${M.SCALE_MIN * 100}" max="${M.SCALE_MAX * 100}" step="5" value="${pct}" aria-label="Content scale in percent"/><span class="inspector-val">%${escapeHtml(note)}</span>` +
       `${sc.size > 1 || cur !== 1 ? '<button type="button" class="nodemap-btn" data-insp="scale-reset" title="Back to 100%">100%</button>' : ""}</div></div>`;
   };
+  const edgeSel = (name, edges, getter, options, labels = null, extra = "") => {
+    const { mixed, value } = commonEdgeValue(edges, getter);
+    const baseLabels = options.map((o, i) => (labels ? labels[i] : (o || "any")));
+    const opts = mixed ? [MIXED_VAL, ...options] : options;
+    const lbls = mixed ? ["— mixed —", ...baseLabels] : baseLabels;
+    return sel(name, value, opts, lbls, extra);
+  };
   let html = `<div class="nm-insp-mode"><button type="button" class="nodemap-btn nm-mode-toggle" data-insp="edit-mode" aria-pressed="${em}" title="${em ? "Hide the node editing controls" : "Show the node editing controls: struct type, #ifdef and hide toggles, inline title and note editing"}">✎ Edit Mode: ${em ? "On" : "Off"}</button></div>`;
-  const edge = ctrl.selectedEdge ? ctrl.canvas.edges.find((e) => e.id === ctrl.selectedEdge) : null;
+  const edges = selectedEdgesOf(ctrl);
+  const edge = edges.length === 1 ? edges[0] : null;
   const nodes = ctrl.selectedNodes();
-  if (edge) {
+  if (edges.length === 1 && edge) {
     const a = ctrl.byId(edge.from);
     const b = ctrl.byId(edge.to);
     html += `<div class="inspector-field"><span class="inspector-label">Connection</span><span class="inspector-val">${escapeHtml(a ? M.displayTitle(a) : "?")} → ${escapeHtml(b ? M.displayTitle(b) : "?")}</span></div>`;
@@ -123,6 +149,22 @@ export function renderInspector(ctrl) {
     }
     html += `<div class="inspector-field"><span class="inspector-label">Color</span>${swatches(edge.color)}</div>`;
     html += `<div class="nm-insp-actions"><button type="button" class="nodemap-btn" data-insp="edge-reverse">⇄ Reverse</button><button type="button" class="nodemap-btn nm-danger" data-insp="delete">Delete</button></div>`;
+  } else if (edges.length > 1) {
+    html += `<div class="inspector-field"><span class="inspector-label">Selection</span><span class="inspector-val">${edges.length} connections</span></div>`;
+    html += row("Lock / concurrency", edgeSel("edge-lockKind", edges, (x) => x.lockKind || "", ["", ...M.LOCK_KINDS], ["(none)", ...M.LOCK_KINDS]));
+    html += `<div class="nm-insp-pair">${row("From side", edgeSel("edge-fromSide", edges, (x) => x.fromSide, M.SIDES))}${row("To side", edgeSel("edge-toSide", edges, (x) => x.toSide, M.SIDES))}</div>`;
+    html += `<div class="nm-insp-pair">${row("Arrows", edgeSel("edge-arrow", edges, (x) => x.arrow, M.ARROWS))}${row("Line", edgeSel("edge-style", edges, (x) => x.style, M.LINE_STYLES))}</div>`;
+    html += row("Route", edgeSel("edge-curve", edges, (x) => x.curve, M.CURVES));
+    if (st.layers?.length) {
+      html += row("Layer", edgeSel("edge-layer", edges, (x) => x.layerId || "", ["", ...st.layers.map((l) => l.id)], ["(Always visible)", ...st.layers.map((l) => l.name)]));
+    }
+    const wpCount = edges.reduce((sum, x) => sum + (x.waypoints?.length || 0), 0);
+    if (wpCount) {
+      html += `<div class="inspector-field"><span class="inspector-label">Waypoints (${wpCount})</span><button type="button" class="nodemap-btn" data-insp="edge-clear-wp">× Clear Waypoints</button></div>`;
+    }
+    const colorCommon = commonEdgeValue(edges, (x) => x.color || "");
+    html += `<div class="inspector-field"><span class="inspector-label">Color${colorCommon.mixed ? " (mixed)" : ""}</span>${swatches(colorCommon.value)}</div>`;
+    html += `<div class="nm-insp-actions"><button type="button" class="nodemap-btn" data-insp="edge-reverse">⇄ Reverse (${edges.length})</button><button type="button" class="nodemap-btn nm-danger" data-insp="delete">Delete (${edges.length})</button></div>`;
   } else if (nodes.length > 1) {
     html += `<div class="inspector-field"><span class="inspector-label">Selection</span><span class="inspector-val">${nodes.length} nodes</span></div>`;
     html += `<div class="inspector-field"><span class="inspector-label">Align</span><div class="nm-insp-grid">${M.ALIGN_MODES.map((m) => `<button type="button" class="nodemap-btn" data-insp="align" data-value="${m}">${m}</button>`).join("")}</div></div>`;
@@ -440,10 +482,12 @@ export function onInspectorInput(ctrl, e, final) {
   if (el.type === "checkbox" && !final) return;
   if (k.startsWith("tour-export-")) return handleTourExportInput(ctrl, k, el, final);
   const val = el.type === "checkbox" ? el.checked : el.value;
-  const edge = ctrl.selectedEdge ? ctrl.canvas.edges.find((x) => x.id === ctrl.selectedEdge) : null;
+  const edges = selectedEdgesOf(ctrl);
+  const edge = edges.length === 1 ? edges[0] : null;
   const node = ctrl.selected.size === 1 ? ctrl.byId([...ctrl.selected][0]) : null;
   const int = (v) => (/^\d+$/.test(String(v).trim()) ? parseInt(v, 10) : null);
-  const coalesce = `insp:${k}:${edge?.id || node?.id || (ctrl.selected.size ? [...ctrl.selected].join(",") : "canvas")}`;
+  const edgeKey = edges.length ? edges.map((x) => x.id).join(",") : "";
+  const coalesce = `insp:${k}:${edgeKey || node?.id || (ctrl.selected.size ? [...ctrl.selected].join(",") : "canvas")}`;
   const coalesceEnd = Boolean(final);
   if (k === "color-custom" || k === "bg-custom" || k === "canvas-bg-custom") {
     if (!M.isCustomColor(val)) return;
@@ -558,14 +602,23 @@ export function onInspectorInput(ctrl, e, final) {
   } else if (edge && k === "edge-preset") {
     if (!val) return;
     M.applyEdgePreset(edge, val);
-  } else if (edge && k === "edge-lockKind") {
-    edge.lockKind = M.LOCK_KINDS.includes(val) ? val : "";
-  } else if (edge && k === "edge-layer") {
-    edge.layerId = String(val || "");
-  } else if (edge && k.startsWith("edge-")) {
+  } else if (edges.length && k === "edge-lockKind") {
+    if (val === MIXED_VAL) return;
+    const next = M.LOCK_KINDS.includes(val) ? val : "";
+    for (const ed of edges) ed.lockKind = next;
+  } else if (edges.length && k === "edge-layer") {
+    if (val === MIXED_VAL) return;
+    const next = String(val || "");
+    for (const ed of edges) ed.layerId = next;
+  } else if (edges.length && k.startsWith("edge-")) {
     const f = k.slice(5);
-    if (f === "label") edge.label = String(val).slice(0, 512);
-    else Object.assign(edge, M.normalizeEdge({ ...edge, [f]: val }));
+    if (f === "label") {
+      if (!edge) return;
+      edge.label = String(val).slice(0, 512);
+    } else {
+      if (val === MIXED_VAL) return;
+      for (const ed of edges) Object.assign(ed, M.normalizeEdge({ ...ed, [f]: val }));
+    }
   } else if (node && k === "title") {
     if (!final) return;
     return ctrl.setTitle(node.id, val);
@@ -595,6 +648,7 @@ export function onInspectorClick(ctrl, e) {
   if (k === "tour-export-cancel") return handleTourExportClick(ctrl, k, btn);
   if (ctrl.tourExporting) return;
   if (k.startsWith("tour-export-")) return handleTourExportClick(ctrl, k, btn);
+  const edges = selectedEdgesOf(ctrl);
   const node = ctrl.selected.size === 1 ? ctrl.byId([...ctrl.selected][0]) : null;
   if (k === "pick") openInspectorPicker(ctrl, btn);
   else if (k === "edit-mode") ctrl.setEditMode(!ctrl.canvas.settings.editMode);
@@ -704,7 +758,7 @@ export function onInspectorClick(ctrl, e) {
         title: ctrl.tourPlayer.defaultStepTitle(t.steps.length),
         viewport: ctrl.canvas.viewport,
         selectedNodes: [...ctrl.selected],
-        selectedEdges: ctrl.selectedEdge ? [ctrl.selectedEdge] : [],
+        selectedEdges: typeof ctrl.selectedEdgeIds === "function" ? ctrl.selectedEdgeIds() : (ctrl.selectedEdge ? [ctrl.selectedEdge] : []),
       }));
       ctrl.commit();
     }
@@ -718,15 +772,17 @@ export function onInspectorClick(ctrl, e) {
   } else if (k === "tour-step-delete") {
     const t = (ctrl.canvas.tours || []).find((x) => x.id === btn.dataset.id);
     if (t && removeTourStep(t, btn.dataset.stepId)) ctrl.commit();
-  } else if (k === "edge-clear-wp" && ctrl.selectedEdge) {
-    const ed = ctrl.canvas.edges.find((x) => x.id === ctrl.selectedEdge);
-    if (ed) {
-      ed.waypoints = [];
-      ctrl.commit();
+  } else if (k === "edge-clear-wp" && edges.length) {
+    let cleared = false;
+    for (const ed of edges) {
+      if (ed.waypoints?.length) {
+        ed.waypoints = [];
+        cleared = true;
+      }
     }
-  } else if (k === "edge-callsite" && ctrl.selectedEdge) {
-    const ed = ctrl.canvas.edges.find((x) => x.id === ctrl.selectedEdge);
-    if (ed) ctrl.openCallSiteSource(ed);
+    if (cleared) ctrl.commit();
+  } else if (k === "edge-callsite" && edges.length === 1) {
+    ctrl.openCallSiteSource(edges[0]);
   } else if (k === "align") ctrl.align(btn.dataset.value);
   else if (k === "distribute") ctrl.distribute(btn.dataset.value);
   else if (k === "group") ctrl.addGroup();
@@ -736,13 +792,12 @@ export function onInspectorClick(ctrl, e) {
   else if (k === "reset-title" && node) ctrl.setTitle(node.id, "");
   else if (k === "struct-types" && node) ctrl.onStructAction(node, "all-types");
   else if (k === "struct-guards" && node) ctrl.onStructAction(node, "guards");
-  else if (k === "edge-reverse" && ctrl.selectedEdge) {
-    const ed = ctrl.canvas.edges.find((x) => x.id === ctrl.selectedEdge);
-    if (ed) {
+  else if (k === "edge-reverse" && edges.length) {
+    for (const ed of edges) {
       [ed.from, ed.to] = [ed.to, ed.from];
       [ed.fromSide, ed.toSide] = [ed.toSide, ed.fromSide];
       [ed.fromField, ed.toField] = [ed.toField, ed.fromField];
-      ctrl.commit();
     }
+    ctrl.commit();
   }
 }

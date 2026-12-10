@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as M from "../js/views/nodemap/canvas_model.js";
-import { anchorPoint, arrowHeads, autoSides, computeEdgeGeometry, dashArray, edgePath, resolveEnds } from "../js/views/nodemap/edge_router.js";
+import { anchorPoint, arrowHeads, autoSides, computeEdgeGeometry, dashArray, edgeGeometryIntersectsRect, edgePath, resolveEnds, segmentIntersectsRect } from "../js/views/nodemap/edge_router.js";
 import { branchTruths, countDirectives, findItem, guardAutoCollapsed, guardTree, renderStructBody, structRows } from "../js/views/nodemap/struct_view.js";
 import { DirectiveEvaluator } from "../js/views/kconfig/directive_evaluator.js";
 import { headMetaOf, renderNoteMarkdown, renderSourceRows } from "../js/views/nodemap/node_content.js";
@@ -1071,4 +1071,27 @@ test("maintainer nodes: M / R / L / T / F lines and the status", () => {
   assert.match(svg, />M:<\/text>[^]*Ingo &lt;i@x&gt;/);
   assert.match(svg, />Maintained</);
   assert.equal(headMetaOf("maintainer", m).text, "Maintained");
+});
+
+test("edge marquee geometry intersection: straight, orthogonal, bezier, and waypoints", () => {
+  const box = { x: 140, y: -10, w: 30, h: 30 };
+  assert.equal(segmentIntersectsRect({ x: 0, y: 0 }, { x: 300, y: 0 }, box), true);
+  assert.equal(segmentIntersectsRect({ x: 0, y: 50 }, { x: 300, y: 50 }, box), false);
+
+  const a = { x: 0, y: 0, w: 100, h: 50 };
+  const b = { x: 300, y: 0, w: 100, h: 50 };
+  const straight = computeEdgeGeometry({ rect: a, side: "auto" }, { rect: b, side: "auto" }, { curve: "straight" });
+  assert.equal(edgeGeometryIntersectsRect(straight, { x: 180, y: 15, w: 40, h: 20 }), true);
+  assert.equal(edgeGeometryIntersectsRect(straight, { x: 180, y: 60, w: 40, h: 20 }), false);
+
+  const bezier = computeEdgeGeometry({ rect: a, side: "auto" }, { rect: { x: 300, y: 200, w: 100, h: 50 }, side: "auto" }, { curve: "bezier" });
+  assert.equal(edgeGeometryIntersectsRect(bezier, { x: 180, y: 100, w: 50, h: 60 }), true);
+  assert.equal(edgeGeometryIntersectsRect(bezier, { x: 180, y: -100, w: 40, h: 40 }), false);
+
+  const ortho = computeEdgeGeometry({ rect: a, side: "right" }, { rect: { x: 200, y: 120, w: 100, h: 50 }, side: "left" }, { curve: "orthogonal" });
+  assert.equal(edgeGeometryIntersectsRect(ortho, { x: 140, y: 60, w: 20, h: 40 }), true);
+
+  const wp = computeEdgeGeometry({ rect: a, side: "right" }, { rect: b, side: "left" }, { curve: "straight", waypoints: [{ x: 200, y: 150 }] });
+  assert.equal(edgeGeometryIntersectsRect(wp, { x: 185, y: 135, w: 30, h: 30 }), true);
+  assert.equal(edgeGeometryIntersectsRect(wp, { x: 190, y: 15, w: 20, h: 20 }), false);
 });

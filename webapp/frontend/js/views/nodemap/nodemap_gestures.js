@@ -11,6 +11,7 @@ import * as M from "./canvas_model.js";
 import { commitRowKey, fullMailBody, mailRowKey, mailThreadLayout, relationTargets, releaseRowKey } from "./domain_nodes.js";
 import { cveSpec, kapiSpec } from "./nodemap_bridge.js";
 import { collectExpandableTypes, findItem, guardAutoCollapsed, typeRefOfField } from "./struct_view.js";
+import { computeEdgeGeometry, edgeGeometryIntersectsRect } from "./edge_router.js";
 
 const DRAG_THRESHOLD = 3;
 const ALIGN_SNAP_THRESHOLD = 6;
@@ -91,6 +92,61 @@ export function hasTextSelection(root) {
   }
 }
 
+function alignmentCandidates(ctrl, excludeIds) {
+  const exclude = excludeIds instanceof Set ? excludeIds : new Set(excludeIds ? [excludeIds] : []);
+  return (ctrl.canvas?.nodes || []).filter((n) => !exclude.has(n.id) && ctrl.isNodeVisibleInLayer(n));
+}
+
+function findBestAxisSnap(anchors, candidates, axis, threshold, acceptFn = null) {
+  let best = null;
+  let minAbs = threshold + 1e-6;
+  for (const c of candidates) {
+    const targets = axis === "x" ? [c.x, c.x + c.w / 2, c.x + c.w] : [c.y, c.y + c.h / 2, c.y + c.h];
+    for (const anchor of anchors) {
+      for (const target of targets) {
+        const d = target - anchor.pos;
+        const ad = Math.abs(d);
+        if (ad <= threshold && ad < minAbs) {
+          const res = acceptFn ? acceptFn(anchor, target, d, ad) : true;
+          if (!res) continue;
+          minAbs = ad;
+          best = { anchor, target, d, ad, res };
+        }
+      }
+    }
+  }
+  return best;
+}
+
+function buildAlignmentGuideLines(snappedBox, candidates, snapX, snapY) {
+  const guides = [];
+  if (snapX !== null && snapX !== undefined) {
+    let minY = snappedBox.y;
+    let maxY = snappedBox.y + snappedBox.h;
+    for (const c of candidates) {
+      const cxs = [c.x, c.x + c.w / 2, c.x + c.w];
+      if (cxs.some((cx) => Math.abs(cx - snapX) <= 0.5)) {
+        minY = Math.min(minY, c.y);
+        maxY = Math.max(maxY, c.y + c.h);
+      }
+    }
+    guides.push({ axis: "x", pos: Math.round(snapX), from: Math.round(minY - 14), to: Math.round(maxY + 14) });
+  }
+  if (snapY !== null && snapY !== undefined) {
+    let minX = snappedBox.x;
+    let maxX = snappedBox.x + snappedBox.w;
+    for (const c of candidates) {
+      const cys = [c.y, c.y + c.h / 2, c.y + c.h];
+      if (cys.some((cy) => Math.abs(cy - snapY) <= 0.5)) {
+        minX = Math.min(minX, c.x);
+        maxX = Math.max(maxX, c.x + c.w);
+      }
+    }
+    guides.push({ axis: "y", pos: Math.round(snapY), from: Math.round(minX - 14), to: Math.round(maxX + 14) });
+  }
+  return guides;
+}
+
 /**
  * Pure smart-alignment guide calculation (Figma-style edge & center snapping).
  * Compares the bounding box of `movingNodes` against `candidateNodes` within `threshold` canvas units.
@@ -104,81 +160,152 @@ export function computeAlignmentGuides(movingNodes, candidateNodes, threshold = 
   const box = M.boundsOf(moving);
   if (!box) return { dx: 0, dy: 0, guides: [] };
 
-  const movX = [box.x, box.x + box.w / 2, box.x + box.w];
-  const movY = [box.y, box.y + box.h / 2, box.y + box.h];
+  const movX = [box.x, box.x + box.w / 2, box.x + box.w].map((pos) => ({ pos }));
+  const movY = [box.y, box.y + box.h / 2, box.y + box.h].map((pos) => ({ pos }));
 
-  let bestDx = 0;
-  let minAbsDx = threshold + 1e-6;
-  let bestSnapX = null;
+  const xMatch = !lockX ? findBestAxisSnap(movX, cands, "x", threshold) : null;
+  const yMatch = !lockY ? findBestAxisSnap(movY, cands, "y", threshold) : null;
 
-  if (!lockX) {
-    for (const c of cands) {
-      const cxs = [c.x, c.x + c.w / 2, c.x + c.w];
-      for (const mx of movX) {
-        for (const cx of cxs) {
-          const d = cx - mx;
-          const ad = Math.abs(d);
-          if (ad <= threshold && ad < minAbsDx) {
-            minAbsDx = ad;
-            bestDx = Math.round(d);
-            bestSnapX = cx;
-          }
-        }
-      }
-    }
-  }
-
-  let bestDy = 0;
-  let minAbsDy = threshold + 1e-6;
-  let bestSnapY = null;
-
-  if (!lockY) {
-    for (const c of cands) {
-      const cys = [c.y, c.y + c.h / 2, c.y + c.h];
-      for (const my of movY) {
-        for (const cy of cys) {
-          const d = cy - my;
-          const ad = Math.abs(d);
-          if (ad <= threshold && ad < minAbsDy) {
-            minAbsDy = ad;
-            bestDy = Math.round(d);
-            bestSnapY = cy;
-          }
-        }
-      }
-    }
-  }
-
-  const guides = [];
+  const bestDx = xMatch ? Math.round(xMatch.d) : 0;
+  const bestDy = yMatch ? Math.round(yMatch.d) : 0;
   const snappedBox = { x: box.x + bestDx, y: box.y + bestDy, w: box.w, h: box.h };
-
-  if (bestSnapX !== null) {
-    let minY = snappedBox.y;
-    let maxY = snappedBox.y + snappedBox.h;
-    for (const c of cands) {
-      const cxs = [c.x, c.x + c.w / 2, c.x + c.w];
-      if (cxs.some((cx) => Math.abs(cx - bestSnapX) <= 0.5)) {
-        minY = Math.min(minY, c.y);
-        maxY = Math.max(maxY, c.y + c.h);
-      }
-    }
-    guides.push({ axis: "x", pos: Math.round(bestSnapX), from: Math.round(minY - 14), to: Math.round(maxY + 14) });
-  }
-
-  if (bestSnapY !== null) {
-    let minX = snappedBox.x;
-    let maxX = snappedBox.x + snappedBox.w;
-    for (const c of cands) {
-      const cys = [c.y, c.y + c.h / 2, c.y + c.h];
-      if (cys.some((cy) => Math.abs(cy - bestSnapY) <= 0.5)) {
-        minX = Math.min(minX, c.x);
-        maxX = Math.max(maxX, c.x + c.w);
-      }
-    }
-    guides.push({ axis: "y", pos: Math.round(bestSnapY), from: Math.round(minX - 14), to: Math.round(maxX + 14) });
-  }
+  const guides = buildAlignmentGuideLines(snappedBox, cands, xMatch?.target ?? null, yMatch?.target ?? null);
 
   return { dx: bestDx, dy: bestDy, guides };
+}
+
+/**
+ * Smart-alignment guide calculation and edge/center snapping for node resizing.
+ * Aligns only the actively dragged edge(s) and updated center(s) along the resized axis/axes
+ * against `candidateNodes`, keeping stationary opposite edges strictly anchored and respecting
+ * `limits` (or `autoFit` aspect ratio + SCALE_MIN..SCALE_MAX).
+ */
+export function computeResizeAlignmentGuides(
+  rect,
+  handle,
+  dx,
+  dy,
+  candidateNodes,
+  { limits = null, autoFit = false, base = null, snap = 0, threshold = ALIGN_SNAP_THRESHOLD } = {},
+) {
+  const baseNext = autoFit ? M.scaleResize(rect, handle, dx, dy, base) : M.resizeRect(rect, handle, dx, dy, limits, snap);
+  const cands = (Array.isArray(candidateNodes) ? candidateNodes : []).filter(Boolean);
+  if (snap || !cands.length || !handle) return { rect: baseNext, guides: [] };
+
+  const hasE = handle.includes("e");
+  const hasW = handle.includes("w");
+  const hasS = handle.includes("s");
+  const hasN = handle.includes("n");
+  const rx = rect.x;
+  const ry = rect.y;
+  const right = rect.x + rect.w;
+  const bottom = rect.y + rect.h;
+
+  if (autoFit) {
+    const bw = Math.max(1, base?.baseW || rect.w);
+    const bh = Math.max(1, base?.baseH || rect.h);
+    const acceptScale = (axis, anchor, target) => {
+      const desired = axis === "x"
+        ? (anchor.kind === "edge" ? (hasE ? target - rx : right - target) : 2 * (hasE ? target - rx : right - target))
+        : (anchor.kind === "edge" ? (hasS ? target - ry : bottom - target) : 2 * (hasS ? target - ry : bottom - target));
+      const sRaw = desired / (axis === "x" ? bw : bh);
+      if (sRaw < M.SCALE_MIN || sRaw > M.SCALE_MAX) return null;
+      const scale = Math.round(sRaw * 1000) / 1000;
+      const w = Math.round(bw * scale);
+      const h = Math.round(bh * scale);
+      const x = Math.round(hasW ? right - w : rx);
+      const y = Math.round(hasN ? bottom - h : ry);
+      const actual = axis === "x"
+        ? (anchor.kind === "edge" ? (hasE ? x + w : x) : (x + w / 2))
+        : (anchor.kind === "edge" ? (hasS ? y + h : y) : (y + h / 2));
+      if (Math.abs(actual - target) > 0.5) return null;
+      return { x, y, w, h, scale };
+    };
+    const matchX = (hasE || hasW)
+      ? findBestAxisSnap(
+        [{ pos: hasE ? baseNext.x + baseNext.w : baseNext.x, kind: "edge" }, { pos: baseNext.x + baseNext.w / 2, kind: "center" }],
+        cands,
+        "x",
+        threshold,
+        (a, t) => acceptScale("x", a, t),
+      )
+      : null;
+    const matchY = (hasN || hasS)
+      ? findBestAxisSnap(
+        [{ pos: hasS ? baseNext.y + baseNext.h : baseNext.y, kind: "edge" }, { pos: baseNext.y + baseNext.h / 2, kind: "center" }],
+        cands,
+        "y",
+        threshold,
+        (a, t) => acceptScale("y", a, t),
+      )
+      : null;
+    const chosen = matchX && matchY
+      ? (matchX.ad <= matchY.ad ? { axis: "x", m: matchX } : { axis: "y", m: matchY })
+      : (matchX ? { axis: "x", m: matchX } : matchY ? { axis: "y", m: matchY } : null);
+    const next = chosen ? chosen.m.res : baseNext;
+    const snapX = chosen?.axis === "x" ? chosen.m.target : null;
+    const snapY = chosen?.axis === "y" ? chosen.m.target : null;
+    return { rect: next, guides: buildAlignmentGuideLines(next, cands, snapX, snapY) };
+  }
+
+  const lim = limits || { minW: 40, minH: 40, maxW: Infinity, maxH: Infinity };
+  const next = { ...baseNext };
+  let snapX = null;
+  let snapY = null;
+
+  if (hasE || hasW) {
+    const rawW = rect.w + (hasE ? dx : -dx);
+    const rawEdgeX = hasE ? rx + rawW : right - rawW;
+    const rawCx = (hasE ? rx : right - rawW) + rawW / 2;
+    const matchX = findBestAxisSnap(
+      [{ pos: rawEdgeX, kind: "edge" }, { pos: rawCx, kind: "center" }],
+      cands,
+      "x",
+      threshold,
+      (anchor, target) => {
+        const wRaw = anchor.kind === "edge" ? (hasE ? target - rx : right - target) : 2 * (hasE ? target - rx : right - target);
+        const wCand = Math.round(wRaw);
+        if (wCand < lim.minW || wCand > lim.maxW) return null;
+        const xCand = Math.round(hasE ? rx : right - wCand);
+        const actual = anchor.kind === "edge" ? (hasE ? xCand + wCand : xCand) : (xCand + wCand / 2);
+        if (Math.abs(actual - target) > 0.5) return null;
+        return { x: xCand, w: wCand };
+      },
+    );
+    if (matchX) {
+      next.x = matchX.res.x;
+      next.w = matchX.res.w;
+      snapX = matchX.target;
+    }
+  }
+
+  if (hasN || hasS) {
+    const rawH = rect.h + (hasS ? dy : -dy);
+    const rawEdgeY = hasS ? ry + rawH : bottom - rawH;
+    const rawCy = (hasS ? ry : bottom - rawH) + rawH / 2;
+    const matchY = findBestAxisSnap(
+      [{ pos: rawEdgeY, kind: "edge" }, { pos: rawCy, kind: "center" }],
+      cands,
+      "y",
+      threshold,
+      (anchor, target) => {
+        const hRaw = anchor.kind === "edge" ? (hasS ? target - ry : bottom - target) : 2 * (hasS ? target - ry : bottom - target);
+        const hCand = Math.round(hRaw);
+        if (hCand < lim.minH || hCand > lim.maxH) return null;
+        const yCand = Math.round(hasS ? ry : bottom - hCand);
+        const actual = anchor.kind === "edge" ? (hasS ? yCand + hCand : yCand) : (yCand + hCand / 2);
+        if (Math.abs(actual - target) > 0.5) return null;
+        return { y: yCand, h: hCand };
+      },
+    );
+    if (matchY) {
+      next.y = matchY.res.y;
+      next.h = matchY.res.h;
+      snapY = matchY.target;
+    }
+  }
+
+  return { rect: next, guides: buildAlignmentGuideLines(next, cands, snapX, snapY) };
 }
 
 export function renderAlignmentGuides(ctrl, guides) {
@@ -225,10 +352,43 @@ export function selectOnly(ctrl, id, e = null) {
   ctrl.commit({ save: false });
 }
 
-export function selectEdge(ctrl, id) {
-  ctrl.selectedEdge = id;
+export function selectEdge(ctrl, id, e = null) {
+  if (!(ctrl.selectedEdges instanceof Set)) ctrl.selectedEdges = new Set(ctrl.selectedEdge ? [ctrl.selectedEdge] : []);
+  const toggle = Boolean(e && (e.shiftKey || e.ctrlKey || e.metaKey));
+  if (toggle) {
+    if (ctrl.selectedEdges.has(id)) ctrl.selectedEdges.delete(id);
+    else ctrl.selectedEdges.add(id);
+  } else {
+    ctrl.selectedEdges = new Set([id]);
+  }
   ctrl.selected.clear();
   ctrl.commit({ save: false });
+}
+
+/** Ids of visible edges whose rendered path intersects `rect`. */
+export function edgesInMarquee(ctrl, rect) {
+  const edges = ctrl.canvas?.edges || [];
+  if (!edges.length || !rect) return [];
+  const byId = new Map((ctrl.canvas?.nodes || []).map((n) => [n.id, n]));
+  const out = [];
+  for (const e of edges) {
+    const a = byId.get(e.from);
+    const b = byId.get(e.to);
+    if (!a || !b) continue;
+    if (!M.isEdgeVisible(ctrl.canvas.settings, e, a, b)) continue;
+    let geom = ctrl.edgeGeoms?.get?.(e.id);
+    if (!geom || (!geom.segments && !geom.points)) {
+      const fromEnd = typeof ctrl.endOf === "function"
+        ? ctrl.endOf(a, e.fromSide, e.fromField)
+        : { rect: M.rectOf(a), side: e.fromSide, point: null };
+      const toEnd = typeof ctrl.endOf === "function"
+        ? ctrl.endOf(b, e.toSide, e.toField)
+        : { rect: M.rectOf(b), side: e.toSide, point: null };
+      geom = computeEdgeGeometry(fromEnd, toEnd, { curve: e.curve, arrow: e.arrow, waypoints: e.waypoints });
+    }
+    if (edgeGeometryIntersectsRect(geom, rect)) out.push(e.id);
+  }
+  return out;
 }
 
 export function onPointerDown(ctrl, e) {
@@ -249,14 +409,14 @@ export function onPointerDown(ctrl, e) {
     const wpIdx = parseInt(wpEl.dataset.wpIdx, 10);
     if (edge && Number.isInteger(wpIdx) && edge.waypoints?.[wpIdx]) {
       e.preventDefault();
-      selectEdge(ctrl, edge.id);
+      if (!(ctrl.selectedEdges?.size === 1 && ctrl.selectedEdges.has(edge.id))) selectEdge(ctrl, edge.id);
       ctrl.gesture = { kind: "waypoint", start, edgeId: edge.id, wpIdx, moved: false };
       return;
     }
   }
   const edgeEl = t.closest(".nm-edge[data-edge-id]");
   if (edgeEl) {
-    selectEdge(ctrl, edgeEl.dataset.edgeId);
+    selectEdge(ctrl, edgeEl.dataset.edgeId, e);
     return;
   }
   const nodeEl = t.closest(".nm-node");
@@ -269,7 +429,10 @@ export function onPointerDown(ctrl, e) {
     const additive = e.shiftKey || e.ctrlKey || e.metaKey;
     if (ctrl.tool === "select" || additive) {
       const p = ctrl.toCanvas(e.clientX, e.clientY);
-      ctrl.gesture = { kind: "marquee", start, origin: p, base: additive ? new Set(ctrl.selected) : new Set(), moved: false };
+      const baseEdges = additive
+        ? new Set(ctrl.selectedEdges instanceof Set ? ctrl.selectedEdges : (ctrl.selectedEdge ? [ctrl.selectedEdge] : []))
+        : new Set();
+      ctrl.gesture = { kind: "marquee", start, origin: p, base: additive ? new Set(ctrl.selected) : new Set(), baseEdges, moved: false };
     } else {
       ctrl.gesture = { kind: "pan", start, vp: { ...ctrl.canvas.viewport }, moved: false, clear: true };
     }
@@ -282,7 +445,7 @@ export function onPointerDown(ctrl, e) {
   if (rz) {
     e.preventDefault();
     selectOnly(ctrl, node.id, e);
-    ctrl.gesture = { kind: "resize", start, id: node.id, handle: rz.dataset.rz, rect: M.rectOf(node), moved: false };
+    ctrl.gesture = { kind: "resize", start, id: node.id, handle: rz.dataset.rz, rect: M.rectOf(node), scale: node.scale, moved: false };
   } else if (port) {
     e.preventDefault();
     e.stopPropagation();
@@ -324,9 +487,12 @@ export function onPointerDown(ctrl, e) {
       moved: false,
     };
   } else if (!t.closest("button, a")) {
-    if (!ctrl.selected.has(node.id) || ctrl.selected.size > 1) {
-      if (e.shiftKey || e.ctrlKey || e.metaKey) ctrl.selected.add(node.id);
-      else selectOnly(ctrl, node.id);
+    const hasEdgeSel = (ctrl.selectedEdges?.size || 0) > 0 || Boolean(ctrl.selectedEdge);
+    if (!ctrl.selected.has(node.id) || ctrl.selected.size > 1 || hasEdgeSel) {
+      if (e.shiftKey || e.ctrlKey || e.metaKey) {
+        ctrl.selected.add(node.id);
+        ctrl.selectedEdge = null;
+      } else selectOnly(ctrl, node.id);
       ctrl.commit({ save: false });
     }
   }
@@ -398,7 +564,7 @@ export function onPointerMove(ctrl, e) {
     if (!snap) {
       const movingIds = new Set(g.nodes.map((m) => m.n.id));
       const prospective = g.nodes.map((m) => ({ x: Math.round(m.x + dx), y: Math.round(m.y + dy), w: m.n.w, h: m.n.h }));
-      const candidates = (ctrl.canvas.nodes || []).filter((n) => !movingIds.has(n.id) && ctrl.isNodeVisibleInLayer(n));
+      const candidates = alignmentCandidates(ctrl, movingIds);
       const align = computeAlignmentGuides(prospective, candidates, ALIGN_SNAP_THRESHOLD, { lockX, lockY });
       dx += align.dx;
       dy += align.dy;
@@ -419,9 +585,23 @@ export function onPointerMove(ctrl, e) {
   } else if (g.kind === "resize") {
     ctrl.rootEl?.classList?.add?.("nm-dragging");
     const node = ctrl.byId(g.id);
-    if (!node) return;
-    if (node.autoFit) Object.assign(node, M.scaleResize(g.rect, g.handle, dxs / z, dys / z, node));
-    else Object.assign(node, M.resizeRect(g.rect, g.handle, dxs / z, dys / z, M.SIZE_LIMITS[node.type], snap));
+    if (!node) {
+      ctrl.gesture = null;
+      ctrl.rootEl?.classList?.remove?.("nm-dragging");
+      clearAlignmentGuides(ctrl);
+      return;
+    }
+    const candidates = snap ? [] : alignmentCandidates(ctrl, node.id);
+    const res = computeResizeAlignmentGuides(g.rect, g.handle, dxs / z, dys / z, candidates, {
+      limits: M.SIZE_LIMITS[node.type],
+      autoFit: Boolean(node.autoFit),
+      base: node,
+      snap,
+      threshold: ALIGN_SNAP_THRESHOLD,
+    });
+    Object.assign(node, res.rect);
+    if (res.guides.length) renderAlignmentGuides(ctrl, res.guides);
+    else clearAlignmentGuides(ctrl);
     ctrl.portOffsets.delete(node.id);
     const el = ctrl.renderer.element(node.id);
     if (el) ctrl.renderer.place(el, node);
@@ -444,9 +624,17 @@ export function onPointerMove(ctrl, e) {
     const r = M.rectFromPoints(g.origin.x, g.origin.y, p.x, p.y);
     Object.assign(ctrl.marqueeEl.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
     ctrl.marqueeEl.hidden = false;
-    ctrl.selected = new Set([...g.base, ...M.nodesInMarquee(ctrl.canvas.nodes, r)]);
-    ctrl.selectedEdge = null;
+    const matchedNodes = M.nodesInMarquee(ctrl.canvas.nodes, r);
+    if (matchedNodes.length > 0 || g.base.size > 0) {
+      ctrl.selected = new Set([...g.base, ...matchedNodes]);
+      ctrl.selectedEdge = null;
+    } else {
+      const matchedEdges = edgesInMarquee(ctrl, r);
+      ctrl.selected.clear();
+      ctrl.selectedEdges = new Set([...(g.baseEdges || []), ...matchedEdges]);
+    }
     ctrl.renderer.sync(ctrl.canvas.nodes, ctrl.selected, ctrl.active, ctrl.canvas.settings);
+    ctrl.renderWires?.(new Set());
   }
 }
 
@@ -491,7 +679,10 @@ export function onPointerUp(ctrl, e) {
     }
   } else if (g.kind === "marquee") {
     ctrl.marqueeEl.hidden = true;
-    if (!g.moved && !g.base.size) ctrl.selected.clear();
+    if (!g.moved && !g.base.size && !g.baseEdges?.size) {
+      ctrl.selected.clear();
+      ctrl.selectedEdge = null;
+    }
     ctrl.commit({ save: false });
   }
 }
@@ -638,6 +829,27 @@ export function onKeyDown(ctrl, e) {
       ctrl.searchBar.close();
       return;
     }
+    if (ctrl.gesture) {
+      const g = ctrl.gesture;
+      ctrl.gesture = null;
+      ctrl.wrapEl?.classList?.remove?.("nm-panning");
+      ctrl.rootEl?.classList?.remove?.("nm-dragging", "nm-wiring");
+      if (ctrl.marqueeEl) ctrl.marqueeEl.hidden = true;
+      clearAlignmentGuides(ctrl);
+      if (g.kind === "resize") {
+        const node = ctrl.byId(g.id);
+        if (node && g.rect) {
+          Object.assign(node, g.rect);
+          if (g.scale !== undefined) node.scale = g.scale;
+          ctrl.portOffsets.delete(node.id);
+          const el = ctrl.renderer?.element?.(node.id);
+          if (el && ctrl.renderer?.place) ctrl.renderer.place(el, node);
+          ctrl.scheduleWires?.(new Set([node.id]));
+        }
+      }
+      ctrl.commit({ save: false });
+      return;
+    }
     ctrl.active = null;
     ctrl.selected.clear();
     ctrl.selectedEdge = null;
@@ -676,8 +888,10 @@ export function onContextMenu(ctrl, e) {
     const row = e.target.closest(".nm-sf[data-key]");
     contextMenu.showNodeMapMenu(e.clientX, e.clientY, { node, fieldKey: row?.dataset.key || null, controller: ctrl });
   } else if (edgeEl) {
-    selectEdge(ctrl, edgeEl.dataset.edgeId);
-    contextMenu.showNodeMapMenu(e.clientX, e.clientY, { edgeId: edgeEl.dataset.edgeId, at, controller: ctrl });
+    const eid = edgeEl.dataset.edgeId;
+    const isSel = ctrl.selectedEdges instanceof Set ? ctrl.selectedEdges.has(eid) : ctrl.selectedEdge === eid;
+    if (!isSel) selectEdge(ctrl, eid);
+    contextMenu.showNodeMapMenu(e.clientX, e.clientY, { edgeId: eid, at, controller: ctrl });
   } else {
     contextMenu.showNodeMapMenu(e.clientX, e.clientY, { isCanvas: true, at, controller: ctrl });
   }
@@ -891,6 +1105,7 @@ export function onClick(ctrl, e) {
   if (act === "interact") {
     ctrl.active = ctrl.active === node.id ? null : node.id;
     ctrl.selected = new Set([node.id]);
+    ctrl.selectedEdge = null;
     ctrl.commit({ save: false });
     if (ctrl.active) {
       const frame = ctrl.renderer?.element?.(node.id)?.querySelector?.("iframe");

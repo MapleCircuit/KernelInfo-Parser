@@ -113,7 +113,7 @@ export class NodeMapController {
     this.subMapPath = [];
     Nested.initNested(this);
     this.selected = new Set();
-    this.selectedEdge = null;
+    this.selectedEdges = new Set();
     this.active = null;
     this.tool = "pan";
     this.content = new Map();
@@ -784,6 +784,7 @@ export class NodeMapController {
       M.reassignGroups(this.canvas.nodes, members);
     } else this.placeNew(node);
     this.selected = new Set([node.id]);
+    this.selectedEdges.clear();
     this.commit();
     return node;
   }
@@ -793,6 +794,7 @@ export class NodeMapController {
     this.canvas.nodes.push(node);
     M.reassignGroups(this.canvas.nodes, [node]);
     this.selected = new Set([node.id]);
+    this.selectedEdges.clear();
     this.commit();
     this.beginNoteEdit(node.id);
   }
@@ -1375,6 +1377,30 @@ export class NodeMapController {
 
   // ------------------------------------------------------------------ view / commit / history
 
+  get selectedEdge() {
+    return this.selectedEdges?.size === 1 ? [...this.selectedEdges][0] : null;
+  }
+
+  set selectedEdge(id) {
+    if (!this.selectedEdges) this.selectedEdges = new Set();
+    this.selectedEdges.clear();
+    if (id) this.selectedEdges.add(id);
+  }
+
+  selectedEdgeIds() {
+    return this.selectedEdges instanceof Set
+      ? [...this.selectedEdges]
+      : (this.selectedEdge ? [this.selectedEdge] : []);
+  }
+
+  selectedEdgeList() {
+    if (!this.canvas?.edges?.length) return [];
+    const ids = this.selectedEdges instanceof Set
+      ? this.selectedEdges
+      : new Set(this.selectedEdge ? [this.selectedEdge] : []);
+    return ids.size ? this.canvas.edges.filter((e) => ids.has(e.id)) : [];
+  }
+
   byId(id) { return this.canvas.nodes.find((n) => n.id === id) || null; }
   selectedNodes() { return this.canvas.nodes.filter((n) => this.selected.has(n.id)); }
 
@@ -1383,7 +1409,8 @@ export class NodeMapController {
     if (!this.rootCanvas) this.rootCanvas = this.canvas;
     const ids = new Set(this.canvas.nodes.map((n) => n.id));
     for (const id of [...this.selected]) if (!ids.has(id)) this.selected.delete(id);
-    if (this.selectedEdge && !this.canvas.edges.some((e) => e.id === this.selectedEdge)) this.selectedEdge = null;
+    const edgeIds = new Set(this.canvas.edges.map((e) => e.id));
+    for (const id of [...this.selectedEdges]) if (!edgeIds.has(id)) this.selectedEdges.delete(id);
     if (this.active && !ids.has(this.active)) this.active = null;
     this.rootEl?.classList.toggle("nm-edit", Boolean(this.canvas.settings.editMode));
     this._beginSyncPass();
@@ -1705,7 +1732,7 @@ export class NodeMapController {
 
   _edgeInnerSvg(e, g) {
     const dash = dashArray(e.style);
-    const sel = e.id === this.selectedEdge;
+    const sel = this.selectedEdges ? this.selectedEdges.has(e.id) : e.id === this.selectedEdge;
     const heads = g.heads.map((h) => `<polygon class="nm-edge-head" points="${h}"/>`).join("");
     const hasLockInLabel = e.lockKind && String(e.label || "").toLowerCase().includes(String(e.lockKind).toLowerCase());
     const edgeText = [e.label, e.lockKind && !hasLockInLabel ? `(🔒 ${e.lockKind})` : ""].filter(Boolean).join(" ");
@@ -1754,7 +1781,7 @@ export class NodeMapController {
         } else if (!gEl.isConnected) {
           this.wireSvg.appendChild(gEl);
         }
-        const sel = e.id === this.selectedEdge;
+        const sel = this.selectedEdges ? this.selectedEdges.has(e.id) : e.id === this.selectedEdge;
         const layerHidden = !M.isEdgeVisible(this.canvas.settings, e, a, target);
         const focusDim = Boolean(this.focusHops != null && this._focusEdges && !this._focusEdges.has(e.id));
         const cls = `nm-edge${sel ? " selected" : ""}${layerHidden ? " nm-layer-hidden" : ""}${focusDim ? " nm-focus-dim" : ""}`;
@@ -1815,7 +1842,7 @@ export class NodeMapController {
       const g = computeEdgeGeometry(fromEnd, toEnd, { curve: e.curve, arrow: e.arrow, waypoints: e.waypoints });
       this.edgeGeoms.set(e.id, g);
       ends.push([a.id, fromEnd.point ? e.fromField : null, g.fromSide], [target.id, toEnd.point ? e.toField : null, g.toSide]);
-      const sel = e.id === this.selectedEdge ? " selected" : "";
+      const sel = (this.selectedEdges ? this.selectedEdges.has(e.id) : e.id === this.selectedEdge) ? " selected" : "";
       const layerHidden = !M.isEdgeVisible(this.canvas.settings, e, a, target) ? " nm-layer-hidden" : "";
       s += `<g class="nm-edge${sel}${layerHidden}" data-edge-id="${escapeHtml(e.id)}" style="--nm-edge:${M.accentVar(e.color, "var(--accent-blue)")}">${this._edgeInnerSvg(e, g)}</g>`;
     }
@@ -1868,7 +1895,7 @@ export class NodeMapController {
   onPointerDown(e) { return onPointerDown(this, e); }
   clearTextSelection() { return clearTextSelection(this); }
   selectOnly(id, e = null) { return selectOnly(this, id, e); }
-  selectEdge(id) { return selectEdge(this, id); }
+  selectEdge(id, e = null) { return selectEdge(this, id, e); }
   onPointerMove(e) { return onPointerMove(this, e); }
   onPointerUp(e) { return onPointerUp(this, e); }
   finishWire(g, e) { return finishWire(this, g, e); }
@@ -1920,9 +1947,9 @@ export class NodeMapController {
   }
 
   deleteSelection() {
-    if (this.selectedEdge) {
-      this.canvas.edges = this.canvas.edges.filter((e) => e.id !== this.selectedEdge);
-      this.selectedEdge = null;
+    if (this.selectedEdges.size) {
+      this.canvas.edges = this.canvas.edges.filter((e) => !this.selectedEdges.has(e.id));
+      this.selectedEdges.clear();
     } else if (this.selected.size) {
       M.removeNodes(this.canvas, [...this.selected]);
       this.selected.clear();
@@ -1931,21 +1958,21 @@ export class NodeMapController {
   }
 
   removeNode(id) { M.removeNodes(this.canvas, [id]); this.selected.delete(id); this.commit(); }
-  removeEdge(id) { this.canvas.edges = this.canvas.edges.filter((e) => e.id !== id); this.commit(); }
+  removeEdge(id) { this.canvas.edges = this.canvas.edges.filter((e) => e.id !== id); this.selectedEdges.delete(id); this.commit(); }
 
   clearAll() {
     this.canvas.nodes = [];
     this.canvas.edges = [];
     this.selected.clear();
-    this.selectedEdge = null;
+    this.selectedEdges.clear();
     this.commit();
   }
 
   setColor(color, { inspector = true, coalesce = null, coalesceEnd = false } = {}) {
     const c = M.normalizeColor(color);
-    if (this.selectedEdge) {
-      const e = this.canvas.edges.find((x) => x.id === this.selectedEdge);
-      if (e) e.color = c;
+    const edges = this.selectedEdgeList();
+    if (edges.length) {
+      for (const e of edges) e.color = c;
     } else for (const n of this.selectedNodes()) n.color = c;
     this.commit({ inspector, coalesce, coalesceEnd });
   }
@@ -2021,7 +2048,8 @@ export class NodeMapController {
     const idx = pts.length >= 2 ? nearestWaypointSegment(pts, p) : wps.length;
     wps.splice(Math.min(idx, wps.length), 0, p);
     edge.waypoints = wps;
-    this.selectedEdge = edge.id;
+    this.selectedEdges = new Set([edge.id]);
+    this.selected.clear();
     this.commit();
     return true;
   }
@@ -2087,8 +2115,11 @@ export class NodeMapController {
 
   _resetViewForCanvasSwitch() {
     this.selected.clear();
-    this.selectedEdge = null;
+    this.selectedEdges.clear();
     this.active = null;
+    this.gesture = null;
+    this.rootEl?.classList?.remove?.("nm-dragging", "nm-wiring");
+    this.wrapEl?.classList?.remove?.("nm-panning");
     this.focusHops = null;
     this.focusSeedIds.clear();
     this.tourPlayer?.stop?.();

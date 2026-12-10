@@ -1321,7 +1321,13 @@ class ContextMenu {
           onClick: () => controller.openCallSiteSource?.(edge),
         });
       }
-      items.push({ label: "Remove Connection", icon: "🗑️", danger: true, onClick: () => controller.removeEdge(edgeId) });
+      const edgeCount = controller.selectedEdges?.size || 0;
+      items.push({
+        label: edgeCount > 1 ? `Remove ${edgeCount} Connections` : "Remove Connection",
+        icon: "🗑️",
+        danger: true,
+        onClick: () => (edgeCount > 1 ? controller.deleteSelection() : controller.removeEdge(edgeId)),
+      });
       this.renderMenu(x, y, { header: { title: "Connection", sub: "NodeMap" }, items });
     } else if (isCanvas) {
       items.push({ label: "Add Node…", icon: "➕", onClick: () => controller.showAddMenu(x, y) });

@@ -787,7 +787,9 @@ export async function runTourFrameExport(ctrl, rawOpts = null, deps = {}) {
   const prevState = {
     viewport: ctrl.canvas?.viewport ? { ...ctrl.canvas.viewport } : null,
     selected: ctrl.selected ? new Set(ctrl.selected) : new Set(),
-    selectedEdge: ctrl.selectedEdge ?? null,
+    selectedEdges: ctrl.selectedEdges instanceof Set
+      ? new Set(ctrl.selectedEdges)
+      : new Set(ctrl.selectedEdge ? [ctrl.selectedEdge] : []),
     active: ctrl.active ?? null,
     tourId: tp?.tourId ?? null,
     stepIndex: tp?.stepIndex ?? 0,
@@ -927,7 +929,8 @@ export async function runTourFrameExport(ctrl, rawOpts = null, deps = {}) {
       ctrl.canvas.viewport = { ...prevState.viewport };
     }
     ctrl.selected = prevState.selected;
-    ctrl.selectedEdge = prevState.selectedEdge;
+    if (ctrl.selectedEdges instanceof Set) ctrl.selectedEdges = new Set(prevState.selectedEdges);
+    else ctrl.selectedEdge = prevState.selectedEdges.size === 1 ? [...prevState.selectedEdges][0] : null;
     ctrl.active = prevState.active;
 
     if (tp) {

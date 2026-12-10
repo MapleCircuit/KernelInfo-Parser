@@ -118,6 +118,7 @@ export function edgePath(p1, p2, fromSide = "right", toSide = "left", curve = "b
       return {
         d,
         mid,
+        points: pts,
         startAngle: Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x),
         endAngle: Math.atan2(pts[pts.length - 1].y - pts[pts.length - 2].y, pts[pts.length - 1].x - pts[pts.length - 2].x),
       };
@@ -146,6 +147,7 @@ export function edgePath(p1, p2, fromSide = "right", toSide = "left", curve = "b
       return {
         d,
         mid,
+        points: clean,
         startAngle: Math.atan2(first.y - p1.y, first.x - p1.x),
         endAngle: Math.atan2(p2.y - last.y, p2.x - last.x),
       };
@@ -190,12 +192,13 @@ export function edgePath(p1, p2, fromSide = "right", toSide = "left", curve = "b
       startAngle: Math.atan2(firstC.y - p1.y, firstC.x - p1.x),
       endAngle: Math.atan2(p2.y - lastC.y, p2.x - lastC.x),
       controls,
+      segments: segs,
     };
   }
 
   if (curve === "straight") {
     const ang = Math.atan2(p2.y - p1.y, p2.x - p1.x);
-    return { d: `M ${r1(p1.x)} ${r1(p1.y)} L ${r1(p2.x)} ${r1(p2.y)}`, mid: { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 }, startAngle: ang, endAngle: ang };
+    return { d: `M ${r1(p1.x)} ${r1(p1.y)} L ${r1(p2.x)} ${r1(p2.y)}`, mid: { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 }, points: [p1, p2], startAngle: ang, endAngle: ang };
   }
   if (curve === "orthogonal") {
     const stub = 24;
@@ -217,7 +220,7 @@ export function edgePath(p1, p2, fromSide = "right", toSide = "left", curve = "b
     const m = Math.floor((clean.length - 1) / 2);
     const mid = { x: (clean[m].x + clean[m + 1].x) / 2, y: (clean[m].y + clean[m + 1].y) / 2 };
     const last = clean[clean.length - 2] || p1;
-    return { d, mid, startAngle: Math.atan2(n1[1], n1[0]), endAngle: Math.atan2(p2.y - last.y, p2.x - last.x) };
+    return { d, mid, points: clean, startAngle: Math.atan2(n1[1], n1[0]), endAngle: Math.atan2(p2.y - last.y, p2.x - last.x) };
   }
   const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
   const k = Math.max(40, Math.min(240, dist * 0.45));
@@ -229,6 +232,7 @@ export function edgePath(p1, p2, fromSide = "right", toSide = "left", curve = "b
     startAngle: Math.atan2(c1.y - p1.y, c1.x - p1.x),
     endAngle: Math.atan2(p2.y - c2.y, p2.x - c2.x),
     controls: [c1, c2],
+    segments: [[p1, c1, c2, p2]],
   };
 }
 
@@ -261,4 +265,70 @@ export function computeEdgeGeometry(from, to, { curve = "bezier", arrow = "forwa
   const wps = cleanWaypoints(waypoints);
   const geom = edgePath(ends.p1, ends.p2, ends.fromSide, ends.toSide, curve, wps);
   return { ...ends, ...geom, waypoints: wps, heads: arrowHeads(geom, ends.p1, ends.p2, arrow) };
+}
+
+/** Whether line segment `[a, b]` intersects axis-aligned rectangle `rect` (`{x, y, w, h}`). */
+export function segmentIntersectsRect(a, b, rect) {
+  if (!a || !b || !rect) return false;
+  const rx0 = rect.x;
+  const ry0 = rect.y;
+  const rx1 = rect.x + Math.max(0, rect.w);
+  const ry1 = rect.y + Math.max(0, rect.h);
+  if (Math.max(a.x, b.x) < rx0 || Math.min(a.x, b.x) > rx1 || Math.max(a.y, b.y) < ry0 || Math.min(a.y, b.y) > ry1) {
+    return false;
+  }
+  let t0 = 0;
+  let t1 = 1;
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const checks = [[-dx, a.x - rx0], [dx, rx1 - a.x], [-dy, a.y - ry0], [dy, ry1 - a.y]];
+  for (const [p, q] of checks) {
+    if (p === 0) {
+      if (q < 0) return false;
+    } else {
+      const t = q / p;
+      if (p < 0) {
+        if (t > t1) return false;
+        if (t > t0) t0 = t;
+      } else {
+        if (t < t0) return false;
+        if (t < t1) t1 = t;
+      }
+    }
+  }
+  return t0 <= t1;
+}
+
+/** Whether a computed edge geometry (`computeEdgeGeometry` / `edgePath`) intersects `rect`. */
+export function edgeGeometryIntersectsRect(geom, rect, bezierSteps = 24) {
+  if (!geom || !rect) return false;
+  if (Array.isArray(geom.segments) && geom.segments.length) {
+    const rx0 = rect.x;
+    const ry0 = rect.y;
+    const rx1 = rect.x + Math.max(0, rect.w);
+    const ry1 = rect.y + Math.max(0, rect.h);
+    const steps = Math.max(4, bezierSteps | 0);
+    for (const [p0, c1, c2, p3] of geom.segments) {
+      const minX = Math.min(p0.x, c1.x, c2.x, p3.x);
+      const maxX = Math.max(p0.x, c1.x, c2.x, p3.x);
+      const minY = Math.min(p0.y, c1.y, c2.y, p3.y);
+      const maxY = Math.max(p0.y, c1.y, c2.y, p3.y);
+      if (maxX < rx0 || minX > rx1 || maxY < ry0 || minY > ry1) continue;
+      let prev = p0;
+      for (let i = 1; i <= steps; i++) {
+        const cur = i === steps ? p3 : cubicAt(p0, c1, c2, p3, i / steps);
+        if (segmentIntersectsRect(prev, cur, rect)) return true;
+        prev = cur;
+      }
+    }
+    return false;
+  }
+  if (Array.isArray(geom.points) && geom.points.length >= 2) {
+    for (let i = 0; i < geom.points.length - 1; i++) {
+      if (segmentIntersectsRect(geom.points[i], geom.points[i + 1], rect)) return true;
+    }
+    return false;
+  }
+  if (geom.p1 && geom.p2) return segmentIntersectsRect(geom.p1, geom.p2, rect);
+  return false;
 }
