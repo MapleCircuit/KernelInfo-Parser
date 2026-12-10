@@ -477,6 +477,47 @@ class TestAiApiEndpoints(unittest.TestCase):
             self.assertEqual(r_cve_one.status_code, 200)
             self.assertEqual(r_cve_one.json()["id"], "CVE-2024-0001")
 
+        # Direct CVE lookup with version/release and version-scoped unaffected filtering
+        with patch("api.routers.v1.cve_service.record", side_effect=lambda cid, rel="": {
+            "id": cid,
+            "status": "unaffected" if rel == "v3.0" else "unfixed",
+            "release_state": {"release": rel, "state": "unaffected" if rel == "v3.0" else "affected", "status": "unaffected" if rel == "v3.0" else "unfixed", "basis": "record"},
+        }):
+            r_unaff = self.client.get("/api/v1/cve/CVE-2024-9000?version=v3.0", headers=self.auth)
+            self.assertEqual(r_unaff.status_code, 200)
+            self.assertEqual(r_unaff.json()["status"], "unaffected")
+            r_rel = self.client.get("/api/v1/cve/CVE-2024-9000?release=v3.0", headers=self.auth)
+            self.assertEqual(r_rel.status_code, 200)
+            self.assertEqual(r_rel.json()["status"], "unaffected")
+
+        def _fake_catalog(q="", kind="", version="", year=None, include_unaffected=False, offset=0, limit=50000):
+            rows = [{"id": "CVE-2024-0001", "status": "unfixed"}]
+            if include_unaffected:
+                rows.append({"id": "CVE-2024-0002", "status": "unaffected"})
+            return {"configured": True, "ingested": True, "total": len(rows), "counts": {"unaffected": 1}, "cves": rows}
+
+        with patch("api.routers.v1.cve_service.catalog", side_effect=_fake_catalog):
+            r_cat_def = self.client.get("/api/v1/cve?version=v3.0", headers=self.auth)
+            self.assertEqual(r_cat_def.status_code, 200)
+            self.assertEqual([c["id"] for c in r_cat_def.json()["cves"]], ["CVE-2024-0001"])
+            r_cat_inc = self.client.get("/api/v1/cve?version=v3.0&include_unaffected=true", headers=self.auth)
+            self.assertEqual(r_cat_inc.status_code, 200)
+            self.assertEqual([c["id"] for c in r_cat_inc.json()["cves"]], ["CVE-2024-0001", "CVE-2024-0002"])
+
+        def _fake_file_cves(version, file_path, *, include_unaffected=False):
+            rows = [{"cve_id": "CVE-2024-0001", "state": "affected", "status": "unfixed"}]
+            if include_unaffected:
+                rows.append({"cve_id": "CVE-2024-0002", "state": "unaffected", "status": "unaffected"})
+            return {"version": version, "file_path": file_path, "affected_count": 1, "counts": {"unaffected": 1}, "cves": rows}
+
+        with patch("api.routers.v1.cve_service.cves_for_file", side_effect=_fake_file_cves):
+            r_file_def = self.client.get("/api/v1/cve?file_path=net/core/dev.c&version=v3.0", headers=self.auth)
+            self.assertEqual(r_file_def.status_code, 200)
+            self.assertEqual([c["cve_id"] for c in r_file_def.json()["cves"]], ["CVE-2024-0001"])
+            r_file_inc = self.client.get("/api/v1/cve?file_path=net/core/dev.c&version=v3.0&include_unaffected=true", headers=self.auth)
+            self.assertEqual(r_file_inc.status_code, 200)
+            self.assertEqual([c["cve_id"] for c in r_file_inc.json()["cves"]], ["CVE-2024-0001", "CVE-2024-0002"])
+
     def test_feature_flags_enforced(self) -> None:
         # On man-pages repo, kernel-only features are disabled by default -> 403
         hdrs = {**self.auth, "X-KI-Repo": "man-pages"}
@@ -1373,6 +1414,36 @@ class TestAiApiEndpoints(unittest.TestCase):
             self.assertEqual(r_icve.status_code, 200)
             self.assertEqual(r_icve.json()["repo"], "linux")
             self.assertEqual(r_icve.json()["total"], 1)
+
+        # Insights CVEs: default excludes unaffected, opt-in include_unaffected=true or state=unaffected returns them
+        def _fake_report(ver, wait=0.0, *, include_unaffected=False):
+            rows = [{"id": "CVE-2024-0001", "state": "affected", "status": "unfixed", "score": 7.8}]
+            if include_unaffected:
+                rows.append({"id": "CVE-2024-0002", "state": "unaffected", "status": "unaffected", "score": 6.0})
+            return {
+                "state": "done",
+                "result": {
+                    "release": ver,
+                    "configured": True,
+                    "ingested": True,
+                    "counts": {"affected": 1, "possibly": 0, "fixed": 0, "unfixed": 1, "unaffected": 1, "fixed_here": 0},
+                    "cves": rows,
+                },
+            }
+
+        with patch.object(v1_router.cve_service, "report", side_effect=_fake_report):
+            r_rep_def = self.client.get("/api/v1/insights/cves?version=v3.0", headers=self.auth)
+            self.assertEqual(r_rep_def.status_code, 200)
+            self.assertEqual([c["id"] for c in r_rep_def.json()["cves"]], ["CVE-2024-0001"])
+            self.assertEqual(r_rep_def.json()["counts"]["unaffected"], 1)
+
+            r_rep_inc = self.client.get("/api/v1/insights/cves?version=v3.0&include_unaffected=true", headers=self.auth)
+            self.assertEqual(r_rep_inc.status_code, 200)
+            self.assertEqual([c["id"] for c in r_rep_inc.json()["cves"]], ["CVE-2024-0001", "CVE-2024-0002"])
+
+            r_rep_st = self.client.get("/api/v1/insights/cves?version=v3.0&state=unaffected", headers=self.auth)
+            self.assertEqual(r_rep_st.status_code, 200)
+            self.assertEqual([c["id"] for c in r_rep_st.json()["cves"]], ["CVE-2024-0002"])
 
         # Merge window REST API: final release, unreleased -rc cycle, filtering, and validation errors
         mw_payload = {

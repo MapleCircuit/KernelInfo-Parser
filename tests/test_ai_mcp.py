@@ -309,6 +309,9 @@ class TestMcpTools(_McpFixture):
         self.assertEqual(by_name["grep_code"]["properties"]["path"]["type"], "array")
         self.assertEqual(by_name["list_refs"]["properties"]["order"]["default"], "desc")
         self.assertEqual(by_name["query_cves"]["properties"]["kind"]["enum"], ["cna", "commit", "text"])
+        self.assertEqual(by_name["query_cves"]["properties"]["state"]["enum"], ["affected", "possibly", "fixed", "unaffected"])
+        self.assertEqual(by_name["query_cves"]["properties"]["include_unaffected"]["type"], "boolean")
+        self.assertEqual(by_name["query_cves"]["properties"]["include_unaffected"]["default"], False)
 
         # Duplicate REST aliases stay omitted from MCP schemas
         for tool_name, omitted_keys in (
@@ -1640,6 +1643,50 @@ class TestMcpTools(_McpFixture):
             self.assertEqual(self.assertToolOk(self.call("query_cves", {"mode": "catalog"}))["cves"][0]["cve_id"], "CVE-2024-0001")
             self.assertEqual(self.assertToolOk(self.call("query_cves", {"mode": "record", "cve_id": "CVE-2024-0001"}))["state"], "fixed")
             self.assertEqual(self.assertToolOk(self.call("query_cves", {"mode": "report"}))["cves"][0]["cve_id"], "CVE-2024-0001")
+
+        # 9b. query_cves unaffected status & include_unaffected flag across record, catalog, and report
+        with patch.object(
+            v1_router.cve_service,
+            "record",
+            side_effect=lambda cid, rel="": {"id": cid, "status": "unaffected" if rel == "v3.0" else "unfixed"},
+        ), patch.object(
+            v1_router.cve_service,
+            "catalog",
+            side_effect=lambda q="", kind="", version="", year=None, include_unaffected=False, offset=0, limit=50000: {
+                "total": 2 if include_unaffected else 1,
+                "counts": {"unaffected": 1},
+                "cves": (
+                    [{"id": "CVE-2024-0001", "status": "unfixed"}, {"id": "CVE-2024-0002", "status": "unaffected"}]
+                    if include_unaffected
+                    else [{"id": "CVE-2024-0001", "status": "unfixed"}]
+                ),
+            },
+        ), patch.object(
+            v1_router.cve_service,
+            "report",
+            side_effect=lambda ver, wait=0.0, include_unaffected=False: {
+                "state": "done",
+                "result": {
+                    "release": ver,
+                    "counts": {"affected": 1, "possibly": 0, "fixed": 0, "unfixed": 1, "unaffected": 1, "fixed_here": 0},
+                    "cves": (
+                        [{"id": "CVE-2024-0001", "state": "affected"}, {"id": "CVE-2024-0002", "state": "unaffected"}]
+                        if include_unaffected
+                        else [{"id": "CVE-2024-0001", "state": "affected"}]
+                    ),
+                },
+            },
+        ):
+            rec_out = self.assertToolOk(self.call("query_cves", {"mode": "record", "cve_id": "CVE-2024-0002", "version": "v3.0"}))
+            self.assertEqual(rec_out["status"], "unaffected")
+            cat_def = self.assertToolOk(self.call("query_cves", {"mode": "catalog", "version": "v3.0"}))
+            self.assertEqual([c["id"] for c in cat_def["cves"]], ["CVE-2024-0001"])
+            cat_inc = self.assertToolOk(self.call("query_cves", {"mode": "catalog", "version": "v3.0", "include_unaffected": True}))
+            self.assertEqual([c["id"] for c in cat_inc["cves"]], ["CVE-2024-0001", "CVE-2024-0002"])
+            rep_def = self.assertToolOk(self.call("query_cves", {"mode": "report", "version": "v3.0"}))
+            self.assertEqual([c["id"] for c in rep_def["cves"]], ["CVE-2024-0001"])
+            rep_inc = self.assertToolOk(self.call("query_cves", {"mode": "report", "version": "v3.0", "include_unaffected": True}))
+            self.assertEqual([c["id"] for c in rep_inc["cves"]], ["CVE-2024-0001", "CVE-2024-0002"])
 
         # 10. Kconfig consolidated modes (eval/solve, kbuild objects/conditions, kconfig_symbol history)
         with patch.object(v1_router._kconfig_service, "autosolve", return_value={"solvable": True, "changes": []}), patch.object(

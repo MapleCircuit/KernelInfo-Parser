@@ -815,6 +815,30 @@ class PipelineContractMixin(_BackendCase):
                 self.assertEqual(r.find_maintainer_person("<BOB@y.org>", "bob@y.org", "bob@y.org", "")["person_id"], 3, "named person first")
                 self.assertEqual(r.find_maintainer_person("x", "x", "", "ann dev")["person_id"], 1)
                 self.assertIsNone(r.find_maintainer_person("nobody", "nobody", "", ""))
+
+            # CVE release read intents (cve_release_counts & cve_release_rows)
+            self.db.create_table([D.m_cve, D.m_cve_release])
+            names.extend(["m_cve", "m_cve_release"])
+            self.db.insert_rows(
+                "m_cve",
+                ["cve_id", "year", "kind", "published", "updated", "score", "kev", "record_path", "title", "data"],
+                [
+                    ("CVE-2024-0001", 2024, 1, 0, 0, 75, 0, "p1", "aff", b"d1"),
+                    ("CVE-2024-0002", 2024, 1, 0, 0, 50, 0, "p2", "unaff", b"d2"),
+                ],
+            )
+            self.db.insert_rows(
+                "m_cve_release",
+                ["segment_id", "cve_id", "state", "basis", "fixed_here"],
+                [(10, "CVE-2024-0001", 1, 1, 0), (10, "CVE-2024-0002", 4, 1, 0)],
+            )
+            with self.db.reader() as r:
+                self.assertEqual(r.cve_release_counts(10), {1: 1, 4: 1})
+                self.assertEqual([x["cve_id"] for x in r.cve_release_rows(10, states=(1, 2, 3))], ["CVE-2024-0001"])
+                all_joined = r.cve_release_rows(10, include_data=True)
+                self.assertEqual([x["cve_id"] for x in all_joined], ["CVE-2024-0002", "CVE-2024-0001"])
+                self.assertEqual(all_joined[0]["data"], b"d2")
+                self.assertEqual(r.cve_release_rows(10, states=()), [])
         finally:
             self.db.drop_tables(names, ignore_fk=True)
 

@@ -1866,7 +1866,7 @@ webapp only reads them (`webapp/API_ENDPOINTS.md` §4.11).
   record gives them) and the introducing ones (role 2, ~26k rows, always full SHAs).
 - **Pre-evaluated release verdicts** (`parser/cve/cve_releases.py`, `m_cve_release_state`, `m_cve_release`):
   evaluates kernel CVEs against the repository's `m_release_segment` tags using the shared pure `affects()` rules
-  (`CVE_RELEASE_FORMAT = 1`), storing matching `(segment_id, cve_id) -> (state, basis, fixed_here)` rows in
+  (`CVE_RELEASE_FORMAT = 2`), storing matching `(segment_id, cve_id) -> (state, basis, fixed_here)` rows (`state`: `1=affected`, `2=possibly`, `3=fixed`, `4=unaffected`) in
   `m_cve_release` and each segment's evaluated `cve_head` (plus `tag_hash`, `cve_layout`, `cve_format`,
   `rel_format`, and `max_segment_id`, the repository's highest `m_release_segment.segment_id` at evaluation) in
   `m_cve_release_state` inside batched atomic transactions (executed concurrently by forked worker processes, each on

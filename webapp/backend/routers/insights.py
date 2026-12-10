@@ -153,13 +153,14 @@ def get_subsystem_health_one(version_name: str, sec_id: int, window: Annotated[i
 @router.get("/{version_name}/cves", dependencies=[Depends(require_feature("cve"))])
 def get_release_cves(
     version_name: str,
-    state: Annotated[str, Query(pattern="^(|affected|possibly|fixed)$")] = "",
+    state: Annotated[str, Query(pattern="^(|affected|possibly|fixed|unaffected)$")] = "",
     cvss_op: Annotated[str, Query(description="CVSS comparison operator: lt, gt, eq, ge (<, >, =, >=, ≥)")] = "",
     cvss_score: Annotated[float | None, Query(description="CVSS threshold (0.0-10.0, clamped)")] = None,
+    include_unaffected: bool = False,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=50000)] = 50000,
 ) -> Any:
-    """CVEs affecting a release, possibly affecting it, or fixed in it (H4). {configured: false} without a CVE clone."""
+    """CVEs affecting a release, possibly affecting it, fixed in it, or unaffected by it (H4). {configured: false} without a CVE clone."""
     from webapp.backend.services.cve_service import (
         clamp_cvss_score,
         filter_report_by_cvss,
@@ -169,13 +170,23 @@ def get_release_cves(
     safe_rev(version_name)
     norm_op = normalize_cvss_op(cvss_op)
     norm_score = clamp_cvss_score(cvss_score)
+    eff_include = include_unaffected or (state == "unaffected")
 
     def shape(r: dict[str, Any]) -> dict[str, Any]:
         if r.get("ingested") is False:
             return {**{k: v for k, v in r.items() if k != "cves"}, "configured": r.get("configured", True),
                     "total": 0, "cves": []}
-        cvss_rows, counts, cvss_filter = filter_report_by_cvss(r.get("cves", []), norm_op, norm_score)
-        rows = [c for c in cvss_rows if not state or c["state"] == state]
+        raw_unaffected = (r.get("counts") or {}).get("unaffected")
+        cvss_rows, counts, cvss_filter = filter_report_by_cvss(
+            r.get("cves", []),
+            norm_op,
+            norm_score,
+            unaffected_count=raw_unaffected,
+        )
+        rows = [
+            c for c in cvss_rows
+            if (eff_include or c.get("state") != "unaffected") and (not state or c["state"] == state)
+        ]
         out: dict[str, Any] = {
             **{k: v for k, v in r.items() if k != "cves"},
             "counts": counts,
@@ -187,4 +198,4 @@ def get_release_cves(
             out["cvss_filter"] = cvss_filter
         return out
 
-    return job_answer(report(version_name, wait=2.0), shape)
+    return job_answer(report(version_name, wait=2.0, include_unaffected=eff_include), shape)

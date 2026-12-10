@@ -342,8 +342,10 @@ export class SectionedView {
     this.filtered = filterRows(sec, this.rows, this.tab.query, chips, ctx);
     const counts = chipCounts(sec, this.rows, ctx);
     if (chipsEl) {
-      chipsEl.innerHTML = allChips.filter((c) => !c.hidden).map((c) =>
-        `<button type="button" class="sv-chip${chips.has(c.id) ? " active" : ""}" data-chip="${escapeHtml(c.id)}" aria-pressed="${chips.has(c.id)}" title="${escapeHtml(c.title || "")}">${escapeHtml(c.label)}${counts[c.id] != null ? ` <span>${counts[c.id]}</span>` : ""}</button>`).join("");
+      chipsEl.innerHTML = allChips.filter((c) => !c.hidden).map((c) => {
+        const cnt = c.count != null ? c.count : counts[c.id];
+        return `<button type="button" class="sv-chip${chips.has(c.id) ? " active" : ""}" data-chip="${escapeHtml(c.id)}" aria-pressed="${chips.has(c.id)}" title="${escapeHtml(c.title || "")}">${escapeHtml(c.label)}${cnt != null ? ` <span>${cnt}</span>` : ""}</button>`;
+      }).join("");
     }
     if (extraEl) {
       extraEl.hidden = !sec.mountExtraChips;

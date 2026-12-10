@@ -29,7 +29,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from db_engine.spec import Agg, Join
+from db_engine.spec import Agg
 from parser.cve.cve_records import (  # noqa: F401 - re-exported for callers and tests
     _VERSION_TEXT,
     CVE_ID,
@@ -37,11 +37,13 @@ from parser.cve.cve_records import (  # noqa: F401 - re-exported for callers and
     RECORD_FORMAT,
     ROLE_FIX,
     ROLE_INTRODUCED,
+    classify_cve_version,
     cve_id_sort_key,
     cve_year,
     description_bound,
     kernel_commits,
     parse_record,
+    release_state_to_status,
     summarize_versions,
     version_status,
 )
@@ -52,6 +54,10 @@ from parser.cve.cve_releases import (
     CVE_RELEASE_FORMAT,
     ID_TO_BASIS,
     ID_TO_STATE,
+    STATE_AFFECTED,
+    STATE_FIXED,
+    STATE_POSSIBLY,
+    STATE_UNAFFECTED,
     BaseReleaseContext,
     earliest_final_release,
     is_fixed_here,
@@ -68,7 +74,7 @@ from webapp.backend.services.jobs import jobs
 
 logger = logging.getLogger(__name__)
 
-REPORT_FORMAT = 6
+REPORT_FORMAT = 7
 SOURCE_TTL = 60.0
 _FULL = re.compile(r"^[0-9a-f]{40}$")
 _YEAR_RE = re.compile(r"^\d{4}$")
@@ -218,6 +224,8 @@ def years_payload() -> dict[str, Any]:
 def _format_catalog_row(rec: dict[str, Any]) -> dict[str, Any]:
     cvss = rec.get("cvss") or {}
     summary = summarize_versions(rec)
+    has_fix = bool(summary["fixed"] or any(r.get("fixed") for r in (rec.get("ranges") or ())))
+    row_status = "unfixed" if summary["unfixed"] else ("fixed" if has_fix else "unknown")
     return {
         "id": rec["id"],
         "title": rec.get("title") or (rec.get("description") or "")[:160],
@@ -231,6 +239,7 @@ def _format_catalog_row(rec: dict[str, Any]) -> dict[str, Any]:
         "affected_ranges": summary["affected"],
         "fixed_versions": summary["fixed"],
         "unfixed": summary["unfixed"],
+        "status": row_status,
         "files": (rec.get("files") or [])[:5],
     }
 
@@ -278,12 +287,16 @@ def catalog(
     kind: str = "",
     version: str = "",
     year: int | str | None = None,
+    include_unaffected: bool = False,
     offset: int = 0,
     limit: int = 50000,
 ) -> dict[str, Any]:
     """Filterable, paginated single-year CVE catalog built purely from `m_cve` (no full-table scan)."""
     norm_year = normalize_year(year)
-    empty_counts = {"total": 0, "cna": 0, "commit": 0, "text": 0, "kev": 0, "high": 0, "unfixed": 0}
+    empty_counts = {
+        "total": 0, "cna": 0, "commit": 0, "text": 0, "kev": 0,
+        "high": 0, "fixed": 0, "unfixed": 0, "unaffected": 0,
+    }
     src = source()
     if src is None:
         from parser.cve.cve_ingest import repo_dir
@@ -327,29 +340,49 @@ def catalog(
     else:
         rows, entries_by_id = _year_catalog_data(resolved_year)
 
-    counts = {
-        "total": len(rows),
-        "cna": sum(1 for r in rows if r["kind"] == "cna"),
-        "commit": sum(1 for r in rows if r["kind"] == "commit"),
-        "text": sum(1 for r in rows if r["kind"] == "text"),
-        "kev": sum(1 for r in rows if r["kev"]),
-        "high": sum(1 for r in rows if r["score"] is not None and r["score"] >= 7),
-        "unfixed": sum(1 for r in rows if r["unfixed"]),
-    }
-    filtered = rows
-    if kind:
-        filtered = [r for r in filtered if r["kind"] == kind]
     ver = version.strip()
     if ver:
         if ver[0] in ("v", "V"):
             ver = ver[1:]
         if not _VERSION_TEXT.fullmatch(ver):
-            filtered = []
+            counts = dict(empty_counts)
+            filtered: list[dict[str, Any]] = []
         else:
-            filtered = [
-                r for r in filtered
-                if version_status(entries_by_id.get(r["id"]) or [], ver) == "affected"
-            ]
+            evaluated: list[dict[str, Any]] = []
+            for r in rows:
+                st = classify_cve_version({"entries": entries_by_id.get(r["id"]) or []}, ver)
+                if st is None:
+                    continue
+                evaluated.append({**r, "status": st, "unfixed": (st == "unfixed")})
+            unaffected_count = sum(1 for r in evaluated if r["status"] == "unaffected")
+            visible = evaluated if include_unaffected else [r for r in evaluated if r["status"] != "unaffected"]
+            counts = {
+                "total": len(visible),
+                "cna": sum(1 for r in visible if r["kind"] == "cna"),
+                "commit": sum(1 for r in visible if r["kind"] == "commit"),
+                "text": sum(1 for r in visible if r["kind"] == "text"),
+                "kev": sum(1 for r in visible if r["kev"]),
+                "high": sum(1 for r in visible if r["score"] is not None and r["score"] >= 7),
+                "fixed": sum(1 for r in evaluated if r["status"] == "fixed"),
+                "unfixed": sum(1 for r in evaluated if r["status"] == "unfixed"),
+                "unaffected": unaffected_count,
+            }
+            filtered = visible
+    else:
+        counts = {
+            "total": len(rows),
+            "cna": sum(1 for r in rows if r["kind"] == "cna"),
+            "commit": sum(1 for r in rows if r["kind"] == "commit"),
+            "text": sum(1 for r in rows if r["kind"] == "text"),
+            "kev": sum(1 for r in rows if r["kev"]),
+            "high": sum(1 for r in rows if r["score"] is not None and r["score"] >= 7),
+            "fixed": sum(1 for r in rows if r["status"] == "fixed"),
+            "unfixed": sum(1 for r in rows if r["unfixed"]),
+            "unaffected": 0,
+        }
+        filtered = rows
+    if kind:
+        filtered = [r for r in filtered if r["kind"] == kind]
     terms = q_stripped.lower().split()
     if terms and filtered:
         filtered = [
@@ -641,18 +674,24 @@ def filter_report_by_cvss(
     rows: list[dict[str, Any]],
     cvss_op: str = "",
     cvss_score: float | None = None,
+    *,
+    unaffected_count: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, Any] | None]:
     """Filter release-report CVE rows by CVSS operator & threshold and recompute counts."""
     op = normalize_cvss_op(cvss_op)
     score = clamp_cvss_score(cvss_score)
     if not op and score is None:
-        counts = {k: sum(r["state"] == k for r in rows) for k in ("affected", "possibly", "fixed")}
+        counts = {k: sum(r["state"] == k for r in rows) for k in ("affected", "possibly", "fixed", "unaffected")}
+        if unaffected_count is not None and counts["unaffected"] == 0:
+            counts["unaffected"] = int(unaffected_count)
+        counts["unfixed"] = counts["affected"] + counts["possibly"]
         counts["fixed_here"] = sum(1 for r in rows if r.get("fixed_here"))
         return rows, counts, None
     op = op or "ge"
     score = 7.0 if score is None else score
     filtered = [r for r in rows if matches_cvss(r.get("score"), op, score)]
-    counts = {k: sum(r["state"] == k for r in filtered) for k in ("affected", "possibly", "fixed")}
+    counts = {k: sum(r["state"] == k for r in filtered) for k in ("affected", "possibly", "fixed", "unaffected")}
+    counts["unfixed"] = counts["affected"] + counts["possibly"]
     counts["fixed_here"] = sum(1 for r in filtered if r.get("fixed_here"))
     return filtered, counts, {"op": op, "score": score}
 
@@ -670,6 +709,7 @@ def _format_report_row(
         "id": rec["id"],
         "title": rec.get("title") or (rec.get("description") or "")[:160],
         "state": state,
+        "status": release_state_to_status(state),
         "basis": basis,
         "kind": rec.get("kind", ""),
         "published": rec.get("published", ""),
@@ -781,7 +821,7 @@ def _db_kind_counts(reader: Any) -> dict[str, int] | None:
     return counts
 
 
-def db_release_report(release: str) -> dict[str, Any] | None:
+def db_release_report(release: str, *, include_unaffected: bool = False) -> dict[str, Any] | None:
     """Pre-evaluated CVE report for `release` from `m_cve_release` / `m_cve_release_state` (read only),
     or None when absent, stale against `m_cve_source` / tag commit, or format differs."""
     src = source()
@@ -834,16 +874,13 @@ def db_release_report(release: str) -> dict[str, Any] | None:
                         else None
                     )
 
+            state_counts = reader.cve_release_counts(segment_id)
+            target_states = None if include_unaffected else (STATE_AFFECTED, STATE_POSSIBLY, STATE_FIXED)
             matched: list[tuple[dict[str, Any], str, str, bool]] = []
             if mem_recs is not None:
-                db_rows = reader.select_rows(
-                    "m_cve_release",
-                    ["cve_id", "state", "basis", "fixed_here"],
-                    {"segment_id": segment_id},
-                    order_by=["-cve_id"],
-                )
+                db_rows = reader.cve_release_rows(segment_id, states=target_states, include_data=False)
                 for r in db_rows:
-                    cid = _text(r["cve_id"])
+                    cid = r["cve_id"]
                     rec = mem_recs.get(cid)
                     state_str = ID_TO_STATE.get(int(r["state"]))
                     if rec is None or state_str is None:
@@ -851,19 +888,7 @@ def db_release_report(release: str) -> dict[str, Any] | None:
                     basis_str = ID_TO_BASIS.get(int(r["basis"]), "")
                     matched.append((rec, state_str, basis_str, bool(int(r["fixed_here"]))))
             else:
-                db_rows = reader.select_rows(
-                    ("m_cve_release", "r"),
-                    {
-                        "cve_id": "r.cve_id",
-                        "state": "r.state",
-                        "basis": "r.basis",
-                        "fixed_here": "r.fixed_here",
-                        "data": "c.data",
-                    },
-                    {"r.segment_id": segment_id},
-                    joins=[Join(("m_cve", "c"), {"c.cve_id": "r.cve_id"})],
-                    order_by=["-r.cve_id"],
-                )
+                db_rows = reader.cve_release_rows(segment_id, states=target_states, include_data=True)
                 for r in db_rows:
                     rec = _decode(r["data"])
                     state_str = ID_TO_STATE.get(int(r["state"]))
@@ -881,8 +906,18 @@ def db_release_report(release: str) -> dict[str, Any] | None:
         return None
 
     rows.sort(key=lambda r: cve_id_sort_key(r["id"]), reverse=True)
-    counts = {k: sum(r["state"] == k for r in rows) for k in ("affected", "possibly", "fixed")}
-    counts["fixed_here"] = sum(1 for r in rows if r["fixed_here"])
+    affected_cnt = state_counts.get(STATE_AFFECTED, 0)
+    possibly_cnt = state_counts.get(STATE_POSSIBLY, 0)
+    fixed_cnt = state_counts.get(STATE_FIXED, 0)
+    unaffected_cnt = state_counts.get(STATE_UNAFFECTED, 0)
+    counts = {
+        "affected": affected_cnt,
+        "possibly": possibly_cnt,
+        "fixed": fixed_cnt,
+        "unfixed": affected_cnt + possibly_cnt,
+        "unaffected": unaffected_cnt,
+        "fixed_here": sum(1 for r in rows if r["fixed_here"]),
+    }
     return {
         "release": release,
         "head": src["head"],
@@ -894,7 +929,12 @@ def db_release_report(release: str) -> dict[str, Any] | None:
     }
 
 
-def release_report(release: str, progress: Callable | None = None) -> dict[str, Any]:
+def release_report(
+    release: str,
+    progress: Callable | None = None,
+    *,
+    include_unaffected: bool = False,
+) -> dict[str, Any]:
     src = source()
     if src is None:
         raise RuntimeError("The CVE list has not been ingested (python3 main.py --cve)")
@@ -905,11 +945,16 @@ def release_report(release: str, progress: Callable | None = None) -> dict[str, 
         progress(0, len(recs), "looking up commits")
     ctx.prefetch(s for rec in recs for r in rec["ranges"] for s in (r.get("introduced"), r.get("fixed")))
     matched: list[tuple[dict[str, Any], str, str, bool]] = []
+    unaffected_cnt = 0
     for i, rec in enumerate(recs):
         if progress and i % 1000 == 0:
             progress(i, len(recs), "checking records")
         state, basis = affects(rec, release, ctx)
-        if state not in ("affected", "fixed", "possibly"):
+        if state == "unaffected":
+            unaffected_cnt += 1
+            if not include_unaffected:
+                continue
+        elif state not in ("affected", "fixed", "possibly"):
             continue
         matched.append((rec, state, basis, is_fixed_here(rec, state, ctx)))
     rec_intros: dict[str, list[str]] = {}
@@ -934,20 +979,29 @@ def release_report(release: str, progress: Callable | None = None) -> dict[str, 
         for rec, state, basis, fixed_here in matched
     ]
     rows.sort(key=lambda r: cve_id_sort_key(r["id"]), reverse=True)
-    counts = {k: sum(r["state"] == k for r in rows) for k in ("affected", "possibly", "fixed")}
-    counts["fixed_here"] = sum(1 for r in rows if r["fixed_here"])
+    affected_cnt = sum(r["state"] == "affected" for r in rows)
+    possibly_cnt = sum(r["state"] == "possibly" for r in rows)
+    fixed_cnt = sum(r["state"] == "fixed" for r in rows)
+    counts = {
+        "affected": affected_cnt,
+        "possibly": possibly_cnt,
+        "fixed": fixed_cnt,
+        "unfixed": affected_cnt + possibly_cnt,
+        "unaffected": unaffected_cnt,
+        "fixed_here": sum(1 for r in rows if r["fixed_here"]),
+    }
     return {"release": release, "head": src["head"], "layout": src["layout"], "kinds": kinds(all_recs),
             "cves": rows, "counts": counts, "source": "database" if rs.db_covers_all() else "git"}
 
 
-def report(release: str, wait: float = 0.0) -> dict[str, Any]:
+def report(release: str, wait: float = 0.0, *, include_unaffected: bool = False) -> dict[str, Any]:
     if release not in rs.tag_commits():
         raise HTTPException(status_code=404, detail=f"Not a release of this repository: {release}")
     src = source()
     if src is None:
         from parser.cve.cve_ingest import repo_dir
         return {"state": "done", "result": {"configured": repo_dir() is not None, "ingested": False, "cves": []}}
-    hit = db_release_report(release)
+    hit = db_release_report(release, include_unaffected=include_unaffected)
     if hit is not None:
         return {"state": "done", "result": hit}
     dep = rs.ensure_release_index()
@@ -961,8 +1015,13 @@ def report(release: str, wait: float = 0.0) -> dict[str, Any]:
         rel_built = ""
     from webapp.backend.config import get_active_repo_name
     ck = (f"cve-report|{REPORT_FORMAT}|{RECORD_FORMAT}|{get_active_repo_name()}|{head}|{release}|"
-          f"{rs.release_token()}|{rel_built}")
-    state = jobs.submit(f"cve-report:{ck}", lambda p: release_report(release, p), cache=_DISK, cache_key=ck)
+          f"{int(include_unaffected)}|{rs.release_token()}|{rel_built}")
+    state = jobs.submit(
+        f"cve-report:{ck}",
+        lambda p: release_report(release, p, include_unaffected=include_unaffected),
+        cache=_DISK,
+        cache_key=ck,
+    )
     if state["state"] == "building" and wait > 0:
         state = jobs.wait(f"cve-report:{ck}", wait) or state
     return state
@@ -1004,6 +1063,25 @@ def _records_by_ids(cve_ids: list[str]) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _normalize_cve_release(release: str) -> str:
+    rel = str(release or "").strip()
+    if not rel:
+        return ""
+    if not rs.parse_tag(rel):
+        stripped = rel[1:] if rel[0] in ("v", "V") else rel
+        if _VERSION_TEXT.fullmatch(stripped) and rs.parse_tag(f"v{stripped}"):
+            return f"v{stripped}"
+    return rel
+
+
+def _intro_release_tag(rel_info: Any) -> str | None:
+    if isinstance(rel_info, str):
+        return rel_info or None
+    if isinstance(rel_info, dict):
+        return rel_info.get("first_release") or rel_info.get("first_tag") or rel_info.get("first_stable")
+    return None
+
+
 def record(cve_id: str, release: str = "") -> dict[str, Any]:
     if not CVE_ID.match(cve_id or ""):
         raise HTTPException(status_code=400, detail="CVE id must look like CVE-2024-12345")
@@ -1013,7 +1091,8 @@ def record(cve_id: str, release: str = "") -> dict[str, Any]:
     if rec is None:
         raise HTTPException(status_code=404, detail=f"{cve_id} is not a Linux kernel record of the CVE list")
     from webapp.backend.services.commit_facts import git_facts, release_badges
-    ctx = Context(release) if release and rs.parse_tag(release) else None
+    norm_release = _normalize_cve_release(release)
+    ctx = Context(norm_release) if norm_release and rs.parse_tag(norm_release) else None
     inferred: dict[str, list[str]] = {}
     probe = ctx or Context("")
     if rec["kind"] == "commit":
@@ -1057,15 +1136,35 @@ def record(cve_id: str, release: str = "") -> dict[str, Any]:
         if r.get("fixed") in inferred:
             item["inferred_introduced"] = [describe(s) for s in inferred[r["fixed"]]]
         ranges.append(item)
-    out = {**rec, "ranges": ranges, "version_summary": summarize_versions(rec),
-           "url": f"https://www.cve.org/CVERecord?id={cve_id}"}
+    out: dict[str, Any] = {
+        **rec,
+        "ranges": ranges,
+        "version_summary": summarize_versions(rec),
+        "url": f"https://www.cve.org/CVERecord?id={cve_id}",
+    }
     if ctx is not None:
-        state, basis = affects(rec, release, ctx)
-        out["release_state"] = {"release": release, "state": state, "basis": basis}
+        state, basis = affects(rec, norm_release, ctx)
+        if state == "unknown":
+            if rec.get("entries"):
+                st = classify_cve_version(rec, ctx.version)
+                if st == "unaffected":
+                    state, basis = "unaffected", "record"
+                elif st == "fixed":
+                    state, basis = "fixed", "record"
+            if state == "unknown" and ranges:
+                intro_tags = [_intro_release_tag(r.get("introduced_release")) for r in ranges]
+                if all(
+                    t and classify_cve_version({"entries": []}, ctx.version, introduced_release=t) == "unaffected"
+                    for t in intro_tags
+                ):
+                    state, basis = "unaffected", "record"
+        status = release_state_to_status(state)
+        out["status"] = status
+        out["release_state"] = {"release": release, "state": state, "status": status, "basis": basis}
     return out
 
 
-def cves_for_file(version: str, file_path: str) -> dict[str, Any]:
+def cves_for_file(version: str, file_path: str, *, include_unaffected: bool = False) -> dict[str, Any]:
     """O(1) security badge lookup for a source file at a version, querying Table 65 m_cve_file."""
     from webapp.backend.security.jail import is_safe_rel_path
     clean_path = str(file_path or "").strip().strip("/")
@@ -1074,7 +1173,7 @@ def cves_for_file(version: str, file_path: str) -> dict[str, Any]:
     from webapp.backend.database.helpers import safe_decode
     with get_reader() as reader:
         cve_ids = [safe_decode(r["cve_id"]) for r in reader.select_rows("m_cve_file", ["cve_id"], {"file_path": clean_path}) if r.get("cve_id")]
-    rel = version
+    rel = _normalize_cve_release(version)
     if rel and not rs.parse_tag(rel):
         try:
             rel = rs.resolve_release_tag(rel).get("tag") or ""
@@ -1092,20 +1191,30 @@ def cves_for_file(version: str, file_path: str) -> dict[str, Any]:
             if s
         )
     results = []
+    counts = {"affected": 0, "possibly": 0, "fixed": 0, "unfixed": 0, "unaffected": 0}
     for cid in cve_ids:
         rec = matched_recs.get(cid)
         if not rec:
             continue
         state, basis = affects(rec, rel, ctx) if ctx else ("unknown", "")
+        status = release_state_to_status(state)
+        if state in counts:
+            counts[state] += 1
+        if state in ("affected", "possibly"):
+            counts["unfixed"] += 1
+        if state == "unaffected" and not include_unaffected:
+            continue
         cvss = rec.get("cvss") or {}
         results.append({
             "cve_id": cid,
             "title": rec.get("title") or rec.get("description", "")[:160],
             "state": state,
+            "status": status,
             "basis": basis,
             "severity": cvss.get("severity") or "",
             "score": cvss.get("score"),
         })
+
     def _file_cve_key(r: dict[str, Any]) -> tuple[int, int, int, str]:
         rank = 0 if r["state"] == "affected" else (1 if r["state"] == "possibly" else 2)
         year, num, raw = cve_id_sort_key(r["cve_id"])
@@ -1116,6 +1225,7 @@ def cves_for_file(version: str, file_path: str) -> dict[str, Any]:
         "version": version,
         "file_path": clean_path,
         "total": len(results),
-        "affected_count": sum(1 for r in results if r["state"] == "affected"),
+        "affected_count": counts["affected"],
+        "counts": counts,
         "cves": results,
     }

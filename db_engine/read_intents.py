@@ -1099,3 +1099,60 @@ class ReadIntents:
             out.append(item)
         return out
 
+    # ---- CVEs ----------------------------------------------------------------------------------------------------
+    def cve_release_counts(self, segment_id: int) -> dict[int, int]:
+        """Per-state row counts in `m_cve_release` for one release `segment_id`."""
+        rows = self.aggregate(  # type: ignore[attr-defined]
+            "m_cve_release",
+            {"n": Agg("COUNT", "*")},
+            {"segment_id": int(segment_id)},
+            group_by=["state"],
+            as_dict=True,
+        )
+        return {int(r["state"]): int(r["n"] or 0) for r in rows if r.get("state") is not None}
+
+    def cve_release_rows(
+        self,
+        segment_id: int,
+        *,
+        states: Sequence[int] | None = None,
+        include_data: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Pre-evaluated CVE verdicts from `m_cve_release` for `segment_id`, optionally filtered and joined with `m_cve.data`."""
+        if states is not None and not states:
+            return []
+        state_list = [int(s) for s in states] if states is not None else None
+        if include_data:
+            where: dict[str, Any] = {"r.segment_id": int(segment_id)}
+            if state_list is not None:
+                where["r.state"] = state_list
+            rows = self.select_rows(  # type: ignore[attr-defined]
+                ("m_cve_release", "r"),
+                {
+                    "cve_id": "r.cve_id",
+                    "state": "r.state",
+                    "basis": "r.basis",
+                    "fixed_here": "r.fixed_here",
+                    "data": "c.data",
+                },
+                where,
+                joins=[Join(("m_cve", "c"), {"c.cve_id": "r.cve_id"})],
+                order_by=["-r.cve_id"],
+                as_dict=True,
+            )
+        else:
+            where = {"segment_id": int(segment_id)}
+            if state_list is not None:
+                where["state"] = state_list
+            rows = self.select_rows(  # type: ignore[attr-defined]
+                "m_cve_release",
+                ["cve_id", "state", "basis", "fixed_here"],
+                where,
+                order_by=["-cve_id"],
+                as_dict=True,
+            )
+        for r in rows:
+            if r.get("cve_id") is not None:
+                r["cve_id"] = _text(r["cve_id"])
+        return rows
+

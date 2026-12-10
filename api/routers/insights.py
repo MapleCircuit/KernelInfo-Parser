@@ -264,16 +264,18 @@ def get_subsystem_health(
 @router.get("/insights/cves", dependencies=[Depends(require_feature("insights", "cve"))])
 def get_release_cve_report(
     version: Annotated[str | None, Query(max_length=256)] = None,
-    state: Annotated[str, Query(pattern="^(|affected|possibly|fixed)$")] = "",
+    state: Annotated[str, Query(pattern="^(|affected|possibly|fixed|unaffected)$")] = "",
     cvss_op: Annotated[str, Query(max_length=16)] = "",
     cvss_score: Annotated[float | None, Query(ge=0.0, le=10.0)] = None,
+    include_unaffected: bool = False,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> Any:
-    """CVEs affecting, possibly affecting, or fixed in `version`, with optional `state` and CVSS threshold filter."""
+    """CVEs affecting, possibly affecting, fixed in, or unaffected by `version`, with optional `state`, `include_unaffected`, and CVSS filter."""
     ver = resolve_version(version)
     norm_op = cve_service.normalize_cvss_op(cvss_op)
     norm_score = cve_service.clamp_cvss_score(cvss_score)
+    eff_include = include_unaffected or (state == "unaffected")
 
     def _shape(r: dict[str, Any]) -> dict[str, Any]:
         if r.get("ingested") is False:
@@ -287,8 +289,17 @@ def get_release_cve_report(
                 "truncated": False,
                 "cves": [],
             }
-        cvss_rows, counts, cvss_filter = cve_service.filter_report_by_cvss(r.get("cves", []), norm_op, norm_score)
-        rows = [c for c in cvss_rows if not state or c.get("state") == state]
+        raw_unaffected = (r.get("counts") or {}).get("unaffected")
+        cvss_rows, counts, cvss_filter = cve_service.filter_report_by_cvss(
+            r.get("cves", []),
+            norm_op,
+            norm_score,
+            unaffected_count=raw_unaffected,
+        )
+        rows = [
+            c for c in cvss_rows
+            if (eff_include or c.get("state") != "unaffected") and (not state or c.get("state") == state)
+        ]
         page, total, truncated = paginate_items(rows, limit, offset)
         out: dict[str, Any] = {
             "repo": get_active_repo_name(),
@@ -305,7 +316,7 @@ def get_release_cve_report(
             out["cvss_filter"] = cvss_filter
         return out
 
-    return _with_repo(job_answer(cve_service.report(ver, wait=2.0), _shape))
+    return _with_repo(job_answer(cve_service.report(ver, wait=2.0, include_unaffected=eff_include), _shape))
 
 
 @router.post("/watch/changes")

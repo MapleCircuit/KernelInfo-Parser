@@ -67,7 +67,7 @@
 .sv-row-muted { color: var(--text-muted); }
 .sv-row-sub { color: var(--text-muted); font-size: var(--fs-11, 11px); flex: none; font-family: var(--font-mono, monospace); }
 .sv-tag { font-size: var(--fs-10, 10px); padding: 0 6px; border-radius: 9px; border: 1px solid currentColor; flex: none; }
-.sv-tag.ok { color: var(--accent-green); } .sv-tag.warn { color: var(--accent-yellow); } .sv-tag.bad { color: var(--accent-red); } .sv-tag.info { color: var(--accent-cyan); }
+.sv-tag.ok { color: var(--accent-green); } .sv-tag.warn { color: var(--accent-yellow); } .sv-tag.bad { color: var(--accent-red); } .sv-tag.info { color: var(--accent-cyan); } .sv-tag.neutral { color: var(--text-secondary); }
 .sv-detail h2 { font-size: var(--fs-16, 16px); margin: 0 0 6px; }
 .sv-detail h3 { font-size: var(--fs-12, 12px); text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-secondary); margin: 16px 0 6px; }
 .sv-detail table { border-collapse: collapse; width: 100%; font-size: var(--fs-12, 12px); }

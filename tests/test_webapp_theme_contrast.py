@@ -58,6 +58,7 @@ class TestThemes(unittest.TestCase):
             # Muted text meets WCAG AA (4.5:1 standard, 7.0:1 high-contrast) against primary and secondary surfaces
             self.assertGreaterEqual(round(contrast(t["--text-muted"], bg), 2), need, f"{name}: --text-muted on bg-primary")
             self.assertGreaterEqual(round(contrast(t["--text-muted"], t["--bg-secondary"]), 2), need, f"{name}: --text-muted on bg-secondary")
+            self.assertGreaterEqual(round(contrast(t["--text-secondary"], t["--bg-secondary"]), 2), need, f"{name}: --text-secondary on bg-secondary")
             self.assertGreaterEqual(round(contrast(t["--text-primary"], t["--bg-secondary"]), 2), need, f"{name}: text on panels")
             for accent in ("--accent-blue", "--accent-green"):
                 self.assertGreaterEqual(

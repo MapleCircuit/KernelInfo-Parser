@@ -1446,7 +1446,7 @@ class TestSecurityInsights(unittest.TestCase):
                 "head": "a" * 40,
                 "layout": "vulns",
                 "kinds": {"cna": 4, "commit": 0, "text": 0},
-                "counts": {"affected": 2, "possibly": 1, "fixed": 2, "fixed_here": 1},
+                "counts": {"affected": 2, "possibly": 1, "fixed": 2, "unfixed": 3, "unaffected": 1, "fixed_here": 1},
                 "source": "database",
                 "cves": [
                     {"id": "CVE-2024-0005", "title": "Exact 7.5 float", "state": "affected", "basis": "record",
@@ -1484,18 +1484,27 @@ class TestSecurityInsights(unittest.TestCase):
             b_lt = r_lt.json()
             self.assertEqual([c["id"] for c in b_lt["cves"]], ["CVE-2024-0002"])
             self.assertEqual(b_lt["total"], 1)
-            self.assertEqual(b_lt["counts"], {"affected": 0, "possibly": 1, "fixed": 0, "fixed_here": 0})
+            self.assertEqual(
+                b_lt["counts"],
+                {"affected": 0, "possibly": 1, "fixed": 0, "unfixed": 1, "unaffected": 0, "fixed_here": 0},
+            )
             self.assertEqual(b_lt["cvss_filter"], {"op": "lt", "score": 7.5})
 
             # `> 7.5`: only 9.8
             r_gt = client.get("/webapi/insights/v6.6/cves?cvss_op=gt&cvss_score=7.5")
             self.assertEqual([c["id"] for c in r_gt.json()["cves"]], ["CVE-2024-0004"])
-            self.assertEqual(r_gt.json()["counts"], {"affected": 0, "possibly": 0, "fixed": 1, "fixed_here": 1})
+            self.assertEqual(
+                r_gt.json()["counts"],
+                {"affected": 0, "possibly": 0, "fixed": 1, "unfixed": 0, "unaffected": 0, "fixed_here": 1},
+            )
 
             # `= 7.5`: matches 7.5 and float 7.499999999999999 reliably
             r_eq = client.get("/webapi/insights/v6.6/cves?cvss_op=eq&cvss_score=7.5")
             self.assertEqual([c["id"] for c in r_eq.json()["cves"]], ["CVE-2024-0005", "CVE-2024-0003"])
-            self.assertEqual(r_eq.json()["counts"], {"affected": 1, "possibly": 0, "fixed": 1, "fixed_here": 0})
+            self.assertEqual(
+                r_eq.json()["counts"],
+                {"affected": 1, "possibly": 0, "fixed": 1, "unfixed": 1, "unaffected": 0, "fixed_here": 0},
+            )
 
             # `>= 7.5` (also testing symbol alias `≥`)
             r_ge = client.get("/webapi/insights/v6.6/cves", params={"cvss_op": "≥", "cvss_score": "7.5"})

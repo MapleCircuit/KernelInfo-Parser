@@ -1214,6 +1214,7 @@
 .nm-cve-score.high, .nm-cve-affected, .nm-hist-removed { color: var(--accent-red); border-color: var(--accent-red); }
 .nm-cve-score.med, .nm-cve-possibly, .nm-cve-tag.intro, .nm-hist-modified { color: var(--accent-orange); border-color: var(--accent-orange); }
 .nm-cve-fixed, .nm-cve-tag.fix, .nm-hist-introduced, .nm-hist-added { color: var(--accent-green); border-color: var(--accent-green); }
+.nm-cve-unaffected { color: var(--text-secondary); border-color: var(--border-color); }
 .nm-cve-title { font-weight: 600; color: var(--text-primary); }
 .nm-cve-summary, .nm-cve-desc { color: var(--text-secondary); font-size: var(--fs-10, 10px); line-height: 1.4; }
 .nm-cve-sec { display: flex; flex-direction: column; gap: 3px; }

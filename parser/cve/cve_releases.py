@@ -2,7 +2,7 @@
 
 Evaluates kernel CVE records (`m_cve`) against the repository's release segments (`m_release_segment`,
 `m_commit_release`, `m_cve_commit_hash`, `m_commit_relation` / Git) using the shared pure `affects()` rules,
-and stores the matching verdicts (`affected`, `possibly`, `fixed`) in `m_cve_release` alongside each
+and stores the matching verdicts (`affected`, `possibly`, `fixed`, `unaffected`) in `m_cve_release` alongside each
 segment's evaluated CVE list commit hash (`m_cve_release_state.cve_head`).
 
 Incremental refresh:
@@ -57,12 +57,18 @@ from parser.git_ast.release_stats import release_tags
 
 logger = logging.getLogger(__name__)
 
-CVE_RELEASE_FORMAT = 1
+CVE_RELEASE_FORMAT = 2
 
 STATE_AFFECTED = 1
 STATE_POSSIBLY = 2
 STATE_FIXED = 3
-STATE_TO_ID: dict[str, int] = {"affected": STATE_AFFECTED, "possibly": STATE_POSSIBLY, "fixed": STATE_FIXED}
+STATE_UNAFFECTED = 4
+STATE_TO_ID: dict[str, int] = {
+    "affected": STATE_AFFECTED,
+    "possibly": STATE_POSSIBLY,
+    "fixed": STATE_FIXED,
+    "unaffected": STATE_UNAFFECTED,
+}
 ID_TO_STATE: dict[int, str] = {v: k for k, v in STATE_TO_ID.items()}
 
 BASIS_NONE = 0
@@ -212,13 +218,19 @@ def affects(rec: dict[str, Any], release: str, ctx: BaseReleaseContext) -> tuple
         verdict = None
         pending = False
         is_affected = False
+        has_proven_unaffected = False
+        has_unbounded_fix = False
         for r in rec.get("ranges") or []:
             fix, intro = r.get("fixed"), r.get("introduced")
             released = ctx.tags(fix) is not None if fix else False
             if released and not ctx.applies(fix):
+                if intro is None:
+                    has_unbounded_fix = True
                 continue  # the fix of another stable branch
             fix_in = released and ctx.contains(fix)
             intro_in = intro is None or ctx.contains(intro)
+            if not intro_in:
+                has_proven_unaffected = True
             if intro_in and fix_in:
                 verdict = "fixed"
                 break
@@ -231,7 +243,11 @@ def affects(rec: dict[str, Any], release: str, ctx: BaseReleaseContext) -> tuple
             return verdict, "record"
         if is_affected or pending:
             return "affected", "record"
-        return "unaffected", "record"
+        if has_proven_unaffected:
+            return "unaffected", "record"
+        if has_unbounded_fix:
+            return "affected", "record"
+        return "unknown", ""
     if kind == "commit":
         fixes_bps = rec.get("_commit_fixes_bps")
         if fixes_bps is not None:
@@ -252,8 +268,13 @@ def affects(rec: dict[str, Any], release: str, ctx: BaseReleaseContext) -> tuple
         return ("possibly", "reference") if fixes else ("unknown", "")
     if not ctx.p["pre"] and rec.get("entries"):
         st = version_status(rec["entries"], ctx.version)
+        basis = "description" if any(e.get("source") == "description" for e in rec["entries"]) else "versions"
         if st == "affected":
-            return "possibly", "description" if any(e.get("source") == "description" for e in rec["entries"]) else "versions"
+            return "possibly", basis
+        if st == "unaffected":
+            return "unaffected", basis
+        if st == "fixed":
+            return "fixed", basis
     return "unknown", ""
 
 
@@ -352,7 +373,7 @@ def evaluate_segment_records(
 ) -> list[tuple[str, int, int, int]]:
     """Evaluate every record in `recs` against `tag`.
 
-    Returns `[(cve_id, state_id, basis_id, fixed_here), ...]` for matching records (`affected`, `possibly`, `fixed`).
+    Returns `[(cve_id, state_id, basis_id, fixed_here), ...]` for matching records (`affected`, `possibly`, `fixed`, `unaffected`).
     """
     ctx = LookupReleaseContext(tag, lookup, parsed_tags=parsed_tags, release_keys=release_keys)
     if ctx.p is None:

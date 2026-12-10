@@ -98,7 +98,9 @@ test("cve_render.js exports constants, escapes HTML, and renders version_summary
   assert.ok(SETUP_HTML.includes("cvelistV5"));
   assert.ok(NOT_INGESTED_HTML.includes("--cve"));
   assert.equal(STATE_TAG.affected, "bad");
+  assert.equal(STATE_TAG.unaffected, "neutral");
   assert.equal(STATE_LABEL.fixed, "fixed");
+  assert.equal(STATE_LABEL.unaffected, "unaffected");
   assert.ok(BASIS.record);
   assert.ok(KIND.cna);
   assert.match(severityTag(9.8, "CRITICAL"), /9\.8 critical/);
@@ -179,7 +181,7 @@ test("CveView row filtering, rowHtml, and TSV export", () => {
     },
   ];
 
-  assert.equal(CVE_CHIPS.length, 6);
+  assert.equal(CVE_CHIPS.length, 8);
   const kevOnly = filterRows(CVE_SECTION_MODEL, rows, "", parseChips("kev"));
   assert.equal(kevOnly.length, 1);
   assert.equal(kevOnly[0].id, "CVE-2024-1111");
@@ -187,6 +189,20 @@ test("CveView row filtering, rowHtml, and TSV export", () => {
   const unfixedOnly = filterRows(CVE_SECTION_MODEL, rows, "", parseChips("unfixed"));
   assert.equal(unfixedOnly.length, 1);
   assert.equal(unfixedOnly[0].id, "CVE-2024-2222");
+
+  const fixedOnly = filterRows(CVE_SECTION_MODEL, rows, "", parseChips("fixed"));
+  assert.equal(fixedOnly.length, 1);
+  assert.equal(fixedOnly[0].id, "CVE-2024-1111");
+
+  const unaffRows = [
+    ...rows,
+    { id: "CVE-2024-3333", title: "introduced later", kind: "cna", status: "unaffected", unfixed: false, cwes: [], files: [] },
+  ];
+  const unaffOnly = filterRows(CVE_SECTION_MODEL, unaffRows, "", parseChips("unaffected"));
+  assert.deepEqual(unaffOnly.map((r) => r.id), ["CVE-2024-3333"]);
+  assert.match(cveRowHtml(unaffRows[2]), /<span class="sv-tag neutral"[^>]*>unaffected<\/span>/);
+  assert.doesNotMatch(cveRowHtml(unaffRows[2]), />unfixed</);
+  assert.match(cveTsv(unaffRows), /CVE-2024-3333\tcna\t\t\t\t\t\t\tintroduced later/);
 
   const byFile = filterRows(CVE_SECTION_MODEL, rows, "skbuff.c", new Set());
   assert.equal(byFile.length, 1);
@@ -207,6 +223,7 @@ function makeFakeCveHost() {
   const mk = (tag = "div") => {
     const el = document.createElement(tag);
     el.clientHeight = 400;
+    el.scrollTop = 0;
     return el;
   };
   const listEl = mk("div");
@@ -413,4 +430,73 @@ test("CveView handles empty DB without errors or redundant fetches and urlSync d
   const active = state.getActiveTab();
   assert.equal(active.sel, "CVE-2023-4444");
   assert.equal(active.cveYear, "2023");
+});
+
+test("CveView hides Unaffected sv-chip when count is 0 and shows/filters it when > 0", async () => {
+  const { containerEl, els, vlRows } = makeFakeCveHost();
+  const calls = [];
+  const tab = { id: "tab-cve-unaff", type: "cve", title: "CVEs", cveVersion: "v3.0" };
+  state.panes = [{ id: "p1", activeTabId: tab.id, tabs: [tab] }];
+  state.activePaneId = "p1";
+
+  let zeroUnaffected = false;
+  const view = new CveView();
+  view.api = {
+    async getCveList(opts) {
+      calls.push(opts);
+      if (zeroUnaffected) {
+        return {
+          configured: true,
+          ingested: true,
+          year: 2024,
+          years: [2024],
+          total: 1,
+          counts: { total: 1, fixed: 0, unfixed: 1, unaffected: 0 },
+          cves: [{ id: "CVE-2024-0001", title: "unfixed bug", kind: "cna", status: "unfixed", unfixed: true, cwes: [], files: [] }],
+        };
+      }
+      const cves = [{ id: "CVE-2024-0001", title: "unfixed bug", kind: "cna", status: "unfixed", unfixed: true, cwes: [], files: [] }];
+      if (opts.includeUnaffected) {
+        cves.push({ id: "CVE-2024-0002", title: "post-dates v3.0", kind: "cna", status: "unaffected", unfixed: false, cwes: [], files: [] });
+      }
+      return {
+        configured: true,
+        ingested: true,
+        year: 2024,
+        years: [2024],
+        total: cves.length,
+        counts: { total: cves.length, fixed: 0, unfixed: 1, unaffected: 1 },
+        cves,
+      };
+    },
+    async getCveDetail() { return {}; },
+  };
+
+  view.render(containerEl, tab);
+  await flush();
+
+  // Unaffected chip rendered alongside Fixed and Unfixed when unaffected count > 0
+  assert.match(els[".sv-chips"].innerHTML, /data-chip="fixed"[^>]*>Fixed <span>0<\/span>/);
+  assert.match(els[".sv-chips"].innerHTML, /data-chip="unfixed"[^>]*>Unfixed <span>1<\/span>/);
+  assert.match(els[".sv-chips"].innerHTML, /data-chip="unaffected"[^>]*>Unaffected <span>1<\/span>/);
+
+  // Clicking Unaffected triggers reload with includeUnaffected=true and filters to unaffected rows
+  els[".sv-chips"].dispatchEvent({
+    type: "click",
+    target: { closest: (sel) => (sel === "[data-chip]" ? { dataset: { chip: "unaffected" } } : null) },
+  });
+  await flush();
+  assert.equal(calls.at(-1).includeUnaffected, true);
+  assert.deepEqual(view.filtered.map((r) => r.id), ["CVE-2024-0002"]);
+  assert.match(vlRows.innerHTML, /sv-tag neutral[^>]*>unaffected</);
+
+  // When unaffected count is 0 and chip is inactive, Unaffected chip is omitted
+  zeroUnaffected = true;
+  tab.filter = "";
+  await view.loadList();
+  await flush();
+  assert.doesNotMatch(els[".sv-chips"].innerHTML, /data-chip="unaffected"/);
+  assert.match(els[".sv-chips"].innerHTML, /data-chip="fixed"/);
+  assert.match(els[".sv-chips"].innerHTML, /data-chip="unfixed"/);
+  view.dispose();
 });

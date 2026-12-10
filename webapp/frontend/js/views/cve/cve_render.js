@@ -16,8 +16,8 @@ export const NOT_INGESTED_HTML = `<h2>The CVE list has not been ingested yet</h2
 <p>The clone is configured, but the database holds no CVE records. The parser ingests the list at the start of every run; to do only that:</p>
 <pre>python3 main.py --cve</pre>`;
 
-export const STATE_TAG = { affected: "bad", possibly: "warn", fixed: "ok" };
-export const STATE_LABEL = { affected: "affected", possibly: "possibly", fixed: "fixed" };
+export const STATE_TAG = { affected: "bad", possibly: "warn", fixed: "ok", unaffected: "neutral" };
+export const STATE_LABEL = { affected: "affected", possibly: "possibly", fixed: "fixed", unaffected: "unaffected" };
 export const BASIS = {
   record: "the CVE record's commit ranges and versions",
   "fixes-tag": "the commits the fix names in its Fixes: tags",

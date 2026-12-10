@@ -102,6 +102,55 @@ class TestRows(unittest.TestCase):
         self.assertEqual(rec["ranges"][0]["introduced"], "123456789abc")
         self.assertEqual(rec["ranges"][0]["fixed"], "abcdef123456")
 
+    def test_version_status_and_classify_cve_version_unaffected_bounds(self) -> None:
+        # 1. Introduced in v6.8, unfixed -> unaffected at v3.0, unfixed at v6.8
+        intro_6_8 = {
+            "entries": [{
+                "default": "affected",
+                "versions": [
+                    {"version": "0", "lessThan": "6.8", "status": "unaffected"},
+                    {"version": "6.8", "status": "affected"},
+                ],
+            }]
+        }
+        self.assertEqual(cr.version_status(intro_6_8["entries"], "3.0"), "unaffected")
+        self.assertEqual(cr.classify_cve_version(intro_6_8, "v3.0"), "unaffected")
+        self.assertEqual(cr.classify_cve_version(intro_6_8, "6.8"), "unfixed")
+
+        # 2. Fixed in v6.9 with NO introducing version -> unfixed at v3.0, fixed at v6.9 (never unaffected)
+        fix_only_6_9 = {
+            "entries": [{
+                "default": "unaffected",
+                "versions": [{"version": "0", "lessThan": "6.9", "status": "affected"}],
+            }]
+        }
+        self.assertEqual(cr.version_status(fix_only_6_9["entries"], "3.0"), "affected")
+        self.assertEqual(cr.classify_cve_version(fix_only_6_9, "v3.0"), "unfixed")
+        self.assertEqual(cr.classify_cve_version(fix_only_6_9, "6.9"), "fixed")
+
+        # 3. Default=affected with fix at 6.9 and NO version:0 unaffected rule -> unfixed at v3.0
+        fix_default_aff = {
+            "entries": [{
+                "default": "affected",
+                "versions": [{"version": "6.9", "lessThanOrEqual": "*", "status": "unaffected"}],
+            }]
+        }
+        self.assertEqual(cr.version_status(fix_default_aff["entries"], "3.0"), "affected")
+        self.assertEqual(cr.classify_cve_version(fix_default_aff, "3.0"), "unfixed")
+        self.assertEqual(cr.classify_cve_version(fix_default_aff, "6.9"), "fixed")
+
+        # 4. Default=None explicit range 6.8..<6.9 -> unaffected at v3.0, fixed at v6.9
+        explicit_range = {
+            "entries": [{
+                "default": None,
+                "versions": [{"version": "6.8", "lessThan": "6.9", "status": "affected"}],
+            }]
+        }
+        self.assertEqual(cr.version_status(explicit_range["entries"], "3.0"), "unaffected")
+        self.assertEqual(cr.classify_cve_version(explicit_range, "v3.0"), "unaffected")
+        self.assertEqual(cr.classify_cve_version(explicit_range, "6.8"), "unfixed")
+        self.assertEqual(cr.classify_cve_version(explicit_range, "6.9"), "fixed")
+
 
 @unittest.skipUnless(shutil.which("git"), "git is not installed")
 class TestIngest(unittest.TestCase):

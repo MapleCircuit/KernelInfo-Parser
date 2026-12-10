@@ -53,16 +53,39 @@ export function cvssFilterParams(tab = {}) {
 
 export function securityCvesPath(tab = {}) {
   const { active, op, score } = cvssFilterParams(tab);
-  if (!active) return "cves";
-  return `cves?cvss_op=${encodeURIComponent(op)}&cvss_score=${encodeURIComponent(String(score))}`;
+  const chips = parseChips(tab?.filter);
+  const params = new URLSearchParams();
+  if (active) {
+    params.set("cvss_op", op);
+    params.set("cvss_score", String(score));
+  }
+  if (chips.has("unaffected")) {
+    params.set("include_unaffected", "true");
+  }
+  const qs = params.toString();
+  return qs ? `cves?${qs}` : "cves";
 }
 
 export function buildSecurityChips(rows = [], ctx = null) {
   const { op, score } = cvssFilterParams(ctx?.view?.tab);
+  const activeChips = parseChips(ctx?.view?.tab?.filter);
+  const unaffectedCount = Math.max(
+    rows.filter((r) => r.state === "unaffected").length,
+    Number(ctx?.view?.result?.counts?.unaffected || 0),
+  );
   return [
     { id: "affected", label: "affected", title: "The record's data puts the bug in this release, without its fix", test: (r) => r.state === "affected" },
     { id: "possibly", label: "possibly", title: "The fix is not in this release, but when the bug appeared is unknown (or only the description gives versions)", test: (r) => r.state === "possibly" },
     { id: "fixed", label: "fixed", title: "This release carries the fix", test: (r) => r.state === "fixed" },
+    {
+      id: "unaffected",
+      label: "unaffected",
+      reload: true,
+      hidden: !(unaffectedCount > 0 || activeChips.has("unaffected")),
+      count: unaffectedCount,
+      title: "Introduced after this release",
+      test: (r) => r.state === "unaffected",
+    },
     { id: "new", label: "fixed here", title: "Fixed by a commit first released in this release (its -rc cycle, or this stable update)", test: (r) => !!r.fixed_here },
     {
       id: "introduced",
@@ -245,6 +268,7 @@ registerInsightsSection({
     const source = res.layout === "vulns" ? "vulns.git" : "CVE list";
     return {
       rows: res.cves || [],
+      counts: c,
       note: `${c.affected ?? 0} affecting, ${c.possibly ?? 0} possibly, ${c.fixed ?? 0} fixed · ${source} ${String(res.head || "").slice(0, 12)}`,
     };
   },

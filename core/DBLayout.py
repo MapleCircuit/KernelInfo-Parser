@@ -1984,8 +1984,8 @@ m_cve_release_state = Table(
 
 # -----------------------------------------------------------------------------
 # 69. m_cve_release (table_id=69): Pre-Evaluated Release-to-CVE Verdicts
-#     Pre-computed (segment_id, cve_id) -> (state, basis, fixed_here) verdicts for CVEs affecting,
-#     possibly affecting, or fixed in each release segment (read by Insights -> Security).
+#     Pre-computed (segment_id, cve_id) -> (state, basis, fixed_here) verdicts for CVEs
+#     (state: 1=affected, 2=possibly, 3=fixed, 4=unaffected; read by Insights -> Security).
 # -----------------------------------------------------------------------------
 m_cve_release = Table(
     table_id=69,

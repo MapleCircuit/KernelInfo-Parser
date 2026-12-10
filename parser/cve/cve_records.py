@@ -277,12 +277,19 @@ def _compile_entry(
     int,
     tuple[tuple[int, int, tuple[int, ...], Any, int], ...],
     tuple[tuple[tuple[int, ...], int, tuple[int, ...], tuple[int, ...]], ...],
+    tuple[tuple[tuple[int, ...], int, tuple[int, ...], tuple[int, ...]], ...],
+    bool,
+    tuple[bool, bool],
 ]:
     """Pre-compile one `entries` dict into integer opcodes and version tuples."""
     d = e.get("default")
     d_code = 1 if d == "affected" else 2 if d == "unaffected" else 0
     rules: list[tuple[int, int, tuple[int, ...], Any, int]] = []
     aff_los: list[tuple[tuple[int, ...], int, tuple[int, ...], tuple[int, ...]]] = []
+    unaff_lte_bounds: list[tuple[tuple[int, ...], int, tuple[int, ...], tuple[int, ...]]] = []
+    has_unbounded_aff = False
+    has_zero_unaff = False
+    has_upper_bound = False
     for item in e.get("versions") or ():
         st = item.get("status")
         st_code = 1 if st == "affected" else 2 if st == "unaffected" else 0
@@ -291,27 +298,60 @@ def _compile_entry(
             lo = _ver_tuple(item.get("version", ""))
         if not lo:
             continue
-        if st_code == 1 and lo != (0,):
-            aff_los.append((lo, len(lo), lo[:2], lo[:3]))
+        if st_code == 1:
+            if lo == (0,):
+                has_unbounded_aff = True
+            else:
+                aff_los.append((lo, len(lo), lo[:2], lo[:3]))
         if "lessThan" in item:
             hi = _as_tuple(item.get("lessThan_t")) or _ver_tuple(item.get("lessThan", ""))
             if hi is not None:
                 rules.append((1, st_code, lo, hi, 0))
+                if st_code == 1:
+                    has_upper_bound = True
+                elif st_code == 2 and lo == (0,):
+                    has_zero_unaff = True
+                    if d_code == 1 and hi != (0,):
+                        aff_los.append((hi, len(hi), hi[:2], hi[:3]))
         elif "lessThanOrEqual" in item:
             pat = item.get("lessThanOrEqual", "")
             if item.get("lessThanOrEqual_star") or pat == "*":
                 rules.append((2, st_code, lo, None, 0))
+                if st_code == 2 and lo == (0,):
+                    has_zero_unaff = True
             elif "lessThanOrEqual_star_prefix" in item or pat.endswith(".*"):
                 pref = _as_tuple(item.get("lessThanOrEqual_star_prefix")) or _ver_tuple(pat[:-2])
                 if pref is not None:
                     rules.append((3, st_code, lo, pref, len(pref)))
+                    if st_code == 1:
+                        has_upper_bound = True
+                    elif st_code == 2 and lo == (0,):
+                        has_zero_unaff = True
             else:
                 hi = _as_tuple(item.get("lessThanOrEqual_t")) or _ver_tuple(pat)
                 if hi is not None:
                     rules.append((4, st_code, lo, hi, 0))
+                    if st_code == 1:
+                        has_upper_bound = True
+                    elif st_code == 2 and lo == (0,):
+                        has_zero_unaff = True
+                        if d_code == 1:
+                            unaff_lte_bounds.append((hi, len(hi), hi[:2], hi[:3]))
         else:
             rules.append((0, st_code, lo, None, 0))
-    return d_code, tuple(rules), tuple(aff_los)
+            if st_code == 2 and lo == (0,):
+                has_zero_unaff = True
+    if d_code == 1 and not has_zero_unaff:
+        has_unbounded_aff = True
+    is_description = e.get("source") == "description"
+    return (
+        d_code,
+        tuple(rules),
+        tuple(aff_los),
+        tuple(unaff_lte_bounds),
+        has_unbounded_aff,
+        (has_upper_bound, is_description),
+    )
 
 
 def normalize_record_tuples(rec: dict[str, Any]) -> dict[str, Any]:
@@ -357,23 +397,37 @@ def _matches(item: dict[str, Any], t: tuple[int, ...]) -> bool:
     return t == lo
 
 
+def _same_series_le(
+    lo: tuple[int, ...], l_len: int, lo2: tuple[int, ...], lo3: tuple[int, ...],
+    t: tuple[int, ...], t2: tuple[int, ...], t3: tuple[int, ...], *, strict: bool = False,
+) -> bool:
+    if lo >= t if strict else lo > t:
+        return False
+    if l_len >= 3 and lo2 != (2, 6) and lo2 != t2:
+        return False  # another stable series
+    if lo2 == (2, 6) and l_len >= 4 and lo3 != t3:
+        return False
+    return True
+
+
 def version_status(entries: list[dict[str, Any]], version: str | tuple[int, ...]) -> str | None:
     """"affected" | "fixed" | "unaffected" for a release version (`3.0`, `5.4.270`), or None when silent.
 
     Each affected entry answers on its own (an explicit range, else its defaultStatus); the version is affected
     when one entry says so. Unaffected becomes "fixed" when the bug reached this line before: an affected item
-    starting at or below the version (in the same stable series for a stable item, e.g. 5.4.262 <= 5.4.270)."""
+    starting at or below the version (in the same stable series for a stable item, e.g. 5.4.262 <= 5.4.270),
+    or when an affected range starts at version `0` (no proven introducing bound)."""
     t = version if isinstance(version, tuple) else _ver_tuple(version)
     if t is None:
         return None
     has_unaff = False
-    compiled: list[tuple[int, tuple, tuple]] = []
+    compiled: list[tuple] = []
     for e in entries:
         comp = e.get("_compiled")
-        if comp is None:
+        if comp is None or len(comp) < 6:
             comp = _compile_entry(e)
         compiled.append(comp)
-        d_code, rules, _aff_los = comp
+        d_code, rules, _aff_los, _unaff_lte, _has_unbounded_aff, _meta = comp
         aff = unaff = False
         for op, st_code, lo, bound, plen in rules:
             if op == 1:
@@ -396,20 +450,66 @@ def version_status(entries: list[dict[str, Any]], version: str | tuple[int, ...]
             return "affected"
         if st == 2:
             has_unaff = True
-    if not has_unaff:
-        return None
     t2 = t[:2]
     t3 = t[:3]
-    for _d_code, _rules, aff_los in compiled:
-        for lo, l_len, lo2, lo3 in aff_los:
-            if lo > t:
-                continue
-            if l_len >= 3 and lo2 != (2, 6) and lo2 != t2:
-                continue  # another stable series
-            if lo2 == (2, 6) and l_len >= 4 and lo3 != t3:
-                continue
+    any_unbounded_aff = any(c[4] for c in compiled)
+    if has_unaff:
+        if any_unbounded_aff:
             return "fixed"
-    return "unaffected"
+        for _d_code, _rules, aff_los, unaff_lte, _unb, _meta in compiled:
+            for lo, l_len, lo2, lo3 in aff_los:
+                if _same_series_le(lo, l_len, lo2, lo3, t, t2, t3):
+                    return "fixed"
+            for hi, h_len, hi2, hi3 in unaff_lte:
+                if _same_series_le(hi, h_len, hi2, hi3, t, t2, t3, strict=True):
+                    return "fixed"
+        return "unaffected"
+    if not any_unbounded_aff:
+        all_aff_los = [item for c in compiled for item in c[2]]
+        if all_aff_los:
+            if all(lo > t for lo, _l_len, _lo2, _lo3 in all_aff_los):
+                return "unaffected"
+            for _d_code, _rules, aff_los, _unaff_lte, _unb, (has_upper_bound, is_description) in compiled:
+                if not is_description and has_upper_bound:
+                    for lo, l_len, lo2, lo3 in aff_los:
+                        if _same_series_le(lo, l_len, lo2, lo3, t, t2, t3):
+                            return "fixed"
+    return None
+
+
+def release_state_to_status(state: str) -> str:
+    """Map release-evaluation state (`affected|possibly|fixed|unaffected`) to canonical status."""
+    if state == "fixed":
+        return "fixed"
+    if state in ("affected", "possibly"):
+        return "unfixed"
+    if state == "unaffected":
+        return "unaffected"
+    return "unknown"
+
+
+def classify_cve_version(
+    rec: dict[str, Any],
+    version: str | tuple[int, ...],
+    *,
+    introduced_release: str | None = None,
+) -> str | None:
+    """Classify a CVE record against a target kernel version (`fixed|unfixed|unaffected`), or None when silent."""
+    t = version if isinstance(version, tuple) else _ver_tuple(version)
+    if t is None:
+        return None
+    entries = rec.get("entries") or ()
+    if entries:
+        st = version_status(entries, t)
+        if st == "affected":
+            return "unfixed"
+        if st in ("fixed", "unaffected"):
+            return st
+    if introduced_release:
+        intro_t = _ver_tuple(introduced_release)
+        if intro_t is not None and intro_t > t:
+            return "unaffected"
+    return None
 
 
 def may_be_kernel(body: bytes) -> bool:

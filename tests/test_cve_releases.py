@@ -310,6 +310,46 @@ class TestCveReleases(unittest.TestCase):
         self.assertEqual(v301["CVE-2024-0002"]["state"], "fixed")  # backported in v3.0.1
         self.assertTrue(v301["CVE-2024-0002"]["fixed_here"])
 
+    def test_unaffected_classification_and_include_unaffected_parity(self) -> None:
+        # CVE-2024-0010: introduced after v3.0 (at c_intro2 in v3.1-rc1), fixed at c_fix2 in v3.1 -> unaffected at v3.0
+        (self.cve_dir / "CVE-2024-0010.json").write_text(
+            json.dumps(_cna_git_cve("CVE-2024-0010", self.c_intro2, self.c_fix2[:12]))
+        )
+        # CVE-2024-0011: fix at c_fix2 in v3.1, NO introducing commit (1da177e4c3f4) -> unfixed (affected) at v3.0
+        (self.cve_dir / "CVE-2024-0011.json").write_text(
+            json.dumps(_cna_git_cve("CVE-2024-0011", None, self.c_fix2[:12]))
+        )
+        _git(self.crepo, "add", "-A")
+        _git(self.crepo, "commit", "-q", "-m", "add unaffected and unbounded fix")
+        ci.ingest(self.db, self.crepo)
+        ci.resolve_commit_prefixes(self.db, self.krepo, 1)
+        crl.sync(self.db, 1, kernel_repo=self.krepo, cve_repo=self.crepo, force=True)
+
+        # Default v3.0 report excludes unaffected (0002 and 0010) while preserving unbounded fix (0011) as unfixed
+        db_def = cs.db_release_report("v3.0")
+        rt_def = cs.release_report("v3.0")
+        self.assertEqual(db_def["cves"], rt_def["cves"])
+        self.assertEqual(db_def["counts"], rt_def["counts"])
+        by_id_def = {c["id"]: c for c in db_def["cves"]}
+        self.assertNotIn("CVE-2024-0010", by_id_def)
+        self.assertEqual(by_id_def["CVE-2024-0011"]["state"], "affected")
+        self.assertEqual(by_id_def["CVE-2024-0011"]["status"], "unfixed")
+        self.assertGreaterEqual(db_def["counts"]["unaffected"], 2)
+
+        # Opt-in include_unaffected=True surfaces unaffected rows in both db_release_report and release_report
+        db_inc = cs.db_release_report("v3.0", include_unaffected=True)
+        rt_inc = cs.release_report("v3.0", include_unaffected=True)
+        self.assertEqual(db_inc["cves"], rt_inc["cves"])
+        self.assertEqual(db_inc["counts"], rt_inc["counts"])
+        by_id_inc = {c["id"]: c for c in db_inc["cves"]}
+        self.assertEqual(by_id_inc["CVE-2024-0010"]["state"], "unaffected")
+        self.assertEqual(by_id_inc["CVE-2024-0010"]["status"], "unaffected")
+
+        # At v3.1, both 0010 and 0011 are fixed
+        v31 = {c["id"]: c for c in cs.db_release_report("v3.1")["cves"]}
+        self.assertEqual((v31["CVE-2024-0010"]["state"], v31["CVE-2024-0010"]["status"]), ("fixed", "fixed"))
+        self.assertEqual((v31["CVE-2024-0011"]["state"], v31["CVE-2024-0011"]["status"]), ("fixed", "fixed"))
+
     def test_incremental_cve_update_only_reparses_after_last_hash(self) -> None:
         crl.sync(self.db, 1, kernel_repo=self.krepo, cve_repo=self.crepo)
         # Prime cs.source() cache at head1 to verify db_release_report refreshes source when head moves

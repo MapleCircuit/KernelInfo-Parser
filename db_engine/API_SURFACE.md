@@ -217,6 +217,8 @@ class ReadIntents  # Named read operations of the webapp, built from spec reads 
     def subsystem_distinct_authors(series_track: str, *, from_ord: int | None=None, to_ord: int | None=None, tags: Sequence[str] | None=None) -> dict[str, int]  # Exact `COUNT(DISTINCT author_identity_id)` per `subsystem_name` over `(from_ord, to_ord]`.
     def stable_version_deltas(series_track: str | None=None, *, from_ord: int | None=None, to_ord: int | None=None, base_mainline_tag: str | None=None, tags: Sequence[str] | None=None) -> list[dict[str, Any]]  # Incremental stable-release delta rows from `insights_stable_version_delta`.
     def stable_aggregated_metrics(series_track: str | None=None, *, from_ord: int | None=None, to_ord: int | None=None, base_mainline_tag: str | None=None, tags: Sequence[str] | None=None, by_subsystem: bool=False) -> list[dict[str, Any]]  # SQL `SUM(...)` aggregates over `insights_stable_version_delta` with `avg_fix_latency_da...
+    def cve_release_counts(segment_id: int) -> dict[int, int]  # Per-state row counts in `m_cve_release` for one release `segment_id`.
+    def cve_release_rows(segment_id: int, *, states: Sequence[int] | None=None, include_data: bool=False) -> list[dict[str, Any]]  # Pre-evaluated CVE verdicts from `m_cve_release` for `segment_id`, optionally filtered a...
 ```
 
 ## db_engine/spec.py

@@ -20,7 +20,9 @@ export const CVE_CHIPS = [
   { id: "cna", label: "Kernel CNA", title: "Issued by the Linux kernel CNA", test: (r) => r.kind === "cna" },
   { id: "commit", label: "Commit ref", title: "Another CNA's record linking a kernel commit", test: (r) => r.kind === "commit" },
   { id: "text", label: "Text only", title: "Another CNA's record about the kernel, linking no commit", test: (r) => r.kind === "text" },
-  { id: "unfixed", label: "Unfixed", title: "No fix recorded", test: (r) => !!r.unfixed },
+  { id: "fixed", label: "Fixed", group: "status", title: "Fix recorded for the queried version", test: (r) => (r.status ? r.status === "fixed" : !r.unfixed && (r.fixed_versions || []).length > 0) },
+  { id: "unfixed", label: "Unfixed", group: "status", title: "No fix recorded", test: (r) => (r.status ? r.status === "unfixed" : !!r.unfixed) },
+  { id: "unaffected", label: "Unaffected", group: "status", reload: true, title: "Introduced after the queried kernel version", test: (r) => r.status === "unaffected" },
   { id: "high", label: "CVSS ≥ 7", title: "High or critical CVSS base score", test: (r) => r.score != null && r.score >= 7 },
   { id: "kev", label: "Exploited (KEV)", title: "Listed in CISA's Known Exploited Vulnerabilities catalog", test: (r) => !!r.kev },
 ];
@@ -31,7 +33,14 @@ export const CVE_SECTION_MODEL = {
 };
 
 export function cveRowHtml(r) {
-  return `${severityTag(r.score, "")}${r.kev ? '<span class="sv-tag bad" title="In CISA\'s Known Exploited Vulnerabilities catalog">KEV</span>' : ""}${r.unfixed ? '<span class="sv-tag warn" title="No fix recorded">unfixed</span>' : ""}<code class="sv-row-sub">${escapeHtml(r.id)}</code><span class="sv-row-main">${escapeHtml(r.title || "")}</span>${r.versions ? `<span class="sv-row-sub cve-ver-badge" title="${escapeHtml(r.versions)}">${escapeHtml(r.versions)}</span>` : ""}`;
+  const statusTag = r.status === "unaffected"
+    ? '<span class="sv-tag neutral" title="Introduced after the queried kernel version">unaffected</span>'
+    : (r.status === "fixed"
+      ? '<span class="sv-tag ok" title="Fix recorded">fixed</span>'
+      : ((r.status === "unfixed" || (!r.status && r.unfixed))
+        ? '<span class="sv-tag warn" title="No fix recorded">unfixed</span>'
+        : ""));
+  return `${severityTag(r.score, "")}${r.kev ? '<span class="sv-tag bad" title="In CISA\'s Known Exploited Vulnerabilities catalog">KEV</span>' : ""}${statusTag}<code class="sv-row-sub">${escapeHtml(r.id)}</code><span class="sv-row-main">${escapeHtml(r.title || "")}</span>${r.versions ? `<span class="sv-row-sub cve-ver-badge" title="${escapeHtml(r.versions)}">${escapeHtml(r.versions)}</span>` : ""}`;
 }
 
 export function cveTsv(rows) {
@@ -43,7 +52,7 @@ export function cveTsv(rows) {
     ["published", (r) => r.published || ""],
     ["versions", (r) => r.versions || ""],
     ["fixed", (r) => (Array.isArray(r.fixed_versions) ? r.fixed_versions.join(" ") : (r.fixed || ""))],
-    ["unfixed", (r) => (r.unfixed ? "yes" : "")],
+    ["unfixed", (r) => ((r.status ? r.status === "unfixed" : !!r.unfixed) ? "yes" : "")],
     ["title", (r) => r.title || ""],
   ]);
 }
@@ -209,7 +218,12 @@ export class CveView {
       clearTimeout(this.versionTimer);
       this.versionTimer = setTimeout(() => {
         const nextVer = verInput.value.trim();
-        this.persist({ cveVersion: nextVer });
+        const patch = { cveVersion: nextVer };
+        if (!nextVer) {
+          const chips = parseChips(this.tab.filter);
+          if (chips.delete("unaffected")) patch.filter = formatChips(chips);
+        }
+        this.persist(patch);
         this.loadList();
       }, 250);
     });
@@ -217,11 +231,17 @@ export class CveView {
     containerEl.querySelector(".sv-chips").addEventListener("click", (e) => {
       const b = e.target.closest("[data-chip]");
       if (!b) return;
+      const chipId = b.dataset.chip;
+      const chipDef = CVE_CHIPS.find((c) => c.id === chipId);
       const chips = parseChips(this.tab.filter);
-      if (chips.has(b.dataset.chip)) chips.delete(b.dataset.chip);
-      else chips.add(b.dataset.chip);
+      if (chips.has(chipId)) chips.delete(chipId);
+      else chips.add(chipId);
       this.persist({ filter: formatChips(chips) });
-      this.applyFilter();
+      if (chipDef?.reload && this.tab.cveVersion) {
+        this.loadList();
+      } else {
+        this.applyFilter();
+      }
     });
 
     containerEl.querySelector(".sv-download").onclick = () => {
@@ -284,8 +304,13 @@ export class CveView {
     this.setStatus("Loading…");
     let res;
     try {
+      const chips = parseChips(this.tab.filter);
       res = await (this.api || api).getCveList(
-        { year: this.selectedYear || "", version: this.tab.cveVersion || "" },
+        {
+          year: this.selectedYear || "",
+          version: this.tab.cveVersion || "",
+          includeUnaffected: chips.has("unaffected"),
+        },
         { signal: this.abort.signal },
       );
     } catch (err) {
@@ -350,9 +375,12 @@ export class CveView {
     const chips = parseChips(this.tab.filter);
     this.filtered = filterRows(CVE_SECTION_MODEL, this.rows, this.tab.query, chips);
     const counts = chipCounts(CVE_SECTION_MODEL, this.rows);
+    const unaffectedCount = Math.max(counts.unaffected || 0, Number(this.result?.counts?.unaffected || 0));
+    counts.unaffected = unaffectedCount;
     const chipsEl = this.containerEl?.querySelector(".sv-chips");
     if (chipsEl) {
-      chipsEl.innerHTML = CVE_CHIPS.map((c) =>
+      const visibleChips = CVE_CHIPS.filter((c) => c.id !== "unaffected" || unaffectedCount > 0 || chips.has("unaffected"));
+      chipsEl.innerHTML = visibleChips.map((c) =>
         `<button type="button" class="sv-chip${chips.has(c.id) ? " active" : ""}" data-chip="${escapeHtml(c.id)}" aria-pressed="${chips.has(c.id)}" title="${escapeHtml(c.title || "")}">${escapeHtml(c.label)}${counts[c.id] != null ? ` <span>${counts[c.id]}</span>` : ""}</button>`).join("");
     }
     this.list?.setRows(this.filtered, { keepScroll: keepSelection, selectKey: this.tab.sel || null });

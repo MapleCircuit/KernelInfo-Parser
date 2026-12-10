@@ -289,17 +289,24 @@ def lookup_cves(
     file_path: Annotated[str, Query(max_length=512)] = "",
     version: Annotated[str | None, Query(max_length=256)] = None,
     kind: Annotated[str, Query(pattern="^(|cna|commit|text)$")] = "",
+    include_unaffected: bool = False,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict[str, Any]:
-    """CVE catalog search or per-file CVE lookup."""
+    """CVE catalog search or per-file CVE lookup (excludes `unaffected` by default when version-scoped)."""
     ver = resolve_version(version) if version else ""
     if file_path:
         clean_path = _validate_rel_path(file_path, allow_empty=False)
-        res = cve_service.cves_for_file(ver or resolve_default_version(), clean_path)
+        res = cve_service.cves_for_file(
+            ver or resolve_default_version(),
+            clean_path,
+            include_unaffected=include_unaffected,
+        )
         rows = res.get("cves") or []
+        if not include_unaffected:
+            rows = [c for c in rows if c.get("state") != "unaffected" and c.get("status") != "unaffected"]
         page, total, truncated = paginate_items(rows, limit, offset)
-        return {
+        out: dict[str, Any] = {
             "repo": get_active_repo_name(),
             "mode": "file",
             "version": res.get("version"),
@@ -311,11 +318,23 @@ def lookup_cves(
             "truncated": truncated,
             "cves": page,
         }
+        if isinstance(res.get("counts"), dict):
+            out["counts"] = res["counts"]
+        return out
 
-    res = cve_service.catalog(q=q, kind=kind, version=ver, offset=offset, limit=limit)
-    total = int(res.get("total") or 0)
+    res = cve_service.catalog(
+        q=q,
+        kind=kind,
+        version=ver,
+        include_unaffected=include_unaffected,
+        offset=offset,
+        limit=limit,
+    )
     rows = res.get("cves") or []
-    return {
+    if not include_unaffected:
+        rows = [c for c in rows if c.get("status") != "unaffected"]
+    total = int(res.get("total") or 0)
+    out = {
         "repo": get_active_repo_name(),
         "mode": "catalog",
         "configured": res.get("configured"),
@@ -326,15 +345,20 @@ def lookup_cves(
         "truncated": (offset + len(rows)) < total,
         "cves": rows,
     }
+    if isinstance(res.get("counts"), dict):
+        out["counts"] = res["counts"]
+    return out
 
 
 @router.get("/cve/{cve_id}", dependencies=[Depends(require_feature("cve"))])
 def get_cve_record(
     cve_id: str,
     release: Annotated[str, Query(max_length=64)] = "",
+    version: Annotated[str | None, Query(max_length=64)] = None,
 ) -> dict[str, Any]:
-    """Single CVE record with commit ranges and optional release state."""
-    rel = safe_rev(release, "release") if release else ""
+    """Single CVE record with commit ranges and optional release/version state (`fixed`, `unfixed`, or `unaffected`)."""
+    target = release.strip() or (version or "").strip()
+    rel = safe_rev(target, "release") if target else ""
     return {"repo": get_active_repo_name(), **cve_service.record(cve_id, rel)}
 
 

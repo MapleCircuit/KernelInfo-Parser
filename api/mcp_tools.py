@@ -1099,11 +1099,15 @@ class QueryCvesArgs(BaseModel):
     file_path: str = Field(default="", max_length=512, description="Repository-relative file path (catalog).")
     kind: Literal["", "cna", "commit", "text"] = Field(default="", description="Catalog search kind.")
     cve_id: str = Field(default="", max_length=64, description="CVE identifier, e.g. CVE-2024-1234 (record).")
-    release: str = Field(default="", max_length=64, description="Release tag to evaluate state against (record).")
-    state: Literal["", "affected", "possibly", "fixed"] = Field(default="", description="State filter (report).")
+    release: str = Field(default="", max_length=64, description="Release tag to evaluate state against (record; falls back to version).")
+    state: Literal["", "affected", "possibly", "fixed", "unaffected"] = Field(default="", description="State filter (report).")
     cvss_op: str = Field(default="", max_length=16, description="CVSS comparator: gte/gt/lte/lt/eq (report).")
     cvss_score: float | None = Field(default=None, ge=0.0, le=10.0, description="CVSS score threshold (report).")
     version: str | None = Field(default=None, max_length=256)
+    include_unaffected: bool = Field(
+        default=False,
+        description="Include CVEs whose affected range strictly post-dates version (default false).",
+    )
     limit: int = Field(default=25, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
@@ -1120,6 +1124,7 @@ def _handle_query_cves(
     cvss_op: str = "",
     cvss_score: float | None = None,
     version: str | None = None,
+    include_unaffected: bool = False,
     limit: int = 25,
     offset: int = 0,
 ) -> Any:
@@ -1127,7 +1132,8 @@ def _handle_query_cves(
     if eff == "record":
         if not cve_id.strip():
             raise HTTPException(status_code=400, detail="`mode='record'` requires `cve_id`.")
-        return v1_module.get_cve_record(cve_id=cve_id.strip(), release=release)
+        target_rel = release.strip() or (version or "").strip()
+        return v1_module.get_cve_record(cve_id=cve_id.strip(), release=target_rel)
     if eff == "report":
         require_feature("insights", "cve")()
         return v1_module.get_release_cve_report(
@@ -1135,6 +1141,7 @@ def _handle_query_cves(
             state=state,
             cvss_op=cvss_op,
             cvss_score=cvss_score,
+            include_unaffected=include_unaffected,
             limit=limit,
             offset=offset,
         )
@@ -1143,6 +1150,7 @@ def _handle_query_cves(
         file_path=file_path,
         version=version,
         kind=kind,
+        include_unaffected=include_unaffected,
         limit=limit,
         offset=offset,
     )
@@ -1761,7 +1769,10 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="query_cves",
         title="Query CVEs",
-        description="Search CVE catalog or per-file CVEs, inspect a single CVE record, or fetch a release CVE report.",
+        description=(
+            "Search CVE catalog or per-file CVEs, inspect a single CVE record (with status fixed/unfixed/unaffected), "
+            "or fetch a release CVE report (excludes unaffected by default unless include_unaffected=true)."
+        ),
         rest_path="/api/v1/cve",
         model=QueryCvesArgs,
         handler=_handle_query_cves,

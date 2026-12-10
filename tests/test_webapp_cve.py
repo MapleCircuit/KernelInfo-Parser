@@ -239,10 +239,21 @@ class TestCveFromDatabase(unittest.TestCase):
 
     def test_cves_for_file(self) -> None:
         self.db.insert_rows("m_cve_file", ["cve_id", "file_path"], [("CVE-2024-0001", "fs/ext4/super.c")])
-        res = cs.cves_for_file("v6.1.55", "fs/ext4/super.c")
-        self.assertEqual(res["total"], 1)
-        self.assertEqual(res["file_path"], "fs/ext4/super.c")
-        self.assertEqual(res["cves"][0]["cve_id"], "CVE-2024-0001")
+        # v6.6 is affected by CVE-2024-0001 -> included by default
+        res_aff = cs.cves_for_file("v6.6", "fs/ext4/super.c")
+        self.assertEqual(res_aff["total"], 1)
+        self.assertEqual(res_aff["file_path"], "fs/ext4/super.c")
+        self.assertEqual(res_aff["cves"][0]["cve_id"], "CVE-2024-0001")
+        self.assertEqual(res_aff["cves"][0]["status"], "unfixed")
+
+        # v6.1.55 predates 6.5 (and 5.4.262 is a 5.4 stable line) -> unaffected -> excluded by default, opt-in via include_unaffected
+        res_def = cs.cves_for_file("v6.1.55", "fs/ext4/super.c")
+        self.assertEqual(res_def["total"], 0)
+        self.assertEqual(res_def["counts"]["unaffected"], 1)
+        res_inc = cs.cves_for_file("v6.1.55", "fs/ext4/super.c", include_unaffected=True)
+        self.assertEqual(res_inc["total"], 1)
+        self.assertEqual(res_inc["cves"][0]["state"], "unaffected")
+        self.assertEqual(res_inc["cves"][0]["status"], "unaffected")
 
     def test_affects_evaluates_stable_backport_fix(self) -> None:
         from unittest import mock
@@ -424,7 +435,7 @@ class TestCveCatalogAndEndpoints(unittest.TestCase):
         self.assertEqual(res["years"], [2025, 2024, 2016, 2014])
         self.assertEqual(res["total"], 2)
         self.assertEqual(res["counts"], {
-            "total": 2, "cna": 1, "commit": 1, "text": 0, "kev": 1, "high": 1, "unfixed": 1,
+            "total": 2, "cna": 1, "commit": 1, "text": 0, "kev": 1, "high": 1, "fixed": 1, "unfixed": 1, "unaffected": 0,
         })
         self.assertEqual([c["id"] for c in res["cves"]], ["CVE-2025-0002", "CVE-2025-0001"])
 
@@ -433,7 +444,7 @@ class TestCveCatalogAndEndpoints(unittest.TestCase):
         self.assertEqual(res_2024["year"], 2024)
         self.assertEqual(res_2024["total"], 1)
         self.assertEqual(res_2024["counts"], {
-            "total": 1, "cna": 1, "commit": 0, "text": 0, "kev": 0, "high": 1, "unfixed": 0,
+            "total": 1, "cna": 1, "commit": 0, "text": 0, "kev": 0, "high": 1, "fixed": 1, "unfixed": 0, "unaffected": 0,
         })
         self.assertEqual([c["id"] for c in res_2024["cves"]], ["CVE-2024-0002"])
         self.assertEqual(res_2024["cves"][0]["versions"], "5.4.262–<5.4.269, 6.5–<6.8")
@@ -447,9 +458,21 @@ class TestCveCatalogAndEndpoints(unittest.TestCase):
         # q filter (multi-word across fields: cwe + file) scoped to year
         self.assertEqual([c["id"] for c in cs.catalog(year=2025, q="cwe-476 slub.c")["cves"]], ["CVE-2025-0001"])
         self.assertEqual([c["id"] for c in cs.catalog(year=2024, q="cwe-476 slub.c")["cves"]], [])
-        # version filter scoped to year
+        # version filter scoped to year (unaffected excluded by default, opt-in via include_unaffected)
         self.assertEqual([c["id"] for c in cs.catalog(year=2024, version="v6.6")["cves"]], ["CVE-2024-0002"])
-        self.assertEqual([c["id"] for c in cs.catalog(year=2025, version="v6.6")["cves"]], [])
+        self.assertEqual(cs.catalog(year=2024, version="v6.6")["cves"][0]["status"], "unfixed")
+        self.assertEqual([c["id"] for c in cs.catalog(year=2024, version="v6.8")["cves"]], ["CVE-2024-0002"])
+        self.assertEqual(cs.catalog(year=2024, version="v6.8")["cves"][0]["status"], "fixed")
+
+        cat_2025_v30 = cs.catalog(year=2025, version="v3.0")
+        self.assertEqual(cat_2025_v30["cves"], [])
+        self.assertEqual(cat_2025_v30["counts"]["unaffected"], 1)
+        self.assertEqual(cat_2025_v30["counts"]["unfixed"], 0)
+        cat_2025_v30_inc = cs.catalog(year=2025, version="v3.0", include_unaffected=True)
+        self.assertEqual([c["id"] for c in cat_2025_v30_inc["cves"]], ["CVE-2025-0001"])
+        self.assertEqual(cat_2025_v30_inc["cves"][0]["status"], "unaffected")
+        self.assertFalse(cat_2025_v30_inc["cves"][0]["unfixed"])
+
         self.assertEqual([c["id"] for c in cs.catalog(year=2025, version="6.11")["cves"]], ["CVE-2025-0001"])
         self.assertEqual(cs.catalog(year=2025, version="not-a-version")["total"], 0)
         # pagination preserves single-year total and counts
@@ -471,7 +494,7 @@ class TestCveCatalogAndEndpoints(unittest.TestCase):
             yrs = cs.years_payload()
         self.assertEqual(res, {
             "configured": True, "ingested": False, "year": None, "years": [], "total": 0,
-            "counts": {"total": 0, "cna": 0, "commit": 0, "text": 0, "kev": 0, "high": 0, "unfixed": 0},
+            "counts": {"total": 0, "cna": 0, "commit": 0, "text": 0, "kev": 0, "high": 0, "fixed": 0, "unfixed": 0, "unaffected": 0},
             "cves": [],
         })
         self.assertEqual(yrs, {"configured": True, "ingested": False, "years": [], "latest_year": None})
@@ -529,9 +552,14 @@ class TestCveCatalogAndEndpoints(unittest.TestCase):
                 patch.object(cs.rs, "release_lookup", return_value={}):
             detail = cs.record("CVE-2024-0002")
             old_detail = cs.record("CVE-2014-3180")
+            unaff_detail = cs.record("CVE-2025-0001", "v3.0")
+            bare_unaff_detail = cs.record("CVE-2025-0001", "3.0")
         self.assertIn("version_summary", detail)
         self.assertEqual(detail["version_summary"]["affected"], ["5.4.262–<5.4.269", "6.5–<6.8"])
         self.assertEqual(old_detail["id"], "CVE-2014-3180")
+        self.assertEqual(unaff_detail["status"], "unaffected")
+        self.assertEqual(unaff_detail["release_state"]["state"], "unaffected")
+        self.assertEqual(bare_unaff_detail["status"], "unaffected")
 
     def test_router_list_before_detail_and_feature_gate(self) -> None:
         from fastapi import FastAPI
@@ -572,6 +600,23 @@ class TestCveCatalogAndEndpoints(unittest.TestCase):
 
             r_bad_id = client.get("/webapi/cve/not-a-cve")
             self.assertEqual(r_bad_id.status_code, 400)
+
+            r_unaff_def = client.get("/webapi/cve/list?year=2025&version=v3.0")
+            self.assertEqual(r_unaff_def.status_code, 200)
+            self.assertEqual(r_unaff_def.json()["total"], 0)
+            self.assertEqual(r_unaff_def.json()["counts"]["unaffected"], 1)
+
+            r_unaff_inc = client.get("/webapi/cve/list?year=2025&version=v3.0&include_unaffected=true")
+            self.assertEqual(r_unaff_inc.status_code, 200)
+            self.assertEqual(r_unaff_inc.json()["total"], 1)
+            self.assertEqual(r_unaff_inc.json()["cves"][0]["status"], "unaffected")
+
+            with patch("webapp.backend.services.commit_facts.git_facts", return_value={}), \
+                    patch("webapp.backend.services.commit_facts.release_badges", return_value={}), \
+                    patch.object(cs.rs, "release_lookup", return_value={}):
+                r_rec = client.get("/webapi/cve/CVE-2025-0001?version=v3.0")
+                self.assertEqual(r_rec.status_code, 200)
+                self.assertEqual(r_rec.json()["status"], "unaffected")
 
         with patch("webapp.backend.config.repo_feature_enabled", return_value=False):
             r_disabled = client.get("/webapi/cve/list")
@@ -621,7 +666,10 @@ class TestCveCatalogAndEndpoints(unittest.TestCase):
             self.assertEqual(res_cold["state"], "done")
             self.assertEqual(res_cold["result"]["source"], "database")
             self.assertEqual([c["id"] for c in res_cold["result"]["cves"]], ["CVE-2024-0002"])
-            self.assertEqual(res_cold["result"]["counts"], {"affected": 1, "possibly": 0, "fixed": 0, "fixed_here": 0})
+            self.assertEqual(
+                res_cold["result"]["counts"],
+                {"affected": 1, "possibly": 0, "fixed": 0, "unfixed": 1, "unaffected": 0, "fixed_here": 0},
+            )
             self.assertEqual(res_cold["result"]["kinds"], {"cna": 2, "commit": 2, "text": 1})
 
             # Warm _MEM path

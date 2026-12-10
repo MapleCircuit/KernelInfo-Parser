@@ -22,9 +22,10 @@ def get_cve_status() -> dict[str, Any]:
 def get_cve_file(
     version: str = Query(""),
     file_path: str = Query(...),
+    include_unaffected: bool = False,
 ) -> dict[str, Any]:
     """CVE security badge lookup for a source file at a kernel version."""
-    return cve_service.cves_for_file(version, file_path)
+    return cve_service.cves_for_file(version, file_path, include_unaffected=include_unaffected)
 
 
 @router.get("/years")
@@ -39,16 +40,30 @@ def get_cve_list(
     kind: Annotated[str, Query(pattern="^(|cna|commit|text)$")] = "",
     version: Annotated[str, Query(max_length=64)] = "",
     year: Annotated[str | None, Query(max_length=16)] = None,
+    include_unaffected: bool = False,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=50000)] = 50000,
 ) -> dict[str, Any]:
     """Filterable, paginated single-year catalog of ingested kernel CVE records."""
-    return cve_service.catalog(q=q, kind=kind, version=version, year=year, offset=offset, limit=limit)
+    return cve_service.catalog(
+        q=q,
+        kind=kind,
+        version=version,
+        year=year,
+        include_unaffected=include_unaffected,
+        offset=offset,
+        limit=limit,
+    )
 
 
 @router.get("/{cve_id}")
-def get_cve(cve_id: str, release: Annotated[str, Query(max_length=64)] = "") -> dict[str, Any]:
+def get_cve(
+    cve_id: str,
+    release: Annotated[str, Query(max_length=64)] = "",
+    version: Annotated[str, Query(max_length=64)] = "",
+) -> dict[str, Any]:
     """One CVE: description, severity, introducing/fixing commit ranges with subjects and releases, version
-    entries, files; with `release`, its state there."""
+    entries, files; with `release` or `version`, its state there."""
     from webapp.backend.security.git import is_safe_rev
-    return cve_service.record(cve_id, release if release and is_safe_rev(release) else "")
+    target = release or version
+    return cve_service.record(cve_id, target if target and is_safe_rev(target) else "")

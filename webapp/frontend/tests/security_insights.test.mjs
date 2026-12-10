@@ -181,8 +181,16 @@ test("Security section URL state roundtrip and query path construction", () => {
 
   assert.equal(securityCvesPath({}), "cves");
   assert.equal(securityCvesPath({ filter: "high" }), "cves?cvss_op=ge&cvss_score=7");
+  assert.equal(securityCvesPath({ filter: "unaffected" }), "cves?include_unaffected=true");
   assert.equal(securityCvesPath({ filter: "high", cvssOp: "eq", cvssScore: 9.8 }), "cves?cvss_op=eq&cvss_score=9.8");
   assert.deepEqual(cvssFilterParams({}), { active: false, op: "ge", score: 7 });
+
+  const sec = securitySec();
+  assert.equal(buildSecurityChips([], { view: { tab: {}, result: { counts: { unaffected: 0 } } } }).find((c) => c.id === "unaffected").hidden, true);
+  const withUnaff = buildSecurityChips([], { view: { tab: {}, result: { counts: { unaffected: 3 } } } }).find((c) => c.id === "unaffected");
+  assert.equal(withUnaff.hidden, false);
+  assert.equal(withUnaff.count, 3);
+  assert.equal(sec.id, "security");
 });
 
 test("buildSecurityChips provides single 'Introduced by' sv-chip matching the selected version's first final release", () => {

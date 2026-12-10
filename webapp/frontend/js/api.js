@@ -490,6 +490,7 @@ class ApiClient {
     if (opts.q) params.set("q", opts.q);
     if (opts.kind) params.set("kind", opts.kind);
     if (opts.version) params.set("version", opts.version);
+    if (opts.includeUnaffected) params.set("include_unaffected", "true");
     params.set("offset", String(opts.offset ?? 0));
     params.set("limit", String(opts.limit ?? 50000));
     return this.request(`/webapi/cve/list?${params.toString()}`, reqOpts);
