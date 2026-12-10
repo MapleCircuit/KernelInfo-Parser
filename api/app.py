@@ -100,6 +100,6 @@ def create_app() -> FastAPI:
 
     app.include_router(oauth_router)
     app.include_router(v1_router)
-    # MCP Streamable HTTP (`POST /api/mcp`) sits behind the same middleware stack as /api/v1/*.
+    # MCP Streamable HTTP (`POST /api/mcp`, `/api/mcp/core`, `/api/mcp/nodemap`) sits behind the same middleware stack as /api/v1/*.
     app.include_router(mcp_router)
     return app

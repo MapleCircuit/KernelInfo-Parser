@@ -582,9 +582,16 @@ class ApiAuthMiddleware:
                 with self._lock:
                     self._record_failure(client_ip, now, auth_lockout)
             if oauth_enabled:
+                cleaned_path = (path or "").rstrip("/")
+                resource_path = (
+                    cleaned_path
+                    if cleaned_path in ("/api/mcp/core", "/api/mcp/nodemap")
+                    else "/api/mcp"
+                )
                 www_auth = build_www_authenticate_header(
                     resolved_issuer,
                     error="invalid_token" if (is_bearer and presented) else None,
+                    resource_path=resource_path,
                 )
             else:
                 www_auth = "Bearer"

@@ -1,18 +1,21 @@
-"""api/mcp.py - Zero-dependency Model Context Protocol (MCP) server over the curated `/api/v1/*` handlers.
+"""api/mcp.py - Zero-dependency Model Context Protocol (MCP) server over curated `/api/v1/*` handlers.
 
-One transport-agnostic JSON-RPC 2.0 dispatcher (`handle_payload()` / `handle_raw()`) serves both the
-Streamable HTTP endpoint `POST /api/mcp` (`router`, mounted by `api/app.py` behind the full API middleware
-stack) and the local stdio entrypoint `api/mcp_stdio.py`. The tool registry (`TOOLS`) is derived from the
-`api/routers/v1.py` routes: names are the handler function names, `inputSchema` and argument validation come
-from the same `Query`/`Path` constraints FastAPI enforces, feature dependencies (`require_feature`) run before
-each call, and handlers execute in-process (no loopback HTTP). See `api/API.md` §5.
+One transport-agnostic JSON-RPC 2.0 dispatcher (`handle_payload()` / `handle_raw()`) serves the
+Streamable HTTP endpoints `POST /api/mcp` (`?toolset=all|core|nodemap`), `POST /api/mcp/core`, and
+`POST /api/mcp/nodemap` (`router`, mounted by `api/app.py` behind the full API middleware stack) as
+well as the local stdio entrypoint `api/mcp_stdio.py`. The consolidated tool registry (`TOOLS`)
+combines direct `/api/v1/*` handlers with consolidated MCP tools in `api/mcp_tools.py`, dynamically
+filters `tools/list` by active toolset and target repository features, slims advertised JSON schemas
+while keeping full server-side Pydantic validation, and executes handlers in-process. See `api/API.md` §5.
 """
 from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Callable
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal, get_args, get_origin
 
@@ -24,7 +27,18 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from api.config import reset_active_repository, set_active_repository
+from api.config import (
+    get_active_features,
+    require_feature,
+    reset_active_repository,
+    set_active_repository,
+)
+from api.mcp_tools import (
+    CONSOLIDATED_SUBSUMED_ROUTES,
+    CONSOLIDATED_TOOL_SPECS,
+    ConsolidatedToolSpec,
+    validate_preview_with_structural_ops,
+)
 from api.routers import v1 as v1_module
 from api.security import has_write_scope
 
@@ -34,6 +48,9 @@ SERVER_NAME = "kernelinfo-parser"
 SERVER_TITLE = "KernelInfo-Parser AI API"
 SERVER_VERSION = "1.0.0"
 MCP_PATH = "/api/mcp"
+MCP_CORE_PATH = "/api/mcp/core"
+MCP_NODEMAP_PATH = "/api/mcp/nodemap"
+VALID_TOOLSETS: frozenset[str] = frozenset({"all", "core", "nodemap"})
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
 MAX_BODY_BYTES = 1 << 20
@@ -47,6 +64,8 @@ INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 _ENVELOPE_ERRORS = (PARSE_ERROR, INVALID_REQUEST)
 
+_ACTIVE_MCP_TOOLSET: ContextVar[str] = ContextVar("kip_mcp_toolset", default="all")
+
 TOOL_ANNOTATIONS: dict[str, bool] = {
     "readOnlyHint": True,
     "destructiveHint": False,
@@ -58,51 +77,77 @@ SERVER_INSTRUCTIONS = (
     "Indexed kernel repository analysis: source, ASTs, symbols, call graphs, git history, Kconfig, "
     "Kernel API, LKML, maintainers, docs, man pages, CVEs, and NodeMap canvases. Call `get_capabilities` "
     "first for repos, features, and limits. Optional `repo` overrides the active repository; `version` "
-    "defaults to the latest indexed mainline release.\n"
-    "NodeMap: when asked to build, draw, create or export a NodeMap/diagram, call `preview_nodemap_canvas` "
-    "directly (it returns the webapp-importable `kip-nodemap-canvas` JSON) instead of drawing ASCII. With "
-    "`hydrate=true` (default) pass identifiers only: struct `name` (+`path`), symbol `name` (+`path`, "
-    "`kind`), commit `commitHash`, mail `mid` or `tid`; paths, `astId`, subjects and card sizes are resolved "
-    "server-side, so do not pre-fetch struct layouts or symbol definitions. Keep `verbose=false` (compact, "
-    "still importable); set `export_format` (`mermaid`/`dot`/`json`) plus `include_canvas=true` to get the "
-    "export and the canvas JSON in one call."
+    "defaults to the latest indexed mainline release; `arch` defaults to `x86_64`.\n"
+    "NodeMap: call `preview_nodemap_canvas` directly to build, edit, nest, group, or export diagrams "
+    "(returns webapp-importable `kip-nodemap-canvas` JSON plus an ephemeral `draft_id`). With "
+    "`hydrate=true` (default) pass identifiers only (struct `name`, symbol `name`, commit `commitHash`, "
+    "mail `mid`/`tid`). For multi-step edits, pass `draft_id` with `include_canvas=false` to avoid "
+    "echoing full canvas JSON, then fetch with `include_canvas=true` or `export_format` (`mermaid`/`dot`/`json`) "
+    "and keep `verbose=false`."
 )
 
-# Fallback docs only for names that are ambiguous on their own (`limit`, `offset`, `q`, `arch` are not).
+# Concise 2-4 word titles for direct v1 tools (used in both `title` and `annotations.title`).
+_DIRECT_TOOL_TITLES: dict[str, str] = {
+    "get_tree": "Directory tree",
+    "search_files": "Search files",
+    "get_file_slice": "File slice",
+    "get_file_outline": "File outline",
+    "get_file_imports": "File imports",
+    "resolve_file_target": "Resolve target",
+    "get_file_references": "File references",
+    "search_symbols": "Search symbols",
+    "get_symbol_references": "Symbol references",
+    "get_implementations": "Ops implementations",
+    "grep_code": "Grep code",
+    "query_commits": "Query commits",
+    "get_file_blame": "File blame",
+    "search_kconfig": "Search Kconfig",
+    "lookup_kconfig_defconfigs": "Kconfig defconfigs",
+    "search_mail": "Search mail",
+    "get_stable_backport_gaps": "Stable backports",
+    "check_watched_changes": "Watch changes",
+    "lookup_docs": "Lookup docs",
+    "lookup_man": "Lookup man pages",
+    "get_nodemap_struct": "NodeMap struct",
+    "get_nodemap_source": "NodeMap source",
+    "list_nodemap_canvases": "List canvases",
+}
+
+# Multi-feature overrides for direct v1 routes whose runtime dependencies check more than one feature.
+_DIRECT_TOOL_FEATURES: dict[str, tuple[str, ...]] = {
+    "get_stable_backport_gaps": ("insights", "stable"),
+}
+
+# MCP-only lowered default `limit` values on direct v1 tools (REST /api/v1/* defaults untouched).
+_MCP_DEFAULT_LIMIT_OVERRIDES: dict[str, int] = {
+    "get_tree": 50,
+    "search_files": 25,
+    "get_file_slice": 100,
+    "get_file_outline": 100,
+    "get_file_imports": 50,
+    "get_file_references": 50,
+    "search_symbols": 25,
+    "get_symbol_references": 50,
+    "grep_code": 50,
+    "query_commits": 25,
+    "get_file_blame": 50,
+    "search_kconfig": 25,
+    "search_mail": 25,
+    "get_stable_backport_gaps": 50,
+    "lookup_docs": 50,
+    "lookup_man": 50,
+    "list_nodemap_canvases": 25,
+}
+
+# Fallback docs only for names that are ambiguous on their own.
 _PARAM_DOCS: dict[str, str] = {
-    "version": "Git revision.",
     "path": "Repository-relative path.",
-    "depth": "Maximum nesting depth of the returned hierarchy tree (1..32, default 8).",
-    "canvas": "Canvas document in the portable inline format (`nodes`, `edges`, `tours`, ...; nested nodes carry `data.canvas`). Stateless: nothing is saved on the server; import the returned canvas JSON in the webapp NodeMap (Import JSON).",
-    "child": "Inline child canvas to nest (mutually exclusive with `server_canvas_id`; omit both for a new empty child).",
-    "server_canvas_id": "Pre-existing server canvas id copied read-only as the inline child.",
-    "canvas_id": "Pre-existing server canvas id (read-only).",
-    "node_ids": "Ids of the canvas nodes to move into the new inline nested node.",
-    "node": "Placement/styling of the nested NodeMap node (`id`, `x`, `y`, `w`, `h`, `customTitle`, `color`, `bgColor`, `groupId`, `layerId`).",
-    "include_preview": "Keep computed `data.preview` geometry on nested nodes (default false; `data.summary` is always present).",
 }
 
 # Duplicate REST convenience aliases omitted from MCP inputSchema (preserved on REST /api/v1/*).
 _MCP_OMITTED_PARAMS: dict[str, frozenset[str]] = {
     "resolve_file_target": frozenset({"from_file"}),
-    "compare_struct_layout": frozenset({"struct", "a", "b"}),
-    "get_struct_history": frozenset({"struct"}),
-    "get_kconfig_diff": frozenset({"a", "b"}),
-    "get_kapi_diff": frozenset({"a", "b"}),
-    "get_man_diff": frozenset({"a", "b"}),
     "search_mail": frozenset({"page"}),
-    "match_patch_maintainers": frozenset({"patch", "touched_files"}),
-    "get_maintainer_person": frozenset({"email"}),
-    "preview_nodemap_canvas": frozenset({"expand", "layout"}),
-}
-
-# Canonical parameters that are optional on REST only because aliases exist, required on MCP.
-_MCP_REQUIRED_OVERRIDES: dict[str, frozenset[str]] = {
-    "compare_struct_layout": frozenset({"name", "version_a", "version_b"}),
-    "get_struct_history": frozenset({"name"}),
-    "get_kconfig_diff": frozenset({"version_a", "version_b"}),
-    "get_kapi_diff": frozenset({"version_a", "version_b"}),
-    "get_man_diff": frozenset({"version_a", "version_b"}),
 }
 
 _MCP_PROJECTION_KEYS: frozenset[str] = frozenset({
@@ -126,10 +171,61 @@ _ESSENTIAL_MAIL_HEADERS: frozenset[str] = frozenset({
 
 _NODEMAP_STRICT_TOOLS: frozenset[str] = frozenset({
     "preview_nodemap_canvas",
-    "nest_nodemap_canvas",
-    "group_nodemap_canvas",
     "inspect_nodemap_hierarchy",
 })
+
+# Validation-only JSON Schema facets stripped from advertised `tools/list` (enforced server-side by Pydantic).
+_STRIPPED_SCHEMA_FACETS: frozenset[str] = frozenset({
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "pattern",
+    "title",
+    "$defs",
+    "$ref",
+})
+
+# Webapp-only UI state keys removed from advertised `preview_nodemap_canvas` inputSchema (still accepted server-side).
+_NODEMAP_ADVERTISED_EXCLUDED_KEYS: frozenset[str] = frozenset({
+    "collapsed",
+    "collapsedGuards",
+    "disableKconfigEngine",
+    "embedSessionId",
+    "expanded",
+    "fieldLocks",
+    "frozen",
+    "fullBody",
+    "fullMids",
+    "hiddenItems",
+    "highQualityPreview",
+    "hint",
+    "oldPath",
+    "openMids",
+    "pinnedBodies",
+    "preview",
+    "showGuards",
+    "showTypes",
+    "single",
+    "subCanvas",
+    "subject",
+    "summary",
+    "typeOverrides",
+    "viewState",
+    "autoFit",
+    "baseW",
+    "baseH",
+    "hideHeader",
+    "scale",
+    "waypoints",
+    "callSite",
+})
+
+_SIMPLE_ENUM_PATTERN_RE = re.compile(r"^\^\(([A-Za-z0-9_|.-]+)\)\$$")
 
 # `verbose=false` NodeMap compaction: a key is dropped only when the webapp importer
 # (`webapp/frontend/js/views/nodemap/canvas_model.js` `normalizeNode` / `normalizeData` / `normalizeEdge`)
@@ -146,10 +242,8 @@ _EMPTY_NODE_UI_KEYS: frozenset[str] = frozenset({
     "autoFit",
     "groupId",
 })
-# Data keys whose importer default is `false` / `true` (every other data key defaults to "", null, {} or []).
 _DATA_FALSE_DEFAULT_KEYS: frozenset[str] = frozenset({"expanded", "single", "frozen", "disableKconfigEngine"})
 _DATA_TRUE_DEFAULT_KEYS: frozenset[str] = frozenset({"showTypes", "showGuards", "markdown"})
-# Data keys whose importer default is a non-empty value, per node type.
 _DATA_VALUE_DEFAULTS: dict[str, dict[str, Any]] = {
     "struct": {"kind": "struct", "style": "list"},
     "symbol": {"kind": "symbol"},
@@ -159,7 +253,6 @@ _DATA_VALUE_DEFAULTS: dict[str, dict[str, Any]] = {
     "doc": {"mode": "auto"},
     "history": {"mode": "symbol", "line": 1},
 }
-# Data keys whose importer default is NOT "" / null / {} / [] (an empty value there must stay).
 _DATA_NONEMPTY_DEFAULT_KEYS: dict[str, frozenset[str]] = {
     "kconfig": frozenset({"arch"}),
     "kapi": frozenset({"arch", "catalog"}),
@@ -189,6 +282,25 @@ _EMPTY_EDGE_UI_KEYS: frozenset[str] = frozenset({
 })
 
 
+def get_active_mcp_toolset() -> str:
+    """Return the active MCP toolset profile (`all`, `core`, or `nodemap`)."""
+    return _ACTIVE_MCP_TOOLSET.get()
+
+
+def set_active_mcp_toolset(toolset: str) -> Token[str]:
+    """Bind the active MCP toolset profile for the current request/session."""
+    norm = (toolset or "all").strip().lower()
+    if norm not in VALID_TOOLSETS:
+        raise ValueError(f"Invalid MCP toolset {toolset!r}; expected one of: all, core, nodemap.")
+    return _ACTIVE_MCP_TOOLSET.set(norm)
+
+
+def reset_active_mcp_toolset(token: Token[str] | None) -> None:
+    """Restore the active MCP toolset profile."""
+    if token is not None:
+        _ACTIVE_MCP_TOOLSET.reset(token)
+
+
 class McpError(Exception):
     """JSON-RPC protocol error carrying a standard error code."""
 
@@ -201,7 +313,7 @@ class McpError(Exception):
 
 @dataclass(frozen=True)
 class McpTool:
-    """One MCP tool bound to an `api/routers/v1.py` handler."""
+    """One MCP tool bound to an in-process handler."""
 
     name: str
     title: str
@@ -219,6 +331,8 @@ class McpTool:
     body_param_name: str | None = None
     body_model: type[BaseModel] | None = None
     direct_param_names: frozenset[str] = field(default_factory=frozenset)
+    toolsets: frozenset[str] = field(default_factory=lambda: frozenset({"core"}))
+    required_features: tuple[str, ...] = ()
 
     def describe(self) -> dict[str, Any]:
         """`tools/list` entry for this tool."""
@@ -231,75 +345,45 @@ class McpTool:
         }
 
 
-# ------------------------------------------------------------------ Tool registry
+# ------------------------------------------------------------------ Schema projection & slimming
+
+
+def _is_string_type(ann: Any) -> bool:
+    if ann is str:
+        return True
+    if get_origin(ann) is Literal:
+        vals = get_args(ann)
+        return bool(vals) and all(isinstance(v, str) for v in vals)
+    return False
 
 
 def _is_string_list_annotation(annotation: Any) -> bool:
-    """True for `list[str]` and `list[str] | None` (never `list[dict]` or `list[BaseModel]`)."""
-    if get_origin(annotation) is list:
+    """True for `list[str]`, `list[Literal[str, ...]]`, and Optional variants."""
+    origin = get_origin(annotation)
+    if origin is Annotated:
         args = get_args(annotation)
-        return not args or args[0] is str
+        return bool(args) and _is_string_list_annotation(args[0])
+    if origin is list:
+        args = get_args(annotation)
+        return not args or _is_string_type(args[0])
     for arg in get_args(annotation):
         if get_origin(arg) is list:
             sub = get_args(arg)
-            if not sub or sub[0] is str:
+            if not sub or _is_string_type(sub[0]):
                 return True
     return False
 
 
 def _mcp_extra_fields(tool_name: str) -> dict[str, Any]:
-    """MCP-only projection/compactness parameters added to specific tools."""
-    extras: dict[str, Any] = {}
-    if tool_name == "get_capabilities":
-        extras["include_endpoints"] = (
-            bool,
-            Field(default=False, description="Include full REST endpoint catalog."),
-        )
-        extras["verbose"] = (
-            bool,
-            Field(default=False, description="Include full REST endpoint catalog."),
-        )
-    elif tool_name == "preview_nodemap_canvas":
-        extras["include_canvas"] = (
-            bool | None,
-            Field(
-                default=None,
-                description="Include canvas JSON (default: false when export_format is set, true otherwise).",
-            ),
-        )
-        extras["verbose"] = (
-            bool,
-            Field(default=False, description="Include empty/default UI-state keys on nodes and edges."),
-        )
-    elif tool_name == "get_mail_message":
-        extras["include_raw"] = (
-            bool,
-            Field(default=False, description="Include raw RFC822 message text."),
-        )
-        extras["include_headers"] = (
-            Literal["essential", "all"],
-            Field(default="essential", description="Header set: 'essential' (default) or 'all'."),
-        )
-        extras["verbose"] = (
-            bool,
-            Field(default=False, description="Include all fields without compact projection."),
-        )
-    elif tool_name == "get_nodemap_canvas":
-        extras["verbose"] = (
-            bool,
-            Field(default=False, description="Include empty/default UI-state keys on nodes and edges."),
-        )
-    elif tool_name in ("get_kconfig_symbol", "get_nodemap_struct", "get_struct_layout", "get_tree"):
-        extras["verbose"] = (
-            bool,
-            Field(default=False, description="Include null/false/0/empty defaults and redundant fields."),
-        )
-    elif tool_name == "get_release_stats":
-        extras["verbose"] = (
-            bool,
-            Field(default=False, description="Include full metric metadata, trailer role lists, and default flags."),
-        )
-    return extras
+    """MCP-only projection/compactness parameters added to specific direct v1 tools."""
+    if tool_name in ("get_nodemap_struct", "get_tree"):
+        return {
+            "verbose": (
+                bool,
+                Field(default=False, description="Include default/empty fields."),
+            )
+        }
+    return {}
 
 
 def _deref_schema(node: Any, defs: dict[str, Any], seen: set[str] | None = None) -> Any:
@@ -322,9 +406,21 @@ def _deref_schema(node: Any, defs: dict[str, Any], seen: set[str] | None = None)
 
 
 def _clean_property(prop: dict[str, Any], defs: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Drop pydantic titles, inline `$ref`, and collapse `anyOf: [X, null]` into `X`."""
+    """Drop pydantic titles/validation facets, inline `$ref`, convert enum patterns, and collapse `anyOf`."""
     derefed = _deref_schema(prop, defs or {}) if defs else prop
-    out = {k: v for k, v in derefed.items() if k not in ("title", "$defs", "$ref")}
+    out: dict[str, Any] = {}
+    for k, v in derefed.items():
+        if k == "pattern" and isinstance(v, str) and "enum" not in derefed:
+            m = _SIMPLE_ENUM_PATTERN_RE.match(v)
+            if m:
+                alts = [a for a in m.group(1).split("|") if a]
+                if alts:
+                    out["enum"] = alts
+            continue
+        if k in _STRIPPED_SCHEMA_FACETS:
+            continue
+        out[k] = v
+
     variants = out.get("anyOf")
     if isinstance(variants, list):
         non_null = [v for v in variants if v != {"type": "null"}]
@@ -332,8 +428,22 @@ def _clean_property(prop: dict[str, Any], defs: dict[str, Any] | None = None) ->
             out.pop("anyOf")
             primary = _clean_property(non_null[0], defs) if isinstance(non_null[0], dict) else {}
             out = {**primary, **out}
+
+    if "enum" in out and out.get("format") == "enum":
+        out.pop("format", None)
+    if out.get("enum") and isinstance(out["enum"], list):
+        # Drop empty-string sentinel from optional enums in advertised schema (still accepted server-side).
+        non_empty = [v for v in out["enum"] if v != ""]
+        if non_empty and len(non_empty) < len(out["enum"]):
+            out["enum"] = non_empty
+
     if out.get("default", "") is None:
         out.pop("default")
+    if out.get("default") == "" and out.get("type") == "string":
+        out.pop("default")
+    if out.get("default") == [] and out.get("type") == "array":
+        out.pop("default")
+
     if "type" not in out:
         out["type"] = "object"
     if isinstance(out.get("items"), dict):
@@ -348,27 +458,26 @@ def _clean_property(prop: dict[str, Any], defs: dict[str, Any] | None = None) ->
     return out
 
 
-# One per-type key map on `nodes[].data` replaces the per-field descriptions of the flat data schema.
 _NODEMAP_DATA_DOC = (
-    "Keys per node type (hydrate fills the rest): struct name [path, kind struct|union]; symbol name "
-    "[path, kind symbol|func|macro]; source path [mode file|range|symbol, start, end, symbol]; commit "
-    "commitHash; diff commitHash, or path+versionA+versionB; mail mid or tid; kconfig symbol (no CONFIG_) "
-    "[arch]; maintainer query|secId|path; cve cveId|filePath; kapi catalog, query|symbol; doc path; history "
-    "path+line or name; man name, section; note text; tab tabType, hash. Other keys are webapp UI state."
+    "Per-type keys (hydrate fills rest): struct name [path, kind]; symbol name [path, kind]; "
+    "source path [mode, start, end, symbol]; commit commitHash; diff commitHash or path+versionA+versionB; "
+    "mail mid|tid; kconfig symbol [arch]; maintainer query|secId|path; cve cveId|filePath; "
+    "kapi catalog, query|symbol; doc path; history path+line|name; man name, section; note text; tab tabType, hash."
 )
 
 _NESTED_SCHEMA_KEYS: frozenset[str] = frozenset({
-    "type", "enum", "description", "items", "properties", "required", "additionalProperties",
+    "type",
+    "enum",
+    "description",
+    "items",
+    "properties",
+    "required",
+    "additionalProperties",
 })
 
 
 def _slim_nested_schema(prop: dict[str, Any]) -> None:
-    """Strip value constraints and free-form map schemas below a top-level property (in place).
-
-    Nested NodeMap objects keep their structure (`properties`, `required`, `enum`, `additionalProperties:
-    false`) so clients still see every allowed key; length/range/pattern limits stay enforced by the
-    pydantic model server-side and only cost tokens in the catalog.
-    """
+    """Strip value constraints and model docstrings below a top-level property (in place)."""
 
     def slim_object(obj: dict[str, Any]) -> None:
         props = obj.get("properties")
@@ -382,7 +491,7 @@ def _slim_nested_schema(prop: dict[str, Any]) -> None:
     def slim_value(node: dict[str, Any]) -> dict[str, Any]:
         out = {k: v for k, v in node.items() if k in _NESTED_SCHEMA_KEYS}
         if isinstance(out.get("properties"), dict):
-            out.pop("description", None)  # the model docstring ("NodeMap canvas edge specification.")
+            out.pop("description", None)
         if out.get("type") == "object" and "properties" not in out:
             out.pop("additionalProperties", None)
         if isinstance(out.get("items"), dict):
@@ -399,7 +508,74 @@ def _slim_nested_schema(prop: dict[str, Any]) -> None:
         slim_object(prop)
 
 
-def _annotations_for_route(http_method: str, required_scope: str | None, tool_name: str) -> dict[str, bool]:
+def _slim_nodemap_preview_schema(properties: dict[str, Any]) -> None:
+    """Strip webapp-only UI state keys from advertised `preview_nodemap_canvas` inputSchema.
+
+    Sets `additionalProperties: true` on nested NodeMap item schemas so full round-tripped webapp
+    canvases still conform to the advertised JSON Schema while server-side validation enforces exact keys.
+    """
+    for list_key in ("nodes", "edges", "groups"):
+        item_schema = (properties.get(list_key) or {}).get("items")
+        if not isinstance(item_schema, dict):
+            continue
+        item_props = item_schema.get("properties")
+        if isinstance(item_props, dict):
+            for ui_key in list(item_props):
+                if ui_key in _NODEMAP_ADVERTISED_EXCLUDED_KEYS:
+                    item_props.pop(ui_key, None)
+            item_schema["additionalProperties"] = True
+
+    node_data = ((properties.get("nodes") or {}).get("items") or {}).get("properties", {}).get("data")
+    if isinstance(node_data, dict) and isinstance(node_data.get("properties"), dict):
+        for ui_key in list(node_data["properties"]):
+            if ui_key in _NODEMAP_ADVERTISED_EXCLUDED_KEYS:
+                node_data["properties"].pop(ui_key, None)
+        node_data["description"] = _NODEMAP_DATA_DOC
+        node_data["additionalProperties"] = True
+        for sub in node_data["properties"].values():
+            if isinstance(sub, dict):
+                sub.pop("description", None)
+
+
+def _project_advertised_schema(
+    name: str,
+    model: type[BaseModel],
+    list_params: frozenset[str],
+) -> dict[str, Any]:
+    """Generate the slimmed, dereferenced MCP `inputSchema` for `tools/list`."""
+    raw = model.model_json_schema(by_alias=True)
+    defs = raw.get("$defs") if isinstance(raw.get("$defs"), dict) else {}
+    properties = {key: _clean_property(value, defs) for key, value in (raw.get("properties") or {}).items()}
+    for key, prop in properties.items():
+        # Strip repeated boilerplate descriptions on `version` and `arch` (documented once in SERVER_INSTRUCTIONS).
+        if key in ("version", "arch"):
+            prop.pop("description", None)
+            continue
+        existing = prop.get("description")
+        if not existing:
+            doc = _PARAM_DOCS.get(key, "")
+            if key in list_params:
+                doc = f"{doc} String or list.".strip()
+            if doc:
+                prop["description"] = doc
+        elif key in list_params and "string" not in existing.lower():
+            prop["description"] = f"{existing} String or list."
+    for prop in properties.values():
+        _slim_nested_schema(prop)
+    if name == "preview_nodemap_canvas":
+        _slim_nodemap_preview_schema(properties)
+    # Described once in SERVER_INSTRUCTIONS instead of on every tool.
+    properties["repo"] = {"type": "string"}
+    schema: dict[str, Any] = {"type": "object", "properties": properties, "additionalProperties": False}
+    if raw.get("required"):
+        schema["required"] = [r for r in raw["required"] if r != "repo"]
+    return schema
+
+
+# ------------------------------------------------------------------ Tool registry
+
+
+def _annotations_for_route(http_method: str, required_scope: str | None) -> dict[str, bool]:
     if required_scope is None:
         return dict(TOOL_ANNOTATIONS)
     is_delete = http_method == "DELETE"
@@ -412,12 +588,47 @@ def _annotations_for_route(http_method: str, required_scope: str | None, tool_na
     }
 
 
+def _collect_list_params(model: type[BaseModel]) -> frozenset[str]:
+    names: set[str] = set()
+    for fname, finfo in model.model_fields.items():
+        if _is_string_list_annotation(finfo.annotation):
+            names.add(fname)
+            if finfo.alias:
+                names.add(finfo.alias)
+    return frozenset(names)
+
+
+def _build_consolidated_tool(spec: ConsolidatedToolSpec) -> McpTool:
+    list_params = _collect_list_params(spec.model)
+    schema = _project_advertised_schema(spec.name, spec.model, list_params)
+    deps: tuple[Callable[[], Any], ...] = (
+        (require_feature(*spec.required_features),) if spec.required_features else ()
+    )
+    return McpTool(
+        name=spec.name,
+        title=spec.title,
+        description=spec.description,
+        rest_path=spec.rest_path,
+        feature=spec.required_features[0] if spec.required_features else None,
+        endpoint=spec.handler,
+        model=spec.model,
+        input_schema=schema,
+        dependencies=deps,
+        list_params=list_params,
+        http_method=spec.http_method,
+        required_scope=None,
+        annotations=dict(TOOL_ANNOTATIONS),
+        toolsets=spec.toolsets,
+        required_features=spec.required_features,
+    )
+
+
 def _build_tool(route: APIRoute, catalog: dict[tuple[str, str], dict[str, Any]], http_method: str) -> McpTool:
     endpoint = route.endpoint
     name = endpoint.__name__
     omitted = _MCP_OMITTED_PARAMS.get(name, frozenset())
-    required_overrides = _MCP_REQUIRED_OVERRIDES.get(name, frozenset())
     extra_fields = _mcp_extra_fields(name)
+    limit_override = _MCP_DEFAULT_LIMIT_OVERRIDES.get(name)
     fields: dict[str, Any] = {}
     list_params: set[str] = set()
     direct_param_names: set[str] = set()
@@ -430,16 +641,10 @@ def _build_tool(route: APIRoute, catalog: dict[tuple[str, str], dict[str, Any]],
         info = param.field_info
         annotation = Annotated[(info.annotation, *info.metadata)] if info.metadata else info.annotation
         alias = param.alias if param.alias != param.name else None
-        is_req = param.required or param.name in required_overrides
-        if param.name in required_overrides and get_origin(info.annotation) is not None:
-            non_none = [a for a in get_args(info.annotation) if a is not type(None)]
-            if len(non_none) == 1:
-                base_ann = non_none[0]
-                meta = [m for m in info.metadata]
-                if base_ann is str and not any(getattr(m, "min_length", None) for m in meta):
-                    meta.append(Field(min_length=1))
-                annotation = Annotated[(base_ann, *meta)] if meta else base_ann
-        default = ... if is_req else param.default
+        is_req = param.required
+        default: Any = ... if is_req else param.default
+        if param.name == "limit" and limit_override is not None and not is_req:
+            default = limit_override
         fields[param.name] = (annotation, Field(default, alias=alias, description=info.description))
         direct_param_names.add(param.name)
         if _is_string_list_annotation(info.annotation):
@@ -480,33 +685,7 @@ def _build_tool(route: APIRoute, catalog: dict[tuple[str, str], dict[str, Any]],
         __config__=ConfigDict(extra="forbid", validate_by_alias=True, validate_by_name=True),
         **fields,
     )
-    raw = model.model_json_schema(by_alias=True)
-    defs = raw.get("$defs") if isinstance(raw.get("$defs"), dict) else {}
-    properties = {key: _clean_property(value, defs) for key, value in (raw.get("properties") or {}).items()}
-    for key, prop in properties.items():
-        if prop.get("default") == "" and prop.get("type") == "string":
-            prop.pop("default")  # an empty-string default is the same as omitting the optional key
-        existing = prop.get("description")
-        if not existing:
-            doc = _PARAM_DOCS.get(key, "")
-            if key in list_params:
-                doc = f"{doc} String or list.".strip()
-            if doc:
-                prop["description"] = doc
-        elif key in list_params and "string" not in existing.lower():
-            prop["description"] = f"{existing} String or list."
-    for prop in properties.values():
-        _slim_nested_schema(prop)
-    node_data = ((properties.get("nodes") or {}).get("items") or {}).get("properties", {}).get("data")
-    if name in _NODEMAP_STRICT_TOOLS and isinstance(node_data, dict) and isinstance(node_data.get("properties"), dict):
-        node_data["description"] = _NODEMAP_DATA_DOC
-        for sub in node_data["properties"].values():
-            sub.pop("description", None)
-    # Described once in SERVER_INSTRUCTIONS instead of on every tool.
-    properties["repo"] = {"type": "string", "minLength": 1, "maxLength": MAX_REPO_NAME_LENGTH}
-    schema: dict[str, Any] = {"type": "object", "properties": properties, "additionalProperties": False}
-    if raw.get("required"):
-        schema["required"] = [r for r in raw["required"] if r != "repo"]
+    schema = _project_advertised_schema(name, model, frozenset(list_params))
 
     deps: list[Callable[[], Any]] = []
     required_scope: str | None = None
@@ -522,15 +701,17 @@ def _build_tool(route: APIRoute, catalog: dict[tuple[str, str], dict[str, Any]],
     if not required_scope and isinstance(entry.get("scope"), str):
         required_scope = entry["scope"]
     feature = entry.get("feature")
-    summary = entry.get("summary") or name.replace("_", " ")
-    doc = " ".join((endpoint.__doc__ or summary).split())
-    description = f"{doc} Requires `{feature}` repository feature." if feature else doc
-    annotations = _annotations_for_route(http_method, required_scope, name)
+    req_features = _DIRECT_TOOL_FEATURES.get(name, (feature,) if feature else ())
+    title = _DIRECT_TOOL_TITLES.get(name) or name.replace("_", " ").capitalize()
+    doc = " ".join((endpoint.__doc__ or title).split())
+    annotations = _annotations_for_route(http_method, required_scope)
+    is_nodemap = route.path.startswith("/api/v1/nodemap")
+    toolsets = frozenset({"nodemap"}) if is_nodemap else frozenset({"core"})
 
     return McpTool(
         name=name,
-        title=summary,
-        description=description,
+        title=title,
+        description=doc,
         rest_path=route.path,
         feature=feature,
         endpoint=endpoint,
@@ -544,15 +725,27 @@ def _build_tool(route: APIRoute, catalog: dict[tuple[str, str], dict[str, Any]],
         body_param_name=body_param_name,
         body_model=body_model,
         direct_param_names=frozenset(direct_param_names),
+        toolsets=toolsets,
+        required_features=req_features,
     )
 
 
 def build_tool_registry(routes: list[Any] | None = None) -> dict[str, McpTool]:
-    """Build the tool registry from `/api/v1/*` GET routes (unless `mcp=False`) and explicitly marked POST/PUT/DELETE routes."""
+    """Build the consolidated MCP tool registry from curated `/api/v1/*` routes and `CONSOLIDATED_TOOL_SPECS`."""
     catalog = {(e["method"], e["path"]): e for e in v1_module._ENDPOINT_CATALOG}
     tools: dict[str, McpTool] = {}
+
+    if routes is None:
+        for spec in CONSOLIDATED_TOOL_SPECS:
+            tool = _build_consolidated_tool(spec)
+            if tool.name in tools:
+                raise RuntimeError(f"Duplicate MCP tool name: {tool.name}")
+            tools[tool.name] = tool
+
     for route in routes if routes is not None else v1_module.router.routes:
         if not isinstance(route, APIRoute):
+            continue
+        if routes is None and route.endpoint.__name__ in CONSOLIDATED_SUBSUMED_ROUTES:
             continue
         method: str | None = None
         if "GET" in route.methods:
@@ -650,7 +843,7 @@ def _compact_node_data(node_type: Any, data: dict[str, Any], keep_preview: bool)
             out[key] = _compact_nodemap_canvas(value, keep_preview)
             continue
         if key == "preview" and not keep_preview:
-            continue  # computed nested-node geometry, recomputed by the webapp
+            continue
         if key in value_defaults and _same(value, value_defaults[key]):
             continue
         if key == "mode" and node_type == "diff" and value == ("commit" if data.get("commitHash") else "file"):
@@ -671,8 +864,6 @@ def _compact_nodemap_node(node: dict[str, Any], keep_preview: bool) -> dict[str,
         for k, v in node.items()
         if not (k in _EMPTY_NODE_UI_KEYS and (v is False or _is_empty(v)))
     }
-    # `customTitle` is the rename lock (while empty the webapp re-derives `title` from the data), so a set one
-    # always stays, as does `title` beside it; a `title` equal to the importer's `defaultTitle()` is dropped.
     if "title" in out and not out.get("customTitle") and out["title"] == _default_node_title(node):
         out.pop("title")
     auto_fit = node.get("autoFit") is True
@@ -680,8 +871,6 @@ def _compact_nodemap_node(node: dict[str, Any], keep_preview: bool) -> dict[str,
     unit_scale = scale is None or (isinstance(scale, (int, float)) and not isinstance(scale, bool) and scale == 1)
     if "scale" in out and unit_scale:
         out.pop("scale")
-    # The importer resets baseW/baseH to w/h unless autoFit; an autoFit node keeps them (a missing base is
-    # clamped to the per-type size limits, which content-sized nodes may exceed).
     if not auto_fit:
         out.pop("baseW", None)
         out.pop("baseH", None)
@@ -704,12 +893,7 @@ def _compact_nodemap_edge(edge: dict[str, Any]) -> dict[str, Any]:
 
 
 def _compact_nodemap_canvas(canvas: dict[str, Any], keep_preview: bool = False) -> dict[str, Any]:
-    """Drop NodeMap node/edge keys equal to the webapp importer defaults, recursing into nested
-    `data.canvas` / `subCanvas`.
-
-    The result re-imports into exactly the same normalized canvas (`kip-nodemap-canvas` v1). Computed
-    `data.preview` geometry on nested nodes is dropped unless `keep_preview`.
-    """
+    """Drop NodeMap node/edge keys equal to the webapp importer defaults, recursing into nested canvases."""
     out = dict(canvas)
     nodes = out.get("nodes")
     if isinstance(nodes, list):
@@ -762,6 +946,37 @@ def _project_mcp_result(
         return result
     verbose = bool(proj_opts.get("verbose"))
 
+    if name == "get_capabilities":
+        out = dict(result)
+        if isinstance(out.get("mcp"), dict):
+            mcp_meta = dict(out["mcp"])
+            mcp_meta["toolset"] = get_active_mcp_toolset()
+            mcp_meta["toolsets"] = sorted(VALID_TOOLSETS)
+            if not verbose:
+                mcp_meta.pop("read_only", None)
+            out["mcp"] = mcp_meta
+        if not verbose:
+            active = out.get("repo")
+            if out.get("active_repo") == active:
+                out.pop("active_repo", None)
+            top_feats = out.get("features")
+            if isinstance(out.get("repositories"), list) and isinstance(top_feats, dict):
+                deduped_repos: list[Any] = []
+                for entry in out["repositories"]:
+                    if (
+                        isinstance(entry, dict)
+                        and entry.get("repo") == active
+                        and isinstance(entry.get("features"), dict)
+                        and all(top_feats.get(k) == v for k, v in entry["features"].items())
+                    ):
+                        ce = dict(entry)
+                        ce.pop("features", None)
+                        deduped_repos.append(ce)
+                    else:
+                        deduped_repos.append(entry)
+                out["repositories"] = deduped_repos
+        return out
+
     if name == "preview_nodemap_canvas":
         out = dict(result)
         out.pop("export_content", None)
@@ -772,7 +987,6 @@ def _project_mcp_result(
         if not verbose and isinstance(out.get("canvas"), dict):
             compact = _compact_nodemap_canvas(out["canvas"], bool(input_args.get("include_preview")))
         if compact is not None and out.get("export_format") == "json":
-            # Same document as the indented REST export, minified and compacted (still webapp-importable).
             out["export"] = json.dumps(compact, separators=(",", ":"), ensure_ascii=False)
         if not include_canvas:
             out.pop("canvas", None)
@@ -780,19 +994,28 @@ def _project_mcp_result(
             out["canvas"] = compact
         return out
 
-    if name in ("nest_nodemap_canvas", "group_nodemap_canvas"):
-        return result  # the complete importable canvas is the deliverable; never compacted
-
     if name == "get_nodemap_canvas":
         out = dict(result)
-        if not verbose and isinstance(out.get("canvas"), dict):
-            out["canvas"] = _compact_nodemap_canvas(out["canvas"], bool(input_args.get("include_preview")))
+        if not verbose:
+            if isinstance(out.get("canvas"), dict):
+                out["canvas"] = _compact_nodemap_canvas(out["canvas"], bool(input_args.get("include_preview")))
+            elif out.get("format") == "json" and isinstance(out.get("content"), str):
+                try:
+                    parsed = json.loads(out["content"])
+                    if isinstance(parsed, dict):
+                        out["content"] = json.dumps(
+                            _compact_nodemap_canvas(parsed, bool(input_args.get("include_preview"))),
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                        )
+                except ValueError:
+                    pass
         return out
 
     if verbose:
         return result
 
-    if name == "get_mail_message":
+    if name == "get_mail" and (input_args.get("mode") in (None, "message")):
         out = dict(result)
         if not proj_opts.get("include_raw"):
             out.pop("raw", None)
@@ -806,7 +1029,7 @@ def _project_mcp_result(
             out.pop("review_trailers", None)
         return out
 
-    if name == "get_kconfig_symbol":
+    if name == "get_kconfig_symbol" and (input_args.get("mode") in (None, "detail")):
         out = dict(result)
         top_help = out.get("help")
         top_prompt = out.get("prompt")
@@ -848,10 +1071,7 @@ def _project_mcp_result(
             )
         ):
             out.pop("declarations", None)
-        if (
-            isinstance(out.get("kbuild"), list)
-            and isinstance(out.get("compiled_files"), list)
-        ):
+        if isinstance(out.get("kbuild"), list) and isinstance(out.get("compiled_files"), list):
             kb_paths = {r.get("path") for r in out["kbuild"] if isinstance(r, dict)}
             if all(isinstance(cf, dict) and cf.get("file_path") in kb_paths for cf in out["compiled_files"]):
                 out.pop("compiled_files", None)
@@ -865,7 +1085,7 @@ def _project_mcp_result(
             out["items"] = _compact_nodemap_struct_items(out["items"])
         return out
 
-    if name == "get_struct_layout":
+    if name == "inspect_struct" and (input_args.get("mode") in (None, "layout")):
         out = dict(result)
         if isinstance(out.get("members"), list):
             compact_members: list[Any] = []
@@ -888,7 +1108,7 @@ def _project_mcp_result(
             out["members"] = compact_members
         return out
 
-    if name == "get_release_stats":
+    if name == "get_release_insights" and (input_args.get("kind") in (None, "stats")):
         out = dict(result)
         if out.get("cycle") is None:
             out.pop("cycle", None)
@@ -937,17 +1157,21 @@ def _project_mcp_result(
 
 
 def call_tool(name: Any, arguments: Any) -> dict[str, Any]:
-    """Validate `arguments`, select the repository, and run one tool; handler errors become `isError` results.
-
-    Unknown tools and non-object arguments raise `McpError(INVALID_PARAMS)` (protocol errors).
-    """
+    """Validate `arguments`, enforce toolset & repo feature gates, and run one tool."""
     if not isinstance(name, str) or name not in TOOLS:
         raise McpError(INVALID_PARAMS, f"Unknown tool: {str(name)[:128]!r}")
+    tool = TOOLS[name]
+    active_toolset = get_active_mcp_toolset()
+    if active_toolset != "all" and active_toolset not in tool.toolsets:
+        raise McpError(
+            INVALID_PARAMS,
+            f"Tool {name!r} is not available in the {active_toolset!r} toolset.",
+        )
     if arguments is None:
         arguments = {}
     if not isinstance(arguments, dict):
         raise McpError(INVALID_PARAMS, "Tool arguments must be a JSON object.")
-    tool = TOOLS[name]
+
     args = dict(arguments)
     repo = args.pop("repo", None)
     if repo is not None and (not isinstance(repo, str) or not repo.strip() or len(repo) > MAX_REPO_NAME_LENGTH):
@@ -957,9 +1181,12 @@ def call_tool(name: Any, arguments: Any) -> dict[str, Any]:
             args[key] = [args[key]]
 
     if name in _NODEMAP_STRICT_TOOLS:
-        from api.routers.nodemap import validate_nodemap_payload_strict
+        if name == "preview_nodemap_canvas":
+            strict_errors = validate_preview_with_structural_ops(args)
+        else:
+            from api.routers.nodemap import validate_nodemap_payload_strict
 
-        strict_errors = validate_nodemap_payload_strict(args)
+            strict_errors = validate_nodemap_payload_strict(args)
         if strict_errors:
             return _tool_error(422, strict_errors)
 
@@ -994,19 +1221,21 @@ def call_tool(name: Any, arguments: Any) -> dict[str, Any]:
         }
         if name == "get_capabilities":
             kwargs["include_endpoints"] = bool(proj_opts.get("include_endpoints") or proj_opts.get("verbose"))
+            kwargs["verbose"] = bool(proj_opts.get("verbose"))
+        elif name == "preview_nodemap_canvas":
+            kwargs["_fields_set"] = set(getattr(validated, "model_fields_set", set()))
 
     token = None
     repo_name = (repo or "").strip()
     if repo is not None:
         token = set_active_repository(repo_name)
         if token is None:
-            return _tool_error(404, f"Unknown repository: {repo_name[:64]!r} (see list_repos)")
+            return _tool_error(404, f"Unknown repository: {repo_name[:64]!r} (see get_capabilities or list_refs)")
     try:
         for dep in tool.dependencies:
             dep()
         result = tool.endpoint(**kwargs)
-        # If a real background job is actively building in `jobs`, wait up to 15s for it to finish
-        # so AI agents calling MCP over HTTP do not spin in a tight polling loop burning tool-call turns.
+        # If a real background job is actively building in `jobs`, wait up to 15s for it to finish.
         if isinstance(result, Response) and result.status_code == 202:
             try:
                 from webapp.backend.services.jobs import jobs as _job_mgr
@@ -1023,11 +1252,11 @@ def call_tool(name: Any, arguments: Any) -> dict[str, Any]:
                         break
                     time.sleep(0.5)
                     result = tool.endpoint(**kwargs)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("MCP job wait interrupted: %s", exc)
     except StarletteHTTPException as exc:
         return _tool_error(exc.status_code, exc.detail)
-    except Exception:  # noqa: BLE001 - a failing handler is a tool error, never a transport crash
+    except Exception:
         logger.exception("MCP tool %s failed", name)
         return _tool_error(500, "Internal server error")
     finally:
@@ -1037,7 +1266,7 @@ def call_tool(name: Any, arguments: Any) -> dict[str, Any]:
     result = _project_mcp_result(name, result, proj_opts, args)
     out = _tool_success(result)
     if (
-        name in ("search_mail", "get_mail_message", "get_mail_thread")
+        name in ("search_mail", "get_mail")
         and isinstance(result, dict)
         and (result.get("available") is False or bool(result.get("error")))
     ):
@@ -1080,13 +1309,29 @@ def _initialize(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def visible_tools(scopes: frozenset[str] | None = None) -> list[McpTool]:
-    """Return tools visible to the current caller (write-scoped tools hidden when disallowed)."""
-    return [
-        tool
-        for tool in TOOLS.values()
-        if tool.required_scope is None or has_write_scope(tool.required_scope, scopes)
-    ]
+def visible_tools(
+    scopes: frozenset[str] | None = None,
+    *,
+    toolset: str | None = None,
+    filter_features: bool = True,
+) -> list[McpTool]:
+    """Return tools visible to the current caller, filtered by scope, active toolset, and repo features."""
+    eff_toolset = (toolset if toolset is not None else get_active_mcp_toolset()).strip().lower()
+    active_features = get_active_features() if filter_features else None
+    visible: list[McpTool] = []
+    for tool in TOOLS.values():
+        if tool.required_scope is not None and not has_write_scope(tool.required_scope, scopes):
+            continue
+        if eff_toolset != "all" and eff_toolset not in tool.toolsets:
+            continue
+        if (
+            active_features is not None
+            and tool.required_features
+            and not all(active_features.get(feat, False) for feat in tool.required_features)
+        ):
+            continue
+        visible.append(tool)
+    return visible
 
 
 def _tools_list(params: dict[str, Any]) -> dict[str, Any]:
@@ -1116,10 +1361,10 @@ def handle_message(msg: Any) -> dict[str, Any] | None:
     has_id = "id" in msg
     msg_id = msg.get("id") if has_id and _valid_id(msg.get("id")) else None
     if msg.get("jsonrpc") != "2.0":
-        return _error(msg_id, INVALID_REQUEST, "Invalid Request: jsonrpc must be \"2.0\".")
+        return _error(msg_id, INVALID_REQUEST, 'Invalid Request: jsonrpc must be "2.0".')
     if "method" not in msg:
         if has_id and ("result" in msg or "error" in msg):
-            return None  # a client response; this server sends no requests
+            return None
         return _error(msg_id, INVALID_REQUEST, "Invalid Request: missing method.")
     method = msg["method"]
     if not isinstance(method, str) or not method:
@@ -1130,7 +1375,7 @@ def handle_message(msg: Any) -> dict[str, Any] | None:
     if params is not None and not isinstance(params, (dict, list)):
         return _error(msg_id, INVALID_REQUEST, "Invalid Request: params must be an object.")
     if not has_id:
-        return None  # notifications (initialized, cancelled, progress, ...) need no reply in a stateless server
+        return None
     if isinstance(params, list):
         return _error(msg_id, INVALID_PARAMS, "Invalid params: params must be an object.")
     handler = _METHODS.get(method)
@@ -1140,17 +1385,13 @@ def handle_message(msg: Any) -> dict[str, Any] | None:
         return _result(msg_id, handler(params or {}))
     except McpError as exc:
         return _error(msg_id, exc.code, exc.message, exc.data)
-    except Exception:  # noqa: BLE001 - keep the transport alive
+    except Exception:
         logger.exception("MCP method %s failed", method)
         return _error(msg_id, INTERNAL_ERROR, "Internal error")
 
 
 def handle_payload(payload: Any) -> dict[str, Any] | list[dict[str, Any]] | None:
-    """Dispatch a decoded message or JSON-RPC batch.
-
-    A batch holds at most `MAX_BATCH_SIZE` messages and at most one `tools/call`, so one authenticated
-    HTTP request (one rate-limit hit) never runs more than one tool.
-    """
+    """Dispatch a decoded message or JSON-RPC batch (at most `MAX_BATCH_SIZE` messages, at most 1 `tools/call`)."""
     if isinstance(payload, list):
         if not payload:
             return _error(None, INVALID_REQUEST, "Invalid Request: empty batch.")
@@ -1227,9 +1468,33 @@ def _summarize_mcp_call(payload: Any) -> str:
     return "invalid"
 
 
-@router.post(MCP_PATH, include_in_schema=False)
-async def mcp_post(request: Request) -> Response:
-    """Stateless Streamable HTTP: one JSON-RPC message (or batch) in, one `application/json` reply out."""
+async def _mcp_post_impl(request: Request, *, fixed_toolset: str | None = None) -> Response:
+    """Stateless Streamable HTTP handler shared by `/api/mcp`, `/api/mcp/core`, and `/api/mcp/nodemap`."""
+    query_toolset = request.query_params.get("toolset")
+    if query_toolset is not None:
+        norm_q = query_toolset.strip().lower()
+        if norm_q not in VALID_TOOLSETS:
+            return JSONResponse(
+                _error(
+                    None,
+                    INVALID_REQUEST,
+                    f"Invalid toolset {query_toolset[:32]!r}; expected one of: all, core, nodemap.",
+                ),
+                status_code=400,
+            )
+        if fixed_toolset is not None and norm_q != fixed_toolset:
+            return JSONResponse(
+                _error(
+                    None,
+                    INVALID_REQUEST,
+                    f"Conflicting toolset {norm_q!r} on fixed {fixed_toolset!r} endpoint.",
+                ),
+                status_code=400,
+            )
+        active_toolset = norm_q
+    else:
+        active_toolset = fixed_toolset or "all"
+
     header_version = request.headers.get("mcp-protocol-version")
     if header_version and header_version not in SUPPORTED_PROTOCOL_VERSIONS:
         return JSONResponse(
@@ -1244,10 +1509,14 @@ async def mcp_post(request: Request) -> Response:
         return JSONResponse(_error(None, PARSE_ERROR, "Parse error: invalid JSON."), status_code=400)
     summary = _summarize_mcp_call(payload)
     started = time.monotonic()
-    response = await run_in_threadpool(handle_payload, payload)
+    toolset_token = set_active_mcp_toolset(active_toolset)
+    try:
+        response = await run_in_threadpool(handle_payload, payload)
+    finally:
+        reset_active_mcp_toolset(toolset_token)
     elapsed_ms = (time.monotonic() - started) * 1000.0
     if response is None:
-        logger.info("MCP %s -> 202 (%.1f ms)", summary, elapsed_ms)
+        logger.info("MCP[%s] %s -> 202 (%.1f ms)", active_toolset, summary, elapsed_ms)
         return Response(status_code=202)
     is_err = (
         isinstance(response, dict)
@@ -1256,11 +1525,31 @@ async def mcp_post(request: Request) -> Response:
             or (isinstance(response.get("result"), dict) and response["result"].get("isError"))
         )
     )
-    logger.info("MCP %s -> %s (%.1f ms)", summary, "error" if is_err else "ok", elapsed_ms)
+    logger.info("MCP[%s] %s -> %s (%.1f ms)", active_toolset, summary, "error" if is_err else "ok", elapsed_ms)
     return JSONResponse(response, status_code=400 if is_envelope_error(response) else 200)
 
 
+@router.post(MCP_PATH, include_in_schema=False)
+async def mcp_post(request: Request) -> Response:
+    """Stateless Streamable HTTP (`?toolset=all|core|nodemap`, default `all`)."""
+    return await _mcp_post_impl(request)
+
+
+@router.post(MCP_CORE_PATH, include_in_schema=False)
+async def mcp_post_core(request: Request) -> Response:
+    """Stateless Streamable HTTP filtered to the `core` (non-NodeMap) toolset."""
+    return await _mcp_post_impl(request, fixed_toolset="core")
+
+
+@router.post(MCP_NODEMAP_PATH, include_in_schema=False)
+async def mcp_post_nodemap(request: Request) -> Response:
+    """Stateless Streamable HTTP filtered to the `nodemap` toolset."""
+    return await _mcp_post_impl(request, fixed_toolset="nodemap")
+
+
 @router.api_route(MCP_PATH, methods=_NOT_ALLOWED_METHODS, include_in_schema=False)
+@router.api_route(MCP_CORE_PATH, methods=_NOT_ALLOWED_METHODS, include_in_schema=False)
+@router.api_route(MCP_NODEMAP_PATH, methods=_NOT_ALLOWED_METHODS, include_in_schema=False)
 async def mcp_method_not_allowed() -> Response:
     """No SSE stream and no sessions: only POST is served."""
     return JSONResponse(
@@ -1272,17 +1561,24 @@ async def mcp_method_not_allowed() -> Response:
 
 __all__ = [
     "LATEST_PROTOCOL_VERSION",
+    "MCP_CORE_PATH",
+    "MCP_NODEMAP_PATH",
     "MCP_PATH",
     "SUPPORTED_PROTOCOL_VERSIONS",
     "TOOLS",
+    "VALID_TOOLSETS",
     "McpError",
     "McpTool",
     "build_tool_registry",
     "call_tool",
+    "get_active_mcp_toolset",
     "handle_message",
     "handle_payload",
     "handle_raw",
     "is_envelope_error",
     "negotiate_protocol_version",
+    "reset_active_mcp_toolset",
     "router",
+    "set_active_mcp_toolset",
+    "visible_tools",
 ]

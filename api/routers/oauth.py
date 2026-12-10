@@ -152,6 +152,16 @@ async def oauth_protected_resource_mcp(request: Request) -> Response:
     return _protected_resource_payload(request, "/api/mcp")
 
 
+@router.get("/.well-known/oauth-protected-resource/api/mcp/core")
+async def oauth_protected_resource_mcp_core(request: Request) -> Response:
+    return _protected_resource_payload(request, "/api/mcp/core")
+
+
+@router.get("/.well-known/oauth-protected-resource/api/mcp/nodemap")
+async def oauth_protected_resource_mcp_nodemap(request: Request) -> Response:
+    return _protected_resource_payload(request, "/api/mcp/nodemap")
+
+
 @router.get("/.well-known/oauth-protected-resource/api/v1")
 async def oauth_protected_resource_v1(request: Request) -> Response:
     return _protected_resource_payload(request, "/api/v1")
@@ -186,8 +196,12 @@ def _auth_server_metadata_payload(request: Request) -> Response:
 
 @router.get("/.well-known/oauth-authorization-server")
 @router.get("/.well-known/oauth-authorization-server/api/mcp")
+@router.get("/.well-known/oauth-authorization-server/api/mcp/core")
+@router.get("/.well-known/oauth-authorization-server/api/mcp/nodemap")
 @router.get("/.well-known/openid-configuration")
 @router.get("/.well-known/openid-configuration/api/mcp")
+@router.get("/.well-known/openid-configuration/api/mcp/core")
+@router.get("/.well-known/openid-configuration/api/mcp/nodemap")
 async def oauth_authorization_server_metadata(request: Request) -> Response:
     return _auth_server_metadata_payload(request)
 

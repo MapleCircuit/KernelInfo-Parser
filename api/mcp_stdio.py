@@ -4,7 +4,7 @@ Reads newline-delimited JSON-RPC 2.0 messages from stdin and writes one JSON-RPC
 stdout, sharing the dispatcher and tool registry of `POST /api/mcp` (`api/mcp.py`) and the lifecycle
 cleanup of the HTTP service (`api/app.py` `startup_resources()` / `shutdown_resources()`):
 
-    python3 api/mcp_stdio.py [-c config.json] [--repo NAME]
+    python3 api/mcp_stdio.py [-c config.json] [--repo NAME] [--toolset {core,nodemap,all}]
 
 stdout carries JSON-RPC frames only: file descriptor 1 is redirected to stderr before anything else is
 imported, so logging, `print()`, warnings, and child processes all land on stderr.
@@ -16,8 +16,9 @@ import json
 import os
 import signal
 import sys
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, BinaryIO, Iterable, Iterator
+from typing import Any, BinaryIO
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -28,6 +29,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="KernelInfo-Parser MCP server (stdio transport)")
     parser.add_argument("-c", "--config", type=str, default=None, help="Path to config.json file")
     parser.add_argument("--repo", type=str, default=None, help="Default repository for tool calls")
+    parser.add_argument(
+        "--toolset",
+        type=str,
+        choices=("core", "nodemap", "all"),
+        default="all",
+        help="MCP toolset profile to expose (core, nodemap, or all; default: all)",
+    )
     parser.add_argument(
         "--allow-writes",
         dest="allow_writes",
@@ -65,17 +73,30 @@ def read_lines(stream: BinaryIO, limit: int) -> Iterator[bytes]:
         yield line
 
 
-def serve(lines: Iterable[bytes | str], out: BinaryIO, *, allow_writes: bool | None = None) -> None:
+def serve(
+    lines: Iterable[bytes | str],
+    out: BinaryIO,
+    *,
+    allow_writes: bool | None = None,
+    toolset: str = "all",
+) -> None:
     """Dispatch each non-blank stdin line and write its response (notifications produce no output)."""
     from api.config import (
         get_api_server_config,
         reset_allow_writes_override,
         set_allow_writes_override,
     )
-    from api.mcp import INVALID_REQUEST, MAX_BODY_BYTES, handle_raw
+    from api.mcp import (
+        INVALID_REQUEST,
+        MAX_BODY_BYTES,
+        handle_raw,
+        reset_active_mcp_toolset,
+        set_active_mcp_toolset,
+    )
     from api.security import reset_active_api_scopes, set_active_api_scopes
     from core.config import get_config
 
+    toolset_token = set_active_mcp_toolset(toolset)
     override_token = set_allow_writes_override(bool(allow_writes)) if allow_writes is not None else None
     prev_cfg_allow: Any = None
     api_sec: dict[str, Any] | None = None
@@ -110,6 +131,7 @@ def serve(lines: Iterable[bytes | str], out: BinaryIO, *, allow_writes: bool | N
             api_sec["allow_writes"] = prev_cfg_allow
         reset_allow_writes_override(override_token)
         reset_active_api_scopes(scope_token)
+        reset_active_mcp_toolset(toolset_token)
 
 
 def _terminate(_signum: int, _frame: Any) -> None:
@@ -130,7 +152,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     from api.app import shutdown_resources, startup_resources
-    from api.config import refresh_default_repo_dir, reset_active_repository, set_active_repository
+    from api.config import (
+        refresh_default_repo_dir,
+        reset_active_repository,
+        set_active_repository,
+    )
     from api.mcp import MAX_BODY_BYTES
     from core.logging_setup import setup_api_logging
 
@@ -144,7 +170,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Unknown repository: {args.repo!r}", file=sys.stderr)
                 return 2
         startup_resources()
-        serve(read_lines(sys.stdin.buffer, MAX_BODY_BYTES), out, allow_writes=True if args.allow_writes else None)
+        serve(
+            read_lines(sys.stdin.buffer, MAX_BODY_BYTES),
+            out,
+            allow_writes=True if args.allow_writes else None,
+            toolset=args.toolset,
+        )
     except KeyboardInterrupt:
         pass
     finally:

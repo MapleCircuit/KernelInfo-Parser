@@ -53,6 +53,8 @@ PROTECTED_RESOURCE_PATHS: frozenset[str] = frozenset(
     {
         "/.well-known/oauth-protected-resource",
         "/.well-known/oauth-protected-resource/api/mcp",
+        "/.well-known/oauth-protected-resource/api/mcp/core",
+        "/.well-known/oauth-protected-resource/api/mcp/nodemap",
         "/.well-known/oauth-protected-resource/api/v1",
     }
 )
@@ -60,8 +62,12 @@ AUTH_SERVER_METADATA_PATHS: frozenset[str] = frozenset(
     {
         "/.well-known/oauth-authorization-server",
         "/.well-known/oauth-authorization-server/api/mcp",
+        "/.well-known/oauth-authorization-server/api/mcp/core",
+        "/.well-known/oauth-authorization-server/api/mcp/nodemap",
         "/.well-known/openid-configuration",
         "/.well-known/openid-configuration/api/mcp",
+        "/.well-known/openid-configuration/api/mcp/core",
+        "/.well-known/openid-configuration/api/mcp/nodemap",
     }
 )
 OAUTH_ENDPOINT_PATHS: frozenset[str] = frozenset(
@@ -418,10 +424,16 @@ def resolve_issuer(
     return f"{scheme}://{host_val}".rstrip("/")
 
 
-def allowed_resources_for_issuer(issuer: str) -> tuple[str, str, str]:
+def allowed_resources_for_issuer(issuer: str) -> tuple[str, ...]:
     """Return canonical RFC 8707 resource indicators valid for `issuer`."""
     base = issuer.rstrip("/")
-    return (base, f"{base}/api/mcp", f"{base}/api/v1")
+    return (
+        base,
+        f"{base}/api/mcp",
+        f"{base}/api/mcp/core",
+        f"{base}/api/mcp/nodemap",
+        f"{base}/api/v1",
+    )
 
 
 def validate_resource_indicator(resource: str | None, issuer: str) -> str:
@@ -492,9 +504,11 @@ def build_www_authenticate_header(
     error: str | None = None,
     error_description: str | None = None,
     scope: str | None = None,
+    resource_path: str = "/api/mcp",
 ) -> str:
     """Build an RFC 9728 `WWW-Authenticate: Bearer ...` challenge header."""
-    meta_url = f"{issuer.rstrip('/')}/.well-known/oauth-protected-resource/api/mcp"
+    suffix = resource_path if resource_path in ("/api/mcp", "/api/mcp/core", "/api/mcp/nodemap", "/api/v1") else "/api/mcp"
+    meta_url = f"{issuer.rstrip('/')}/.well-known/oauth-protected-resource{suffix}"
     parts: list[str] = []
     if error:
         parts.append(f'error="{error}"')
