@@ -1474,6 +1474,7 @@ async def _mcp_post_impl(request: Request, *, fixed_toolset: str | None = None) 
     if query_toolset is not None:
         norm_q = query_toolset.strip().lower()
         if norm_q not in VALID_TOOLSETS:
+            logger.warning("MCP[%s] 400 invalid toolset %r", fixed_toolset or "all", query_toolset[:32])
             return JSONResponse(
                 _error(
                     None,
@@ -1483,6 +1484,7 @@ async def _mcp_post_impl(request: Request, *, fixed_toolset: str | None = None) 
                 status_code=400,
             )
         if fixed_toolset is not None and norm_q != fixed_toolset:
+            logger.warning("MCP[%s] 400 conflicting toolset %r", fixed_toolset, norm_q)
             return JSONResponse(
                 _error(
                     None,
@@ -1497,15 +1499,27 @@ async def _mcp_post_impl(request: Request, *, fixed_toolset: str | None = None) 
 
     header_version = request.headers.get("mcp-protocol-version")
     if header_version and header_version not in SUPPORTED_PROTOCOL_VERSIONS:
+        logger.warning(
+            "MCP[%s] 400 unsupported MCP-Protocol-Version %r",
+            active_toolset,
+            header_version[:32],
+        )
         return JSONResponse(
             _error(None, INVALID_REQUEST, f"Unsupported MCP-Protocol-Version: {header_version[:32]}"),
             status_code=400,
         )
     body = await _read_body(request)
     if body is None:
+        logger.warning("MCP[%s] 413 request body too large", active_toolset)
         return JSONResponse(_error(None, INVALID_REQUEST, "Request body too large."), status_code=413)
     payload = _decode_json(body)
     if payload is _UNPARSABLE:
+        logger.warning(
+            "MCP[%s] 400 invalid JSON (bytes=%d content_type=%r)",
+            active_toolset,
+            len(body),
+            (request.headers.get("content-type") or "")[:64],
+        )
         return JSONResponse(_error(None, PARSE_ERROR, "Parse error: invalid JSON."), status_code=400)
     summary = _summarize_mcp_call(payload)
     started = time.monotonic()
