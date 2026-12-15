@@ -370,6 +370,8 @@ class ReadIntents:
     ) -> list[dict]:
         """Maintainer sections (newest first) with status, URLs and, on a database with them, the extended columns
         (`patchwork`, `bug_url`, `chat_channel`, `profile_doc`; None otherwise)."""
+        if limit is not None and int(limit) <= 0:
+            return []
         has_ext = self.column_exists("m_maintainer_section", "patchwork")  # type: ignore[attr-defined]
         names = self._SECTION_COLUMNS + (self._SECTION_EXTENDED if has_ext else ())
         where: list[Any] = []
@@ -401,14 +403,20 @@ class ReadIntents:
                     ],
                 )
             )
+        # Auto-chunked sec_ids IN (...) lists cannot combine with SQL LIMIT/OFFSET, so sort & slice after merging chunks.
+        sql_limit = None if sec_ids is not None else limit
         rows = self.select_rows(  # type: ignore[attr-defined]
             ("m_maintainer_section", "s"),
             {n: f"s.{n}" for n in names},
             where or None,
             order_by=["-s.sec_id"],
-            limit=limit,
+            limit=sql_limit,
             as_dict=True,
         )
+        if sec_ids is not None:
+            rows.sort(key=lambda r: int(r["sec_id"]), reverse=True)
+            if limit is not None:
+                rows = rows[: int(limit)]
         for r in rows:
             for k in self._SECTION_COLUMNS + self._SECTION_EXTENDED:
                 r.setdefault(k, None)

@@ -677,13 +677,17 @@ class MaintainerService:
                 })
             sections.sort(key=lambda s: s["name"].lower())
 
-            # CREDITS entry (newest revision across aliases, falling back to same-email person rows)
-            credit = reader.select_one(
-                "m_credits_entry",
-                ["web_page", "pgp_key", "description", "snail_mail"],
-                {"person_id": alias_ids, "credit_id": _ids(credit_ids)},
-                order_by=["-credit_id"],
-            )
+            # CREDITS entry (newest revision across aliases, falling back to same-email person rows;
+            # use select_rows without limit so large credit_ids lists can auto-chunk safely).
+            def _latest_credit(pids: list[int]) -> dict[str, Any] | None:
+                c_rows_found = reader.select_rows(
+                    "m_credits_entry",
+                    ["credit_id", "web_page", "pgp_key", "description", "snail_mail"],
+                    {"person_id": pids, "credit_id": _ids(credit_ids)},
+                )
+                return max(c_rows_found, key=lambda r: int(r["credit_id"])) if c_rows_found else None
+
+            credit = _latest_credit(alias_ids)
             if credit is None:
                 valid_emails = [e for e in ([safe_decode(person["email"])] + alias_emails) if e]
                 if valid_emails:
@@ -694,12 +698,7 @@ class MaintainerService:
                         )
                     ]
                     if email_pids:
-                        credit = reader.select_one(
-                            "m_credits_entry",
-                            ["web_page", "pgp_key", "description", "snail_mail"],
-                            {"person_id": email_pids, "credit_id": _ids(credit_ids)},
-                            order_by=["-credit_id"],
-                        )
+                        credit = _latest_credit(email_pids)
 
             p_dict = {
                 "person_id": person_id,

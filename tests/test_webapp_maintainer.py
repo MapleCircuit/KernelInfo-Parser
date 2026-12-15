@@ -228,6 +228,45 @@ class TestMaintainerHardening(unittest.TestCase):
             match_maintainers("v3.0", {"patch_text": "x" * 5_000_001})
         self.assertEqual(too_big.exception.status_code, 413)
 
+    def test_large_section_and_credit_scopes_with_limit_sqlite(self) -> None:
+        from unittest.mock import patch
+
+        from core.DBLayout import TABLES
+        from tests.db_fixtures import make_db, patch_reader
+        from webapp.backend.services.maintainer_service import MaintainerService
+
+        db = make_db("sqlite", tables=TABLES)
+        try:
+            db.insert_rows("m_file_blob", ["blob_id", "blob_hash", "ftype"], [(1, b"\x01" * 20, 1)])
+            db.insert_rows("m_maintainer_person", ["person_id", "name", "email"], [(10, "Jai Luthra", "jai@kernel.org")])
+            db.insert_rows(
+                "m_maintainer_section",
+                ["sec_id", "blob_id", "name", "status", "scm_tree", "web_page", "mailing_list", "ast_id"],
+                [(42, 1, "F2FS FILE SYSTEM", "Maintained", "", "", "", 0)],
+            )
+            db.insert_rows("m_maintainer_member", ["sec_id", "person_id", "role_type", "priority"], [(42, 10, 1, 0)])
+            db.insert_rows(
+                "m_credits_entry",
+                ["credit_id", "blob_id", "person_id", "web_page", "pgp_key", "description", "snail_mail", "ast_id"],
+                [(99, 1, 10, "https://example.org", "", "F2FS credits", "", 0)],
+            )
+
+            svc = MaintainerService()
+            large_sec_ids = list(range(1, 1205))
+            large_credit_ids = list(range(1, 705))
+            with patch_reader(db), \
+                    patch("webapp.backend.services.maintainer_service.get_version_info", return_value=(1, "v7.4-rc6")), \
+                    patch.object(svc, "_version_scope", return_value=(large_sec_ids, large_credit_ids)), \
+                    patch.object(svc, "_section_files", return_value=[]):
+                sec = svc.get_section_detail("v7.4-rc6", "F2FS FILE SYSTEM")
+                self.assertEqual(sec["sec_id"], 42)
+                self.assertEqual(sec["name"], "F2FS FILE SYSTEM")
+                person = svc.get_person_profile("v7.4-rc6", 10)
+                self.assertTrue(person["in_credits"])
+                self.assertEqual(person["credits"]["description"], "F2FS credits")
+        finally:
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

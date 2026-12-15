@@ -803,6 +803,8 @@ class PipelineContractMixin(_BackendCase):
                 self.assertEqual([s["sec_id"] for s in r.maintainer_sections(text="100%")], [2])
                 self.assertEqual([s["sec_id"] for s in r.maintainer_sections(text="BOB@")], [1])
                 self.assertEqual([s["sec_id"] for s in r.maintainer_sections(name="NET", limit=1)], [1])
+                self.assertEqual([s["sec_id"] for s in r.maintainer_sections(list(range(1, 1205)), name="NET", limit=1)], [1])
+                self.assertEqual([s["sec_id"] for s in r.maintainer_sections(list(range(1, 1205)), limit=1)], [2])
 
                 directory = {d["person_id"]: d for d in r.maintainer_developer_directory()}
                 self.assertEqual(set(directory), {1, 2, 3})
