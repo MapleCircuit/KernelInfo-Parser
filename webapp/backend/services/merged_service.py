@@ -16,7 +16,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from db_engine.spec import AnyOf, Join
+from db_engine.spec import Join
 from webapp.backend.database.helpers import get_active_network_id, safe_decode
 from webapp.backend.database.pool import get_reader
 
@@ -65,35 +65,48 @@ def merged_commits(mid: str = "", tid: int = 0) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="mid or tid is required.")
     commits: list[dict[str, Any]] = []
     source = "db"
+    use_db = False
     with get_reader() as reader:
         network_id = get_active_network_id(reader)
         use_db = network_id is not None and indexes_present(reader)
         if use_db:
-            branches: list[dict[str, Any]] = []
+            # Query indexed columns separately so MariaDB uses commit_email_tid_idx / commit_email_mid_idx directly
+            # instead of scanning on a cross-column OR predicate.
+            probes: list[dict[str, Any]] = []
             if tid:
-                branches.append({"e.thread_id": tid})
+                probes.append({"e.thread_id": tid})
             if mid:
-                branches.append({"e.message_id": mid})
-            for r in reader.select_rows(
-                ("m_commit_email", "e"),
-                [
-                    "e.message_id", "e.thread_id", "e.relation_type", "e.match_tier", "e.patch_version", "e.patch_idx",
-                    "e.patch_total", "c.commit_hash", "c.subject",
-                ],
-                [{"c.network_id": network_id, "e.relation_type": [1, 2, 3]}, AnyOf(*branches)],
-                joins=[Join(("m_commit", "c"), {"c.commit_id": "e.commit_id"})],
-                limit=1000,
-            ):
-                commits.append({
-                    "hash": _hex(r["commit_hash"]), "subject": safe_decode(r["subject"]),
-                    "relation": RELATIONS.get(int(r["relation_type"]), "patch"), "match_tier": int(r["match_tier"]),
-                    "patch_version": int(r["patch_version"]), "patch_idx": int(r["patch_idx"]),
-                    "patch_total": int(r["patch_total"]), "message_id": safe_decode(r["message_id"]),
-                    "thread_id": int(r["thread_id"]),
-                })
+                probes.append({"e.message_id": mid})
+            for probe in probes:
+                for r in reader.select_rows(
+                    ("m_commit_email", "e"),
+                    [
+                        "e.message_id", "e.thread_id", "e.relation_type", "e.match_tier", "e.patch_version", "e.patch_idx",
+                        "e.patch_total", "c.commit_hash", "c.subject",
+                    ],
+                    {"c.network_id": network_id, "e.relation_type": [1, 2, 3], **probe},
+                    joins=[Join(("m_commit", "c"), {"c.commit_id": "e.commit_id"})],
+                    limit=1000,
+                ):
+                    commits.append({
+                        "hash": _hex(r["commit_hash"]), "subject": safe_decode(r["subject"]),
+                        "relation": RELATIONS.get(int(r["relation_type"]), "patch"), "match_tier": int(r["match_tier"]),
+                        "patch_version": int(r["patch_version"]), "patch_idx": int(r["patch_idx"]),
+                        "patch_total": int(r["patch_total"]), "message_id": safe_decode(r["message_id"]),
+                        "thread_id": int(r["thread_id"]),
+                    })
     if not commits:
         source = "trailers"
         commits = _from_trailers(mid, tid)
+    if not commits:
+        # Short-circuit immediately when no commit link exists (skip sorting and release_badges lookups).
+        return {
+            "mid": mid,
+            "tid": tid,
+            "source": "db" if use_db else source,
+            "commits": [],
+            "series": {"total": 0, "merged": 0, "first_release": None},
+        }
     # One entry per commit (a commit linked as patch and sibling counts once)
     seen: dict[str, dict[str, Any]] = {}
     for c in commits:
@@ -120,21 +133,26 @@ def _from_trailers(mid: str, tid: int) -> list[dict[str, Any]]:
                     mids.append(clean_mid(m["message_id"]))
         except Exception as exc:  # noqa: BLE001 - the thread service may be unavailable
             logger.debug("thread %s unavailable for the trailer fallback: %s", tid, exc)
-    out = []
-    from webapp.backend.services.commit_facts import git_facts
-    hashes = {}
+    unique_mids = [m for m in dict.fromkeys(mids) if m]
+    if not unique_mids:
+        return []
+    hashes: dict[str, str] = {}
     # m_commit_link first (ingested commits); the relation index only when the database does not answer
-    stored = commit_relations.db_commits_for_mids(mids)
+    stored = commit_relations.db_commits_for_mids(unique_mids)
     if stored is None:
         state = commit_relations.ensure_index()
         if state.get("state") != "done":
             return []
-    for m in dict.fromkeys(mids):
+    for m in unique_mids:
         found = stored.get(commit_relations.normalize_mid(m), []) if stored is not None else \
             commit_relations.relation_index.commits_for_mid(m)
         for h in found:
             hashes.setdefault(h, m)
+    if not hashes:
+        return []
+    from webapp.backend.services.commit_facts import git_facts
     facts = git_facts(list(hashes)[:200])
+    out = []
     for h, m in hashes.items():
         out.append({"hash": h, "subject": (facts.get(h) or {}).get("subject", ""), "relation": "patch", "match_tier": 0,
                     "patch_version": 0, "patch_idx": 0, "patch_total": 0, "message_id": m, "thread_id": tid})

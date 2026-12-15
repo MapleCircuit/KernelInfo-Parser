@@ -18,9 +18,12 @@ from core.config import (
     get_logging_config,
     get_nodemap_canvas_dir,
     get_oauth_data_dir,
+    get_request_deadline,
     get_webapp_config,
     is_api_default_version_pinned,
     normalize_api_client_ip_header,
+    remaining_request_budget,
+    request_deadline_context,
 )
 from webapp.backend.config import (
     get_active_features as _webapp_get_active_features,
@@ -30,6 +33,7 @@ from webapp.backend.config import (
     get_active_repository,
     get_repo_dir,
     is_feature_enabled,
+    is_manpages_entry,
     list_repositories,
     refresh_default_repo_dir,
     repository_project_slug,
@@ -44,6 +48,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_API_HOST = "127.0.0.1"
 DEFAULT_API_PORT = 8001
+DEFAULT_QUERY_TIMEOUT_SECONDS = 75
+DEFAULT_CLIENT_TIMEOUT_SECONDS = 95
+DEFAULT_MAIL_MAX_BYTES = 32768
 DEFAULT_API_SCOPES: frozenset[str] = frozenset({"read"})
 VALID_API_SCOPES: frozenset[str] = frozenset({"read", "nodemap:write", "write"})
 
@@ -406,11 +413,48 @@ def get_api_server_config() -> dict[str, Any]:
     nodemap_canvas_dir = str(get_nodemap_canvas_dir())
     oauth = normalize_oauth_config(raw.get("oauth"))
 
+    env_qtimeout = _get_user_env("API_QUERY_TIMEOUT_SECONDS") or _get_user_env("KIP_API_QUERY_TIMEOUT_SECONDS")
+    query_timeout_seconds = max(
+        1,
+        min(
+            600,
+            _coerce_positive_int(
+                env_qtimeout if env_qtimeout is not None else raw.get("query_timeout_seconds"),
+                DEFAULT_QUERY_TIMEOUT_SECONDS,
+            ),
+        ),
+    )
+    env_ctimeout = _get_user_env("API_CLIENT_TIMEOUT_SECONDS") or _get_user_env("KIP_API_CLIENT_TIMEOUT_SECONDS")
+    client_timeout_seconds = max(
+        query_timeout_seconds,
+        min(
+            900,
+            _coerce_positive_int(
+                env_ctimeout if env_ctimeout is not None else raw.get("client_timeout_seconds"),
+                max(DEFAULT_CLIENT_TIMEOUT_SECONDS, query_timeout_seconds + 15),
+            ),
+        ),
+    )
+    env_mail_bytes = _get_user_env("API_MAIL_MAX_BYTES") or _get_user_env("KIP_API_MAIL_MAX_BYTES")
+    mail_max_bytes = max(
+        256,
+        min(
+            262144,
+            _coerce_positive_int(
+                env_mail_bytes if env_mail_bytes is not None else raw.get("mail_max_bytes"),
+                DEFAULT_MAIL_MAX_BYTES,
+            ),
+        ),
+    )
+
     return {
         "host": host,
         "port": port,
         "reload": reload_flag,
         "default_version": default_version,
+        "query_timeout_seconds": query_timeout_seconds,
+        "client_timeout_seconds": client_timeout_seconds,
+        "mail_max_bytes": mail_max_bytes,
         "allow_writes": allow_writes,
         "nodemap_canvas_dir": nodemap_canvas_dir,
         "keys": raw.get("keys"),
@@ -470,6 +514,29 @@ def resolve_default_version() -> str:
     return cfg_default
 
 
+def default_man_repo_name() -> str | None:
+    """Return the configured `man-pages` repository name when active repo is not already man-pages, else None."""
+    active = get_active_repository()
+    if is_manpages_entry(active):
+        return None
+    repos = [
+        r
+        for r in list_repositories()
+        if is_manpages_entry(r) and r.get("name") and is_feature_enabled("man", r)
+    ]
+    if not repos:
+        return None
+    # Prefer an explicit "man-pages" repo entry when present, otherwise the first available man-pages repo.
+    for preferred in (
+        next((r for r in repos if str(r.get("name")) == "man-pages"), None),
+        next((r for r in repos if resolve_repo_path(r).exists()), None),
+        repos[0],
+    ):
+        if preferred is not None and preferred.get("name"):
+            return str(preferred["name"])
+    return None
+
+
 def resolve_version(version: str | None = None) -> str:
     """Resolve and validate a caller-supplied version or fall back to the resolved default."""
     candidate = (version or "").strip() or resolve_default_version()
@@ -491,13 +558,17 @@ def paginate_items(
 
 
 __all__ = [
-    "ApiKeyEntry",
     "DEFAULT_API_HOST",
     "DEFAULT_API_PORT",
     "DEFAULT_API_SCOPES",
+    "DEFAULT_CLIENT_TIMEOUT_SECONDS",
+    "DEFAULT_MAIL_MAX_BYTES",
     "DEFAULT_OAUTH_REDIRECT_URIS",
+    "DEFAULT_QUERY_TIMEOUT_SECONDS",
     "VALID_API_SCOPES",
+    "ApiKeyEntry",
     "apply_config_file",
+    "default_man_repo_name",
     "get_active_features",
     "get_active_repo_name",
     "get_active_repository",
@@ -509,6 +580,7 @@ __all__ = [
     "get_nodemap_canvas_dir",
     "get_oauth_data_dir",
     "get_repo_dir",
+    "get_request_deadline",
     "is_feature_enabled",
     "list_repositories",
     "normalize_api_keys",
@@ -517,7 +589,9 @@ __all__ = [
     "normalize_oauth_config",
     "paginate_items",
     "refresh_default_repo_dir",
+    "remaining_request_budget",
     "repository_project_slug",
+    "request_deadline_context",
     "require_feature",
     "reset_active_repository",
     "reset_allow_writes_override",

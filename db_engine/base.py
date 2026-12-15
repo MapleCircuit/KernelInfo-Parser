@@ -13,6 +13,7 @@ import re
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Iterator, Sequence
+from contextvars import ContextVar
 import time
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, ContextManager, Literal, Mapping, NamedTuple, Self
@@ -70,6 +71,42 @@ _LIFECYCLE_LOCK = threading.Lock()
 _LIFECYCLE_OPEN: dict[tuple[int, str], int] = {}  # (pid, engine name) -> open handles in that process
 _SUBPROCESS_QUIET_PID: int | None = None
 _QUIET_CONTEXT = threading.local()
+
+# Default read-only SQL statement timeout (seconds) aligned with the 60-90s API/MCP query ceiling.
+DEFAULT_STATEMENT_TIMEOUT_S = 75
+_ACTIVE_STATEMENT_TIMEOUT: ContextVar[float | None] = ContextVar("kip_db_statement_timeout", default=None)
+
+
+class _DefaultStatementTimeout(float):
+    """Sentinel float distinguishing a default/context statement timeout from an explicit per-connection override."""
+
+
+def get_default_statement_timeout() -> float:
+    """Default read-only statement timeout in seconds (`DB_STATEMENT_TIMEOUT` env, else 75s; 0 disables)."""
+    raw = os.environ.get("DB_STATEMENT_TIMEOUT")
+    if raw is not None and raw.strip():
+        try:
+            parsed = float(raw.strip())
+            if parsed >= 0:
+                return parsed
+        except ValueError:
+            pass
+    return float(DEFAULT_STATEMENT_TIMEOUT_S)
+
+
+def get_active_statement_timeout() -> float | None:
+    """Return the active per-request/context read-only statement timeout override, or None if unset."""
+    return _ACTIVE_STATEMENT_TIMEOUT.get()
+
+
+@contextlib.contextmanager
+def statement_timeout_context(seconds: float | None) -> Iterator[None]:
+    """Bind a per-request read-only statement timeout ceiling (seconds) for the current execution context."""
+    tok = _ACTIVE_STATEMENT_TIMEOUT.set(seconds)
+    try:
+        yield
+    finally:
+        _ACTIVE_STATEMENT_TIMEOUT.reset(tok)
 
 
 def set_subprocess_quiet(enabled: bool = True) -> None:
@@ -441,6 +478,26 @@ class BaseDBEngine(ABC):
     @classmethod
     def shutdown(cls) -> None:
         """Release the shared reader pool at process exit; no-op by default."""
+
+    @property
+    def max_statement_time(self) -> float | None:
+        """Read-only SELECT statement timeout (seconds) applied by engines that enforce `max_statement_time`."""
+        if "_max_statement_time" in self.__dict__:
+            return self.__dict__["_max_statement_time"]
+        if not getattr(self, "read_only", False):
+            return None
+        ctx = _ACTIVE_STATEMENT_TIMEOUT.get()
+        if ctx is not None:
+            return _DefaultStatementTimeout(ctx) if ctx > 0 else _DefaultStatementTimeout(0.0)
+        default_s = get_default_statement_timeout()
+        return _DefaultStatementTimeout(default_s) if default_s > 0 else _DefaultStatementTimeout(0.0)
+
+    @max_statement_time.setter
+    def max_statement_time(self, value: float | None) -> None:
+        if isinstance(value, _DefaultStatementTimeout):
+            self.__dict__.pop("_max_statement_time", None)
+        else:
+            self.__dict__["_max_statement_time"] = value
 
     @abstractmethod
     def __init__(self) -> None:

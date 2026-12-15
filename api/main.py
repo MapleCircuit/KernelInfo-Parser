@@ -50,6 +50,7 @@ if __name__ == "__main__":
         host=cli.host or cfg.get("host", "127.0.0.1"),
         port=cli.port if cli.port is not None else int(cfg.get("port", 8001)),
         reload=bool(cfg.get("reload", False)) if cli.reload is None else cli.reload,
+        timeout_keep_alive=max(95, int(cfg.get("client_timeout_seconds", 95))),
     )
 else:
     from api.app import create_app

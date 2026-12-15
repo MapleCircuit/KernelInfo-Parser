@@ -11,6 +11,7 @@
     "read_timeout": 600,
     "write_timeout": 300,
     "long_read_timeout": 7200,
+    "statement_timeout": 75,
     "engine": "mariadb",
     "unix_socket": "auto",
     "ssh_tunnel": {
@@ -41,6 +42,9 @@
     "port": 8001,
     "reload": false,
     "default_version": "v3.0",
+    "query_timeout_seconds": 75,
+    "client_timeout_seconds": 95,
+    "mail_max_bytes": 32768,
     "allow_writes": false,
     "nodemap_canvas_dir": "",
     "keys": [],

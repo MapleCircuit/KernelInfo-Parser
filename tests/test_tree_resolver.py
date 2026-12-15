@@ -197,6 +197,64 @@ class TestDefinitionRanking(unittest.TestCase):
                          ["arch/x86/kernel/setup.c", "arch/alpha/kernel/setup.c", "arch/arm/kernel/setup.c"])
         self.assertEqual(arm["file_path"], "arch/arm/kernel/setup.c")
 
+    def test_symbol_detail_fast_path_and_definition_over_prototype_ranking(self) -> None:
+        from unittest.mock import patch
+        from webapp.backend.services import symbol_service as ss
+
+        # Prototype in include/linux/sched.h (sorts earlier alphabetically, linkage=0) vs real body in kernel/sched/core.c
+        proto_row = {
+            "def_id": 1, "ast_id": 101, "name": "schedule", "type_id": 21,
+            "type_name": "C_functionprotodecl", "fid": 10, "line_s": 50, "line_e": 50, "tag_id": 1, "linkage": 0,
+        }
+        body_row = {
+            "def_id": 2, "ast_id": 102, "name": "schedule", "type_id": 20,
+            "type_name": "C_functionproto", "fid": 20, "line_s": 500, "line_e": 560, "tag_id": 2, "linkage": 0,
+        }
+        tables_queried: list[str] = []
+
+        def _fake_select(source, *args, **kwargs):
+            tbl = source[0] if isinstance(source, tuple) else source
+            tables_queried.append(tbl)
+            if tbl == "m_blob_symbol_def":
+                return [proto_row, body_row]
+            if tbl == "m_ast_attribute":
+                return []
+            raise AssertionError(f"Unexpected fallback query to {tbl}")
+
+        reader = MagicMock()
+        reader.select_rows.side_effect = _fake_select
+        ctx = MagicMock()
+        ctx.__enter__.return_value = reader
+        blob_paths = {10: ["include/linux/sched.h"], 20: ["kernel/sched/core.c"]}
+        with patch.object(ss, "get_reader", return_value=ctx), \
+             patch.object(ss.SymbolService, "_scope", return_value=(1, "v3.0", blob_paths)), \
+             patch.object(ss, "definition_arch", return_value=("x86_64", "x86", 64)):
+            detail = ss.SymbolService().get_symbol_detail("v3.0", "schedule", "x86_64")
+        self.assertEqual(detail["file_path"], "kernel/sched/core.c")
+        self.assertEqual(detail["definition"]["ast_id"], 102)
+        self.assertIn("m_blob_symbol_def", tables_queried)
+        self.assertNotIn("m_symbol_def", tables_queried)
+
+        # Fallback to m_symbol_def when m_blob_symbol_def only has a prototype
+        tables_queried.clear()
+
+        def _fallback_select(source, *args, **kwargs):
+            tbl = source[0] if isinstance(source, tuple) else source
+            tables_queried.append(tbl)
+            if tbl == "m_blob_symbol_def":
+                return [proto_row]
+            if tbl == "m_symbol_def":
+                return [proto_row, body_row]
+            return []
+
+        reader.select_rows.side_effect = _fallback_select
+        with patch.object(ss, "get_reader", return_value=ctx), \
+             patch.object(ss.SymbolService, "_scope", return_value=(1, "v3.0", blob_paths)), \
+             patch.object(ss, "definition_arch", return_value=("x86_64", "x86", 64)):
+            detail2 = ss.SymbolService().get_symbol_detail("v3.0", "schedule", "x86_64")
+        self.assertEqual(detail2["file_path"], "kernel/sched/core.c")
+        self.assertEqual(tables_queried[:2], ["m_blob_symbol_def", "m_symbol_def"])
+
 
 if __name__ == "__main__":
     unittest.main()

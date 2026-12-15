@@ -351,6 +351,18 @@ class MLServerRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(404, {"error": f"Email '{target}' not found"})
                     return
                 self._send_json(200, {"message": detail})
+            elif path == "/resolve_tid":
+                if not store:
+                    self._send_json(503, {"error": "Store not initialized"})
+                    return
+                mid = qs.get("mid", [None])[0]
+                num_str = qs.get("num", [None])[0]
+                target = num_str if num_str else mid
+                if not target:
+                    self._send_json(400, {"error": "Missing 'mid' or 'num' query parameter"})
+                    return
+                tid_val = store.resolve_tid(target)
+                self._send_json(200, {"tid": tid_val})
             elif path == "/thread":
                 if not store:
                     self._send_json(503, {"error": "Store not initialized"})
@@ -494,6 +506,26 @@ class MLServerRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(404, {"error": f"Email '{target}' not found"})
                     return
                 self._send_json(200, {"message": detail})
+            elif self.path == "/resolve_tid":
+                if not store:
+                    self._send_json(503, {"error": "Store not initialized"})
+                    return
+                target = req_data.get("mid") or req_data.get("num")
+                if not target:
+                    self._send_json(400, {"error": "Missing 'mid' or 'num' in payload"})
+                    return
+                tid_val = store.resolve_tid(target)
+                self._send_json(200, {"tid": tid_val})
+            elif self.path == "/messages":
+                if not store:
+                    self._send_json(503, {"error": "Store not initialized"})
+                    return
+                raw_targets = req_data.get("targets") if "targets" in req_data else req_data.get("mids")
+                if not isinstance(raw_targets, list) or not raw_targets:
+                    self._send_json(400, {"error": "Missing non-empty 'mids' or 'targets' list in payload"})
+                    return
+                batch = store.get_email_details_batch(raw_targets[:50])
+                self._send_json(200, {"messages": batch})
             elif self.path == "/thread":
                 if not store:
                     self._send_json(503, {"error": "Store not initialized"})

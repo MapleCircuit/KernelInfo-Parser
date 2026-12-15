@@ -527,6 +527,60 @@ def best_path(paths: list[str] | None, srcarch: ArchScope | str, bits: int | Non
     return min(paths, key=lambda p: path_rank(p, srcarch, bits)) if paths else None
 
 
+_PROTOTYPE_TYPE_NAMES: frozenset[str] = frozenset({
+    "C_functionprotodecl",
+    "C_functionprotnotbind",
+    "C_structnotbind",
+    "C_unionnotbind",
+    "C_enumnotbind",
+})
+_FORWARD_TAG_TYPE_NAMES: frozenset[str] = frozenset({
+    "C_struct",
+    "C_union",
+    "C_enum",
+})
+_HEADER_BODY_TYPE_NAMES: frozenset[str] = frozenset({
+    "C_functionproto",
+    "C_structdecl",
+    "C_uniondecl",
+    "C_enumdecl",
+})
+
+
+def is_prototype_or_decl(
+    type_name: Any,
+    linkage: Any,
+    *,
+    path: str | None = None,
+    line_s: int | None = None,
+    line_e: int | None = None,
+) -> int:
+    """Return 0 for a full definition, 1 for a single-line header decl, 2 for a prototype/forward decl."""
+    try:
+        if linkage is not None and SymbolLinkage(int(linkage)) == SymbolLinkage.PrototypeDecl:
+            return 2
+    except (TypeError, ValueError):
+        pass
+    tname = safe_decode(type_name) if isinstance(type_name, (bytes, bytearray)) else str(type_name or "")
+    if tname in _PROTOTYPE_TYPE_NAMES or tname in _FORWARD_TAG_TYPE_NAMES:
+        return 2
+    if (
+        tname in _HEADER_BODY_TYPE_NAMES
+        and path
+        and path.endswith(".h")
+        and line_s is not None
+        and line_e is not None
+        and line_e <= line_s
+    ):
+        try:
+            is_ext = linkage is None or SymbolLinkage(int(linkage)) == SymbolLinkage.ExternalDef
+        except (TypeError, ValueError):
+            is_ext = True
+        if is_ext:
+            return 1
+    return 0
+
+
 def definition_rank(path: str | None, linkage: Any, line_s: int | None, srcarch: ArchScope | str, bits: int | None) -> tuple:
     """Sort key of a symbol definition: real definitions before weak ones and prototypes, then by path."""
     try:

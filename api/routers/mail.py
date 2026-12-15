@@ -6,11 +6,17 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from api.config import (
+    DEFAULT_MAIL_MAX_BYTES,
     get_active_repo_name,
+    get_api_server_config,
     paginate_items,
     require_feature,
 )
-from webapp.backend.services.mailing_list_service import mailing_list_service
+from webapp.backend.services.mailing_list_service import (
+    mailing_list_service,
+    truncate_diff_value,
+    truncate_utf8,
+)
 from webapp.backend.services.merged_service import merged_commits
 
 router = APIRouter()
@@ -50,13 +56,51 @@ def search_mail(
     }
 
 
+def _default_mail_max_bytes() -> int:
+    try:
+        return int(get_api_server_config().get("mail_max_bytes", DEFAULT_MAIL_MAX_BYTES))
+    except Exception:  # noqa: BLE001
+        return DEFAULT_MAIL_MAX_BYTES
+
+
 @router.get("/mail/message", dependencies=[Depends(require_feature("mail"))])
 def get_mail_message(
-    mid: Annotated[str, Query(min_length=1, max_length=512)],
+    mid: Annotated[str, Query(max_length=512)] = "",
+    mids: Annotated[list[str] | None, Query()] = None,
+    nums: Annotated[list[int] | None, Query()] = None,
+    max_bytes: Annotated[int | None, Query(ge=256, le=262144)] = None,
 ) -> dict[str, Any]:
-    """Full LKML email headers, body, patch diffs, and RFC822 payload by `mid` (Message-ID or article number)."""
-    res = mailing_list_service.get_message(mid.strip())
-    return {"repo": get_active_repo_name(), **res}
+    """Full LKML email headers, body, patch diffs, and RFC822 payload by `mid`, or batched by `mids`/`nums`."""
+    batch_targets: list[str | int] = []
+    if mids:
+        batch_targets.extend(m.strip() for m in mids if str(m).strip())
+    if nums:
+        batch_targets.extend(int(n) for n in nums if int(n) > 0)
+    if batch_targets:
+        if len(batch_targets) > 50:
+            raise HTTPException(status_code=400, detail="At most 50 messages per batch lookup.")
+        res = mailing_list_service.get_messages_batch(batch_targets, max_bytes=max_bytes)
+        return {"repo": get_active_repo_name(), "mode": "batch", **res}
+
+    clean_mid = mid.strip()
+    if not clean_mid:
+        raise HTTPException(status_code=400, detail="Provide `mid`, `mids`, or `nums`.")
+    res = mailing_list_service.get_message(clean_mid)
+    out = {"repo": get_active_repo_name(), **res}
+    if max_bytes is not None and max_bytes > 0 and out.get("available"):
+        if isinstance(out.get("body"), str):
+            body_txt, body_trunc, body_len = truncate_utf8(out["body"], max_bytes)
+            out["body"] = body_txt
+            if body_trunc:
+                out["body_truncated"] = True
+                out["body_bytes"] = body_len
+        if out.get("diff") is not None:
+            diff_val, diff_trunc, diff_len = truncate_diff_value(out["diff"], max_bytes)
+            out["diff"] = diff_val
+            if diff_trunc:
+                out["diff_truncated"] = True
+                out["diff_bytes"] = diff_len
+    return out
 
 
 @router.get("/mail/thread", dependencies=[Depends(require_feature("mail"))])
@@ -65,10 +109,13 @@ def get_mail_thread(
     mid: Annotated[str, Query(max_length=512)] = "",
     include_versions: bool = False,
     versions_only: bool = False,
+    include_body: bool = False,
+    include_diff: bool = False,
+    max_bytes: Annotated[int | None, Query(ge=256, le=262144)] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict[str, Any]:
-    """Messages of an LKML thread in chronological order, with optional patch-series version list (`include_versions`)."""
+    """Messages of an LKML thread chronologically, with optional versions, bodies, and diffs."""
     clean_mid = mid.strip()
     if not tid and not clean_mid:
         raise HTTPException(status_code=400, detail="Provide `tid` or `mid`.")
@@ -79,6 +126,14 @@ def get_mail_thread(
     res = mailing_list_service.get_thread(tid, mid_hint=clean_mid)
     msgs = list(res.get("messages") or [])
     page, total, truncated = paginate_items(msgs, limit, offset)
+    if (include_body or include_diff) and page and res.get("available", True):
+        cap = max_bytes if max_bytes is not None else _default_mail_max_bytes()
+        page = mailing_list_service.enrich_thread_messages(
+            page,
+            include_body=include_body,
+            include_diff=include_diff,
+            max_bytes=cap,
+        )
     out: dict[str, Any] = {
         "repo": get_active_repo_name(),
         **res,
@@ -88,8 +143,10 @@ def get_mail_thread(
         "truncated": truncated,
         "messages": page,
     }
+    if include_body or include_diff:
+        out["max_bytes"] = max_bytes if max_bytes is not None else _default_mail_max_bytes()
     if include_versions:
-        resolved_tid = int(res.get("thread_id") or tid or 0)
+        resolved_tid = int(res.get("thread_id") or res.get("tid") or tid or 0)
         out["versions"] = mailing_list_service.get_thread_versions(resolved_tid, mid_hint=clean_mid)
     return out
 

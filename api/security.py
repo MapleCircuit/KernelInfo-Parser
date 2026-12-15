@@ -24,6 +24,7 @@ from api.config import (
     get_api_server_config,
     normalize_api_keys,
     normalize_api_scopes,
+    request_deadline_context,
 )
 
 MAX_TRACKED_IPS = 4096
@@ -637,8 +638,10 @@ class ApiAuthMiddleware:
         tok_key = _ACTIVE_API_KEY_ID.set(key_id)
         tok_iss = _ACTIVE_OAUTH_ISSUER.set(resolved_issuer if oauth_enabled else None)
         tok_mw = _ACTIVE_AUTH_MIDDLEWARE.set(self)
+        query_timeout_s = cfg.get("query_timeout_seconds", 75)
         try:
-            await self.app(scope, receive, send_with_cors)
+            with request_deadline_context(query_timeout_s):
+                await self.app(scope, receive, send_with_cors)
         finally:
             _ACTIVE_AUTH_MIDDLEWARE.reset(tok_mw)
             _ACTIVE_OAUTH_ISSUER.reset(tok_iss)

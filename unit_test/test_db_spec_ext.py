@@ -510,19 +510,37 @@ class TestErrorMapping(unittest.TestCase):
             drv._raw_query("SELECT 1")
 
     def test_maria_read_only_statement_timeout_guardrail(self) -> None:
+        from db_engine import QueryTimeoutError, is_retryable_error, statement_timeout_context
+        from db_engine.errors import translate_mysql_error
+
         drv = MariaDB.__new__(MariaDB)
         drv.read_only = True
         self.assertEqual(
             drv._apply_statement_timeout("SELECT a FROM t"),
-            "SET STATEMENT max_statement_time=20 FOR SELECT a FROM t",
+            "SET STATEMENT max_statement_time=75 FOR SELECT a FROM t",
         )
         with drv.statement_timeout(5.5):
             self.assertEqual(
                 drv._apply_statement_timeout("SELECT a FROM t"),
                 "SET STATEMENT max_statement_time=5.5 FOR SELECT a FROM t",
             )
+        with statement_timeout_context(60):
+            self.assertEqual(
+                drv._apply_statement_timeout("SELECT a FROM t"),
+                "SET STATEMENT max_statement_time=60 FOR SELECT a FROM t",
+            )
+        with mock.patch.dict(os.environ, {"DB_STATEMENT_TIMEOUT": "90"}):
+            self.assertEqual(
+                drv._apply_statement_timeout("SELECT a FROM t"),
+                "SET STATEMENT max_statement_time=90 FOR SELECT a FROM t",
+            )
         drv.read_only = False
         self.assertEqual(drv._apply_statement_timeout("SELECT a FROM t"), "SELECT a FROM t")
+        err = translate_mysql_error(
+            mysql.connector.OperationalError(msg="Query execution was interrupted (max_statement_time exceeded)", errno=1969)
+        )
+        self.assertIsInstance(err, QueryTimeoutError)
+        self.assertFalse(is_retryable_error(err))
 
 
 class TestCapabilitiesAndEngines(unittest.TestCase):

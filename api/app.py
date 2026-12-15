@@ -4,14 +4,21 @@ from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse
 
-from api.config import get_db_config, get_logging_config, refresh_default_repo_dir
+from api.config import (
+    get_api_server_config,
+    get_db_config,
+    get_logging_config,
+    refresh_default_repo_dir,
+)
 from api.mcp import router as mcp_router
 from api.routers import oauth_router, v1_router
 from api.security import ApiAuthMiddleware, ApiRequestLoggingMiddleware
 from core.logging_setup import setup_api_logging
+from db_engine.errors import QueryTimeoutError
 from webapp.backend.security.middleware import (
     RepoContextMiddleware,
     SecurityHeadersMiddleware,
@@ -97,6 +104,25 @@ def create_app() -> FastAPI:
     app.add_middleware(ApiAuthMiddleware)
     app.add_middleware(ApiRequestLoggingMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
+
+    @app.exception_handler(QueryTimeoutError)
+    async def _handle_query_timeout(_request: Request, exc: QueryTimeoutError) -> JSONResponse:
+        timeout_s = get_api_server_config().get("query_timeout_seconds", 75)
+        return JSONResponse(
+            status_code=504,
+            content={
+                "detail": {
+                    "code": "query_timeout",
+                    "status": 504,
+                    "timeout_seconds": timeout_s,
+                    "message": (
+                        f"Query exceeded the server timeout ({timeout_s}s). "
+                        "Narrow the scope (e.g., path, version, range, or limit) and retry."
+                    ),
+                    "reason": str(exc)[:240],
+                }
+            },
+        )
 
     app.include_router(oauth_router)
     app.include_router(v1_router)

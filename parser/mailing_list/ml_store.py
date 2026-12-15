@@ -818,6 +818,28 @@ class PublicInboxLocalStore:
                 self._cat_proc = None
                 return ""
 
+    def resolve_tid(self, mid_or_num: str | int) -> int:
+        """Resolve a Message-ID or article number to its thread ID via indexed SQLite lookup (no blob read)."""
+        raw_str = str(mid_or_num).strip("<> \t\r\n")
+        clean_target = urllib.parse.unquote(raw_str).strip("<> \t\r\n")
+        if not clean_target:
+            return 0
+        if isinstance(mid_or_num, int) or clean_target.isdigit():
+            rec = self.get_by_num(int(clean_target))
+        else:
+            rec = self.get_by_mid(clean_target)
+        return int(rec.tid) if rec and rec.tid else 0
+
+    def get_email_details_batch(self, targets: list[str | int], *, max_batch: int = 50) -> dict[str, dict[str, Any] | None]:
+        """Fetch multiple email details in one batched call reusing the persistent git cat-file process."""
+        out: dict[str, dict[str, Any] | None] = {}
+        for item in targets[:max_batch]:
+            key = urllib.parse.unquote(str(item)).strip("<> \t\r\n")
+            if not key or key in out:
+                continue
+            out[key] = self.get_email_detail(key)
+        return out
+
     def get_email_detail(self, mid_or_num: str | int) -> dict[str, Any] | None:
         """Fetch full email record with parsed headers, body, patch diffs, and raw payload."""
         rec: SmsgRecord | None = None

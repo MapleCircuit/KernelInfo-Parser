@@ -13,8 +13,8 @@ from api.config import (
     resolve_version,
 )
 from api.routers.common import (
-    DEFAULT_DEFINITION_ARCH,
     _MAX_SEARCH_OFFSET,
+    DEFAULT_DEFINITION_ARCH,
     _git_service,
     _validate_identifier,
     _validate_rel_path,
@@ -22,8 +22,8 @@ from api.routers.common import (
     _with_repo,
 )
 from webapp.backend.security.git import safe_rev, validate_pathspecs
-from webapp.backend.services.mailing_list_service import LORE_BASE_URL
 from webapp.backend.services.history_service import history_service
+from webapp.backend.services.mailing_list_service import LORE_BASE_URL
 
 _COMMIT_WINDOW = 500
 _HEX_QUERY = re.compile(r"[0-9a-f]{4,40}")
@@ -57,7 +57,7 @@ def query_commits(
         str,
         Query(
             pattern="^(collapse|include)$",
-            description="Text search: 'collapse' (default) folds same-subject stable backports into the mainline row (backport_count, backport_hashes); 'include' lists every copy.",
+            description="Text search: 'collapse' folds stable backports; 'include' lists all.",
         ),
     ] = "collapse",
 ) -> dict[str, Any]:
@@ -145,7 +145,7 @@ def query_commits(
                 page = commits[:limit]
                 truncated = has_more or len(commits) > limit
         total = int(res["total"]) if res.get("total") is not None else (offset + len(page) if page else 0)
-        return {
+        out: dict[str, Any] = {
             "repo": get_active_repo_name(),
             "version": res.get("version", ver),
             "total": total,
@@ -154,6 +154,11 @@ def query_commits(
             "truncated": truncated,
             "commits": page,
         }
+        if res.get("window_applied"):
+            out["window_applied"] = res["window_applied"]
+        if res.get("range"):
+            out["range"] = res["range"]
+        return out
 
     q_clean = q.strip()
     if backports == "collapse" and q_clean and not _HEX_QUERY.fullmatch(q_clean.lower()):

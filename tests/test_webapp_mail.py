@@ -703,3 +703,57 @@ class TestMergedCommits(unittest.TestCase):
         self.assertEqual(ensure_declared_indexes(db, (m_commit_email,)), ["commit_email_mid_idx"])
         name, table, cols = db.create_index.call_args[0]
         self.assertEqual((name, table, cols), ("commit_email_mid_idx", m_commit_email, (m_commit_email.message_id,)))
+
+    def test_unmerged_short_circuits_immediately(self) -> None:
+        from unittest.mock import patch
+
+        from db_engine import MockDB
+        from tests.db_fixtures import patch_reader
+        from webapp.backend.services import commit_relations
+        from webapp.backend.services import merged_service as ms
+
+        db = MockDB(use_global=False)
+        with patch_reader(db), patch.object(ms, "get_active_network_id", return_value=4), \
+                patch.object(ms, "indexes_present", return_value=True), \
+                patch.object(commit_relations, "db_commits_for_mids", return_value={"unmerged@x": []}), \
+                patch("webapp.backend.services.commit_facts.release_badges") as badges_spy, \
+                patch("webapp.backend.services.commit_facts.git_facts") as facts_spy:
+            out = ms.merged_commits(mid="unmerged@x")
+        self.assertEqual(out["commits"], [])
+        self.assertEqual(out["series"], {"total": 0, "merged": 0, "first_release": None})
+        badges_spy.assert_not_called()
+        facts_spy.assert_not_called()
+
+    def test_indexed_resolve_tid_and_batch_enrichment(self) -> None:
+        svc = MailingListService(max_email_cache=8, max_thread_cache=8, max_search_cache=8)
+        mock_client = MagicMock()
+        mock_client.resolve_tid.return_value = 9009
+        mock_client.get_thread.return_value = {
+            "tid": 9009,
+            "total": 2,
+            "messages": [
+                {"num": 1, "message_id": "p0@k.org", "subject": "[PATCH 0/1] cover"},
+                {"num": 2, "message_id": "p1@k.org", "subject": "[PATCH 1/1] change"},
+            ],
+        }
+        mock_client.get_email_details_batch.return_value = {
+            "p0@k.org": {"num": 1, "message_id": "p0@k.org", "tid": 9009, "body": "cover text", "diff": None},
+            "p1@k.org": {"num": 2, "message_id": "p1@k.org", "tid": 9009, "body": "B" * 400, "diff": "D" * 500},
+        }
+        svc._client = mock_client
+
+        # Indexed mid -> tid skips full get_email_detail blob read
+        thread = svc.get_thread(0, mid_hint="p0@k.org")
+        self.assertTrue(thread["available"])
+        self.assertEqual(thread["tid"], 9009)
+        mock_client.resolve_tid.assert_called_once_with("p0@k.org")
+        mock_client.get_email_detail.assert_not_called()
+
+        # Enrich thread messages in one batch with byte truncation cap
+        enriched = svc.enrich_thread_messages(thread["messages"], include_body=True, include_diff=True, max_bytes=256)
+        self.assertEqual(mock_client.get_email_details_batch.call_count, 1)
+        self.assertEqual(enriched[0]["body"], "cover text")
+        self.assertTrue(enriched[1].get("body_truncated"))
+        self.assertEqual(len(enriched[1]["body"].encode("utf-8")), 256)
+        self.assertTrue(enriched[1].get("diff_truncated"))
+        self.assertEqual(len(enriched[1]["diff"].encode("utf-8")), 256)

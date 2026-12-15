@@ -19,6 +19,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from core.config import remaining_request_budget
 from webapp.backend.config import RepoScopedCache, get_active_repo_name, get_repo_dir
 from webapp.backend.security.git import (
     git_pathspecs,
@@ -32,7 +33,8 @@ logger = logging.getLogger(__name__)
 MAX_LINE_CHARS = 500
 CLIP_CONTEXT = 120
 CONCURRENCY = 2
-BUSY_WAIT_S = 5.0
+BUSY_WAIT_S = 10.0
+DEFAULT_GREP_TIMEOUT_S = 60.0
 
 # Only the match colour is left on: every other slot prints as "normal" (no escape sequence)
 _COLOR_SLOTS = ("filename", "lineNumber", "column", "separator", "context", "function", "selected", "matchContext")
@@ -127,7 +129,7 @@ class GrepService:
 
     def grep(self, rev: str, pattern: str, *, mode: str = "fixed", ignore_case: bool = False, word: bool = False,
              paths: Any = (), max_matches: int = 2000, max_per_file: int = 50, max_bytes: int = 8 << 20,
-             timeout: float = 20.0, busy_wait: float = BUSY_WAIT_S) -> dict[str, Any]:
+             timeout: float = DEFAULT_GREP_TIMEOUT_S, busy_wait: float = BUSY_WAIT_S) -> dict[str, Any]:
         pattern = validate_grep_pattern(pattern)
         if mode not in ("fixed", "regex"):
             raise HTTPException(status_code=400, detail="mode must be 'fixed' or 'regex'.")
@@ -137,16 +139,18 @@ class GrepService:
             raise HTTPException(status_code=404, detail=f"Revision not found: {rev}")
         max_matches = max(1, min(int(max_matches), 300000))  # endpoints cap their own requests (Query le=20000)
         max_per_file = max(1, min(int(max_per_file), 5000))
+        eff_timeout = remaining_request_budget(float(timeout), reserve=1.0, minimum=0.5) if timeout > 0 else float(timeout)
+        eff_busy_wait = remaining_request_budget(float(busy_wait), reserve=1.0, minimum=0.1) if busy_wait > 0 else float(busy_wait)
         key = (sha, pattern, mode, bool(ignore_case), bool(word), tuple(specs), max_matches, max_per_file, max_bytes)
         hit = self._cache.get(key)
         if hit is not None:
             logger.debug("grep cache hit %s %r", sha[:12], pattern)
             return {**hit, "cached": True}
         sem = self._semaphore()
-        if not sem.acquire(timeout=busy_wait):
+        if not sem.acquire(timeout=eff_busy_wait):
             raise HTTPException(status_code=503, detail="search busy, retry")
         try:
-            result = self._run(sha, pattern, mode, ignore_case, word, specs, max_matches, max_per_file, max_bytes, timeout)
+            result = self._run(sha, pattern, mode, ignore_case, word, specs, max_matches, max_per_file, max_bytes, eff_timeout)
         finally:
             sem.release()
         if not result["timed_out"]:

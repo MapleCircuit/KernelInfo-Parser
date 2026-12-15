@@ -212,6 +212,24 @@ class TestGrepIntegration(unittest.TestCase):
             r = self.svc.grep("v1.0", "foo", paths=["drivers/x.c"], max_per_file=4)
         self.assertEqual(r["total"], 4)
 
+    def test_default_timeout_aligned_and_honors_request_deadline(self) -> None:
+        from core.config import request_deadline_context
+
+        self.assertGreaterEqual(gs.DEFAULT_GREP_TIMEOUT_S, 60.0)
+        captured: list[float] = []
+        orig_run = self.svc._run
+
+        def _spy_run(*args, **kwargs):
+            captured.append(args[-1])
+            return orig_run(*args, **kwargs)
+
+        with patch.object(self.svc, "_run", side_effect=_spy_run):
+            with request_deadline_context(12.0):
+                self.svc.grep("v1.0", "foo", paths=["drivers/"])
+        self.assertEqual(len(captured), 1)
+        self.assertLessEqual(captured[0], 11.5)
+        self.assertGreaterEqual(captured[0], 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

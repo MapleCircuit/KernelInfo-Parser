@@ -16,6 +16,7 @@ import json
 import os
 import signal
 import sys
+import threading
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -90,11 +91,20 @@ def serve(
         INVALID_REQUEST,
         MAX_BODY_BYTES,
         handle_raw,
+        progress_emitter_context,
         reset_active_mcp_toolset,
         set_active_mcp_toolset,
     )
     from api.security import reset_active_api_scopes, set_active_api_scopes
     from core.config import get_config
+
+    out_lock = threading.Lock()
+
+    def _write_frame(frame: Any) -> None:
+        encoded = encode_frame(frame)
+        with out_lock:
+            out.write(encoded)
+            out.flush()
 
     toolset_token = set_active_mcp_toolset(toolset)
     override_token = set_allow_writes_override(bool(allow_writes)) if allow_writes is not None else None
@@ -110,22 +120,22 @@ def serve(
     scope_token = set_active_api_scopes(active_scopes)
 
     try:
-        for line in lines:
-            raw = line.rstrip(b"\r\n") if isinstance(line, (bytes, bytearray)) else line.rstrip("\r\n")
-            if len(raw) > MAX_BODY_BYTES:
-                response: Any = {
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {"code": INVALID_REQUEST, "message": "Message too large."},
-                }
-            else:
-                text = raw.strip()
-                if not text:
-                    continue
-                response = handle_raw(text)
-            if response is not None:
-                out.write(encode_frame(response))
-                out.flush()
+        with progress_emitter_context(_write_frame):
+            for line in lines:
+                raw = line.rstrip(b"\r\n") if isinstance(line, (bytes, bytearray)) else line.rstrip("\r\n")
+                if len(raw) > MAX_BODY_BYTES:
+                    response: Any = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": INVALID_REQUEST, "message": "Message too large."},
+                    }
+                else:
+                    text = raw.strip()
+                    if not text:
+                        continue
+                    response = handle_raw(text)
+                if response is not None:
+                    _write_frame(response)
     finally:
         if api_sec is not None:
             api_sec["allow_writes"] = prev_cfg_allow

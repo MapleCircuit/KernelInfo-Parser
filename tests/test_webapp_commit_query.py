@@ -88,6 +88,22 @@ class TestQueryRepository(unittest.TestCase):
         self.assertEqual(self.run_query(range_="v1.0..v1.1", paths=["mm"]), ["mm: three journal"])
         self.assertEqual(self.run_query(text="a.c"), [])  # escaped: "." is not a wildcard
 
+    def test_path_default_bounded_window(self) -> None:
+        from webapp.backend.services import release_service as rs
+
+        # Relative 30-day window from v1.1 (2011-04-01) includes 2011-03-01 but excludes 2011-02-01
+        with patch.object(cq, "get_repo_dir", lambda: self.repo), patch.object(rs, "get_repo_dir", lambda: self.repo), \
+                patch("webapp.backend.services.commit_facts.commit_ids", return_value={}), \
+                patch.object(cq, "DEFAULT_PATH_WINDOW_DAYS", 40):
+            rs._TAGS_CACHE.clear()
+            bounded = cq.query_commits("v1.1", paths=["fs/ext4"])
+            self.assertEqual([c["subject"] for c in bounded["commits"]], ["ext4: two journal"])
+            self.assertIn("window_applied", bounded)
+            # Explicit since overrides default bounded window
+            unbounded = cq.query_commits("v1.1", paths=["fs/ext4"], since="2010-01-01")
+            self.assertEqual([c["subject"] for c in unbounded["commits"]], ["ext4: two journal", "ext4: one"])
+            self.assertNotIn("window_applied", unbounded)
+
     def test_token_boundary_ranking_and_files_count_fallback(self) -> None:
         from webapp.backend.services.commit_query import commit_text_match_rank
         from webapp.backend.services.git_service import GitService

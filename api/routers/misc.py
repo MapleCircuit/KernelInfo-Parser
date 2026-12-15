@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from api.config import (
+    default_man_repo_name,
     get_active_repo_name,
     paginate_items,
     require_feature,
@@ -22,6 +23,7 @@ from api.routers.common import (
     cve_service,
     man_service,
 )
+from webapp.backend.config import _ACTIVE_REPO
 from webapp.backend.security.git import safe_rev
 from webapp.backend.services import checkpatch_service
 
@@ -237,6 +239,41 @@ def lookup_man(
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict[str, Any]:
     """Linux man-pages lookup: specific page by `name`/`path`, or index/tags listing."""
+    # Auto-route omitted repo requests to the configured `man-pages` repository.
+    if _ACTIVE_REPO.get() is None:
+        man_repo = default_man_repo_name()
+        if man_repo:
+            with man_service.using_repo(man_repo):
+                return _lookup_man_impl(
+                    name=name,
+                    section=section,
+                    path=path,
+                    version=version,
+                    kernel=kernel,
+                    limit=limit,
+                    offset=offset,
+                )
+    return _lookup_man_impl(
+        name=name,
+        section=section,
+        path=path,
+        version=version,
+        kernel=kernel,
+        limit=limit,
+        offset=offset,
+    )
+
+
+def _lookup_man_impl(
+    *,
+    name: str,
+    section: str,
+    path: str,
+    version: str | None,
+    kernel: str,
+    limit: int,
+    offset: int,
+) -> dict[str, Any]:
     if path:
         clean_path = _validate_man_rel_path(path)
         ver = resolve_version(version) if version else (man_service.tags().get("tags") or [{}])[0].get("name", "")

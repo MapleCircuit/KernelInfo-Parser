@@ -6,12 +6,14 @@ hierarchies, email beautification, search querying, and graceful offline fallbac
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
 import time
 import urllib.parse
 from collections import OrderedDict
+from collections.abc import Sequence
 from typing import Any
 
 from core.config import get_mailing_list_config
@@ -32,6 +34,50 @@ MAX_VERSION_THREADS = 8
 # Threads, series and searches grow while the archive is fetched; a cached answer is reused this long.
 # Messages never change and stay cached until evicted.
 LIVE_CACHE_TTL = 60.0
+DEFAULT_MAIL_MAX_BYTES = 32768
+MAX_BATCH_MESSAGES = 50
+
+
+def truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool, int]:
+    """Truncate `text` to at most `max_bytes` UTF-8 bytes without splitting multi-byte characters."""
+    raw = text.encode("utf-8")
+    orig_len = len(raw)
+    if max_bytes <= 0 or orig_len <= max_bytes:
+        return text, False, orig_len
+    cut = raw[:max_bytes].decode("utf-8", errors="ignore")
+    return cut, True, orig_len
+
+
+def truncate_diff_value(diff_val: Any, max_bytes: int) -> tuple[Any, bool, int]:
+    """Cap a diff string or structured diff dict to at most `max_bytes` UTF-8 bytes."""
+    if diff_val is None:
+        return None, False, 0
+    if isinstance(diff_val, str):
+        return truncate_utf8(diff_val, max_bytes)
+    if isinstance(diff_val, dict):
+        encoded = json.dumps(diff_val, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+        orig_len = len(encoded)
+        if max_bytes <= 0 or orig_len <= max_bytes:
+            return diff_val, False, orig_len
+        files = diff_val.get("files")
+        if isinstance(files, list):
+            kept_files: list[Any] = []
+            used = 128
+            for f in files:
+                f_bytes = len(json.dumps(f, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"))
+                if used + f_bytes <= max_bytes:
+                    kept_files.append(f)
+                    used += f_bytes
+                else:
+                    if isinstance(f, dict) and isinstance(f.get("hunks"), list):
+                        slim_f = {k: v for k, v in f.items() if k != "hunks"}
+                        slim_f["hunks"] = []
+                        slim_f["truncated"] = True
+                        kept_files.append(slim_f)
+                    break
+            return {**diff_val, "files": kept_files, "truncated": True}, True, orig_len
+        return {"truncated": True, "diff_bytes": orig_len}, True, orig_len
+    return diff_val, False, 0
 
 
 def _lore_search_url(query: str) -> str:
@@ -124,6 +170,7 @@ class MailingListService:
         self._max_search_cache = max_search_cache
 
         self._email_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._mid_tid_cache: OrderedDict[str, int] = OrderedDict()
         # (stored at, answer): see LIVE_CACHE_TTL
         self._thread_cache: OrderedDict[int, tuple[float, dict[str, Any]]] = OrderedDict()
         self._search_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
@@ -264,6 +311,10 @@ class MailingListService:
                 self._email_cache[key] = result
                 if len(self._email_cache) > self._max_email_cache:
                     self._email_cache.popitem(last=False)
+                if result.get("tid"):
+                    self._mid_tid_cache[key] = int(result["tid"])
+                    while len(self._mid_tid_cache) > self._max_email_cache * 2:
+                        self._mid_tid_cache.popitem(last=False)
 
             return result
         except Exception as exc:  # noqa: BLE001
@@ -274,6 +325,193 @@ class MailingListService:
                 "error": str(exc),
                 "lore_url": f"{LORE_BASE_URL}{key}/",
             }
+
+    def get_messages_batch(
+        self,
+        targets: Sequence[str | int],
+        *,
+        max_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """Fetch multiple emails by Message-ID or article number in one batched lookup."""
+        clean_keys: list[str] = []
+        seen: set[str] = set()
+        for item in targets:
+            key = urllib.parse.unquote(str(item)).strip("<> ")
+            if key and key not in seen:
+                seen.add(key)
+                clean_keys.append(key)
+                if len(clean_keys) >= MAX_BATCH_MESSAGES:
+                    break
+        if not clean_keys:
+            return {
+                "available": False,
+                "error": "Provide at least one message identifier",
+                "lore_url": LORE_BASE_URL,
+                "total": 0,
+                "requested": 0,
+                "missing": [],
+                "messages": [],
+            }
+
+        cached_hits: dict[str, dict[str, Any]] = {}
+        misses: list[str] = []
+        with self._lock:
+            for key in clean_keys:
+                cached = self._email_cache.get(key)
+                if cached is not None and cached.get("available") and not cached.get("error"):
+                    self._email_cache.move_to_end(key)
+                    cached_hits[key] = cached
+                else:
+                    misses.append(key)
+
+        fetched: dict[str, dict[str, Any]] = {}
+        if misses:
+            client = self._get_client()
+            if client is None:
+                return {
+                    "available": False,
+                    "error": self._client_init_error or "Mailing list archive unavailable",
+                    "lore_url": LORE_BASE_URL,
+                    "total": 0,
+                    "requested": len(clean_keys),
+                    "missing": clean_keys,
+                    "messages": [],
+                }
+            batch_fn = getattr(client, "get_email_details_batch", None)
+            batch_res: Any = None
+            if callable(batch_fn):
+                try:
+                    batch_res = batch_fn(misses)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Batch mail fetch failed: %s", exc)
+                    return {
+                        "available": False,
+                        "error": str(exc),
+                        "lore_url": LORE_BASE_URL,
+                        "total": 0,
+                        "requested": len(clean_keys),
+                        "missing": clean_keys,
+                        "messages": [],
+                    }
+            if isinstance(batch_res, dict):
+                for key in misses:
+                    detail = batch_res.get(key)
+                    if not detail and " " in key:
+                        alt = key.replace(" ", "+")
+                        detail = batch_res.get(alt) or client.get_email_detail(alt)
+                    if isinstance(detail, dict):
+                        rec = {"available": True, "lore_url": f"{LORE_BASE_URL}{key}/", **detail}
+                        fetched[key] = rec
+            else:
+                for key in misses:
+                    rec = self.get_message(key)
+                    if rec.get("available"):
+                        fetched[key] = rec
+
+            if fetched:
+                with self._lock:
+                    for key, rec in fetched.items():
+                        self._email_cache[key] = rec
+                        if len(self._email_cache) > self._max_email_cache:
+                            self._email_cache.popitem(last=False)
+                        if rec.get("tid"):
+                            self._mid_tid_cache[key] = int(rec["tid"])
+
+        messages: list[dict[str, Any]] = []
+        missing: list[str] = []
+        for key in clean_keys:
+            rec = cached_hits.get(key) or fetched.get(key)
+            if rec is None:
+                missing.append(key)
+                continue
+            item_out = dict(rec)
+            if max_bytes is not None and max_bytes > 0:
+                if isinstance(item_out.get("body"), str):
+                    body_txt, body_trunc, body_len = truncate_utf8(item_out["body"], max_bytes)
+                    item_out["body"] = body_txt
+                    if body_trunc:
+                        item_out["body_truncated"] = True
+                        item_out["body_bytes"] = body_len
+                if item_out.get("diff") is not None:
+                    diff_val, diff_trunc, diff_len = truncate_diff_value(item_out["diff"], max_bytes)
+                    item_out["diff"] = diff_val
+                    if diff_trunc:
+                        item_out["diff_truncated"] = True
+                        item_out["diff_bytes"] = diff_len
+            messages.append(item_out)
+
+        return {
+            "available": True,
+            "lore_url": LORE_BASE_URL,
+            "requested": len(clean_keys),
+            "total": len(messages),
+            "missing": missing,
+            "messages": messages,
+        }
+
+    def enrich_thread_messages(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        include_body: bool = False,
+        include_diff: bool = False,
+        max_bytes: int = DEFAULT_MAIL_MAX_BYTES,
+    ) -> list[dict[str, Any]]:
+        """Attach batched `body` and/or `diff` fields (capped to `max_bytes` per message) to thread rows."""
+        if (not include_body and not include_diff) or not messages:
+            return messages
+        targets: list[str] = []
+        msg_keys: list[str] = []
+        for m in messages:
+            key = str(m.get("message_id") or m.get("mid") or m.get("num") or "").strip("<> ")
+            msg_keys.append(key)
+            if key:
+                targets.append(key)
+        if not targets:
+            return messages
+
+        by_key: dict[str, dict[str, Any]] = {}
+        for i in range(0, len(targets), MAX_BATCH_MESSAGES):
+            chunk = targets[i : i + MAX_BATCH_MESSAGES]
+            batch = self.get_messages_batch(chunk)
+            if not batch.get("available"):
+                continue
+            for detail in batch.get("messages") or []:
+                for k in (detail.get("message_id"), str(detail.get("num") or "")):
+                    ck = str(k or "").strip("<> ")
+                    if ck:
+                        by_key.setdefault(ck, detail)
+                for mid_alias in detail.get("mids") or ():
+                    ck = str(mid_alias or "").strip("<> ")
+                    if ck:
+                        by_key.setdefault(ck, detail)
+
+        enriched: list[dict[str, Any]] = []
+        cap = max(256, int(max_bytes or DEFAULT_MAIL_MAX_BYTES))
+        for m, key in zip(messages, msg_keys):
+            out_m = dict(m)
+            detail = by_key.get(key)
+            if detail is None and m.get("num") is not None:
+                detail = by_key.get(str(m["num"]))
+            if detail is not None:
+                if include_body:
+                    raw_body = str(detail.get("body") or "")
+                    body_txt, body_trunc, body_len = truncate_utf8(raw_body, cap)
+                    out_m["body"] = body_txt
+                    if body_trunc:
+                        out_m["body_truncated"] = True
+                        out_m["body_bytes"] = body_len
+                    for extra_k in ("commentary", "diffstat", "trailers"):
+                        if detail.get(extra_k):
+                            out_m[extra_k] = detail[extra_k]
+                if include_diff:
+                    diff_val, diff_trunc, diff_len = truncate_diff_value(detail.get("diff"), cap)
+                    out_m["diff"] = diff_val
+                    if diff_trunc:
+                        out_m["diff_truncated"] = True
+                        out_m["diff_bytes"] = diff_len
+            enriched.append(out_m)
+        return enriched
 
     def _live_get(self, cache: OrderedDict, key: Any) -> dict[str, Any] | None:
         """A cached thread/series/search answer younger than LIVE_CACHE_TTL (caller holds the lock)."""
@@ -293,9 +531,47 @@ class MailingListService:
             cache.popitem(last=False)
 
     def _resolve_tid(self, tid: int, clean_mid: str) -> tuple[int, str]:
-        """Resolve a thread ID from an explicit tid or, failing that, a Message-ID hint."""
+        """Resolve a thread ID from an explicit tid or an indexed `mid -> tid` lookup (without reading blobs)."""
         if tid > 0 or not clean_mid:
             return tid, clean_mid
+
+        with self._lock:
+            cached_tid = self._mid_tid_cache.get(clean_mid)
+            if cached_tid:
+                self._mid_tid_cache.move_to_end(clean_mid)
+                return cached_tid, clean_mid
+            cached_msg = self._email_cache.get(clean_mid)
+            if cached_msg and cached_msg.get("available") and cached_msg.get("tid"):
+                found_tid = int(cached_msg["tid"])
+                self._mid_tid_cache[clean_mid] = found_tid
+                return found_tid, clean_mid
+
+        client = self._get_client()
+        if client is not None:
+            resolve_fn = getattr(client, "resolve_tid", None)
+            if callable(resolve_fn):
+                try:
+                    resolved = resolve_fn(clean_mid)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Indexed resolve_tid failed for %s: %s", clean_mid, exc)
+                    resolved = None
+                if isinstance(resolved, int) and not isinstance(resolved, bool):
+                    if resolved <= 0 and " " in clean_mid:
+                        alt_mid = clean_mid.replace(" ", "+")
+                        try:
+                            alt_resolved = resolve_fn(alt_mid)
+                        except Exception:  # noqa: BLE001
+                            alt_resolved = 0
+                        if isinstance(alt_resolved, int) and not isinstance(alt_resolved, bool) and alt_resolved > 0:
+                            clean_mid = alt_mid
+                            resolved = alt_resolved
+                    if resolved > 0:
+                        with self._lock:
+                            self._mid_tid_cache[clean_mid] = resolved
+                            while len(self._mid_tid_cache) > self._max_email_cache * 2:
+                                self._mid_tid_cache.popitem(last=False)
+                        return resolved, clean_mid
+                    return 0, clean_mid
 
         msg = self.get_message(clean_mid)
         if (not msg.get("available") or not msg.get("tid")) and " " in clean_mid:

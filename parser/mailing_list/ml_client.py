@@ -613,6 +613,77 @@ class MailingListClient:
 
         return results
 
+    def _interactive_timeout(self) -> float:
+        """Timeout for interactive single/batch mail queries aligned with the 60-90s server ceiling."""
+        from core.config import remaining_request_budget
+
+        base = min(float(self.request_timeout), 75.0)
+        return remaining_request_budget(base, reserve=1.0, minimum=1.0)
+
+    def resolve_tid(self, mid_or_num: str | int) -> int:
+        """Resolve Message-ID or article number to its thread ID via indexed lookup (no blob read)."""
+        if self._in_process_resolver is not None:
+            return self._in_process_resolver.store.resolve_tid(mid_or_num)
+
+        url = f"http://127.0.0.1:{self._effective_port}/resolve_tid"
+        payload = json.dumps({"mid": str(mid_or_num)}).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._interactive_timeout()) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    return int(data.get("tid") or 0)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                # Backward compatibility with an older daemon that lacks /resolve_tid
+                detail = self.get_email_detail(mid_or_num)
+                return int(detail.get("tid") or 0) if isinstance(detail, dict) else 0
+            logger.warning("Mailing list server error resolving tid for %s: %s", mid_or_num, exc)
+            raise ConnectionError(f"Mailing list daemon returned {exc.code}: {exc.reason}") from exc
+        except Exception as exc:
+            logger.error("Failed to resolve tid for %s from daemon: %s", mid_or_num, exc)
+            raise ConnectionError(f"Failed to query mailing list daemon at {url}: {exc}") from exc
+        return 0
+
+    def get_email_details_batch(self, targets: list[str | int]) -> dict[str, dict[str, Any] | None]:
+        """Fetch multiple email details in one batched request."""
+        cleaned = [str(t) for t in targets[:50] if str(t).strip()]
+        if not cleaned:
+            return {}
+        if self._in_process_resolver is not None:
+            return self._in_process_resolver.store.get_email_details_batch(cleaned)
+
+        url = f"http://127.0.0.1:{self._effective_port}/messages"
+        payload = json.dumps({"targets": cleaned}).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._interactive_timeout()) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    msgs = data.get("messages")
+                    if isinstance(msgs, dict):
+                        return msgs
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                # Older daemon fallback
+                return {t: self.get_email_detail(t) for t in cleaned}
+            logger.warning("Mailing list server batch error: %s", exc)
+            raise ConnectionError(f"Mailing list daemon returned {exc.code}: {exc.reason}") from exc
+        except Exception as exc:
+            logger.error("Failed to fetch email batch from daemon: %s", exc)
+            raise ConnectionError(f"Failed to query mailing list daemon at {url}: {exc}") from exc
+        return {}
+
     def get_email_detail(self, mid_or_num: str | int) -> dict[str, Any] | None:
         """Fetch full email detail by message ID or article number."""
         if self._in_process_resolver is not None:
@@ -627,7 +698,7 @@ class MailingListClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=30.0) as resp:
+            with urllib.request.urlopen(req, timeout=self._interactive_timeout()) as resp:
                 if resp.status == 200:
                     data = json.loads(resp.read().decode("utf-8"))
                     return data.get("message")
@@ -660,7 +731,7 @@ class MailingListClient:
             url += f"&offset={offset}"
         req = urllib.request.Request(url, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=30.0) as resp:
+            with urllib.request.urlopen(req, timeout=self._interactive_timeout()) as resp:
                 if resp.status == 200:
                     return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
@@ -705,7 +776,7 @@ class MailingListClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=30.0) as resp:
+            with urllib.request.urlopen(req, timeout=self._interactive_timeout()) as resp:
                 if resp.status == 200:
                     return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:

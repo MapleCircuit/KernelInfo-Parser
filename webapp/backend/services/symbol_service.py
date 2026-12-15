@@ -6,6 +6,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from core.globalstuff import ASTT
+from db_engine.errors import MissingTableError
 from db_engine.spec import Agg, Join, ge, le, like
 from webapp.backend.database.helpers import (
     get_version_info,
@@ -26,6 +27,7 @@ from webapp.backend.services.tree_resolver import (
     definition_arch,
     definition_rank,
     git_tree_resolver,
+    is_prototype_or_decl,
     path_rank,
 )
 
@@ -221,8 +223,27 @@ class SymbolService:
                 r["fname"] = hit
 
         def key(r: dict[str, Any]) -> tuple:
-            proto, group, bits_penalty, link_rank, path, line = definition_rank(r["fname"], r.get("linkage"), r["line_s"], scope, bits)
-            return (proto, 1 if link_rank == 1 else 0, 0 if r["visible"] else 1, group, bits_penalty, link_rank, path, line)
+            proto_tier = is_prototype_or_decl(
+                r.get("type_name"),
+                r.get("linkage"),
+                path=r.get("fname"),
+                line_s=r.get("line_s"),
+                line_e=r.get("line_e"),
+            )
+            dr = definition_rank(r["fname"], r.get("linkage"), r["line_s"], scope, bits)
+            if isinstance(dr, tuple) and len(dr) >= 6:
+                proto, group, bits_penalty, link_rank, path, line = dr
+                return (
+                    max(proto_tier, 2 if proto else 0),
+                    1 if link_rank == 1 else 0,
+                    0 if r["visible"] else 1,
+                    group,
+                    bits_penalty,
+                    link_rank,
+                    path,
+                    line,
+                )
+            return (proto_tier, 0 if r["visible"] else 1, dr)
 
         rows.sort(key=key)
 
@@ -264,29 +285,188 @@ class SymbolService:
             "arch": arch_id,
         }
 
-    def _ranked_definitions(self, reader: Any, name: str, vname: str, blob_paths: dict[int, list[str]],
-                            arch_id: str, srcarch: Any, bits: int | None, from_file: str | None,
-                            kind: str | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """(in-tree definitions of `name` in rank order, every indexed definition row). With `kind="type"` the
-        struct / union / enum / typedef definitions come first, the order among them and among the others kept."""
-        def_rows = reader.select_rows(
-            ("m_symbol_def", "s"),
-            {"def_id": "s.def_id", "ast_id": "s.ast_id", "name": "s.name", "type_id": "s.type_id",
-             "type_name": "t.name", "fid": "s.blob_id", "line_s": "s.line_s", "line_e": "s.line_e",
-             "tag_id": "s.tag_id", "linkage": "s.linkage"},
-            {"s.name": name},
-            joins=[Join(("m_type_descriptor", "t"), {"t.type_id": "s.type_id"})],
-            order_by=["s.def_id"],
-        )
+    @staticmethod
+    def _rank_in_tree_rows(
+        def_rows: list[dict[str, Any]],
+        blob_paths: dict[int, list[str]],
+        srcarch: Any,
+        bits: int | None,
+        kind: str | None,
+    ) -> list[dict[str, Any]]:
         in_tree = [r for r in def_rows if r["fid"] in blob_paths]
         for r in in_tree:
             r["fname"] = best_path(blob_paths[r["fid"]], srcarch, bits)
-        in_tree.sort(key=lambda r: definition_rank(r["fname"], r.get("linkage"), r["line_s"], srcarch, bits))
-        if from_file and in_tree:
-            self._prefer_reachable(in_tree, blob_paths, vname, arch_id, from_file, srcarch, bits)
+        in_tree.sort(
+            key=lambda r: (
+                is_prototype_or_decl(
+                    r.get("type_name"),
+                    r.get("linkage"),
+                    path=r.get("fname"),
+                    line_s=r.get("line_s"),
+                    line_e=r.get("line_e"),
+                ),
+                definition_rank(r["fname"], r.get("linkage"), r["line_s"], srcarch, bits),
+            )
+        )
         if kind == "type":
             in_tree.sort(key=lambda r: 0 if safe_decode(r["type_name"]) in _TYPE_DEF_NAMES else 1)
+        return in_tree
+
+    def _ranked_definitions(self, reader: Any, name: str, vname: str, blob_paths: dict[int, list[str]],
+                            arch_id: str, srcarch: Any, bits: int | None, from_file: str | None,
+                            kind: str | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """(in-tree definitions of `name` in rank order, every indexed definition row).
+
+        When `from_file` is omitted, probes `m_blob_symbol_def` first (indexed on `name`, ~4M rows)
+        before falling back to the `m_symbol_def` view (which also scans `m_blob_symbol`, ~930M rows).
+        Full definitions always rank above forward prototypes/declarations; with `kind="type"`,
+        struct / union / enum / typedef definitions come first.
+        """
+        cols = {
+            "def_id": "s.def_id", "ast_id": "s.ast_id", "name": "s.name", "type_id": "s.type_id",
+            "type_name": "t.name", "fid": "s.blob_id", "line_s": "s.line_s", "line_e": "s.line_e",
+            "tag_id": "s.tag_id", "linkage": "s.linkage",
+        }
+        joins = [Join(("m_type_descriptor", "t"), {"t.type_id": "s.type_id"})]
+
+        if not from_file:
+            fast_rows: list[dict[str, Any]] | None = None
+            try:
+                fast_rows = reader.select_rows(
+                    ("m_blob_symbol_def", "s"),
+                    cols,
+                    {"s.name": name},
+                    joins=joins,
+                    order_by=["s.def_id"],
+                )
+            except MissingTableError:
+                fast_rows = None
+            if fast_rows:
+                fast_in_tree = self._rank_in_tree_rows(fast_rows, blob_paths, srcarch, bits, kind)
+                has_full_def = any(
+                    is_prototype_or_decl(
+                        r.get("type_name"),
+                        r.get("linkage"),
+                        path=r.get("fname"),
+                        line_s=r.get("line_s"),
+                        line_e=r.get("line_e"),
+                    ) == 0
+                    and (kind != "type" or safe_decode(r["type_name"]) in _TYPE_DEF_NAMES)
+                    for r in fast_in_tree
+                )
+                if has_full_def:
+                    return fast_in_tree, fast_rows
+
+        def_rows = reader.select_rows(
+            ("m_symbol_def", "s"),
+            cols,
+            {"s.name": name},
+            joins=joins,
+            order_by=["s.def_id"],
+        )
+        in_tree = self._rank_in_tree_rows(def_rows, blob_paths, srcarch, bits, kind)
+        if from_file and in_tree:
+            self._prefer_reachable(in_tree, blob_paths, vname, arch_id, from_file, srcarch, bits)
+            if kind == "type":
+                in_tree.sort(key=lambda r: 0 if safe_decode(r["type_name"]) in _TYPE_DEF_NAMES else 1)
         return in_tree, def_rows
+
+    def get_definition_by_ast_id(
+        self, version_name: str, ast_id: int, arch: str = DEFAULT_DEFINITION_ARCH
+    ) -> dict[str, Any]:
+        """Resolve source file, line span, and symbol metadata for one `ast_id` (fast `m_blob_symbol_def` path first)."""
+        cols = {
+            "def_id": "s.def_id", "ast_id": "s.ast_id", "name": "s.name", "type_id": "s.type_id",
+            "type_name": "t.name", "fid": "s.blob_id", "line_s": "s.line_s", "line_e": "s.line_e",
+            "tag_id": "s.tag_id", "linkage": "s.linkage",
+        }
+        joins = [Join(("m_type_descriptor", "t"), {"t.type_id": "s.type_id"})]
+        with get_reader() as reader:
+            _, vname, blob_paths = self._scope(reader, version_name)
+            arch_id, srcarch, bits = definition_arch(vname, arch)
+            rows: list[dict[str, Any]] = []
+            for source in ("m_blob_symbol_def", "m_symbol_def"):
+                try:
+                    rows = reader.select_rows(
+                        (source, "s"),
+                        cols,
+                        {"s.ast_id": ast_id},
+                        joins=joins,
+                        order_by=["s.def_id"],
+                        limit=50,
+                    )
+                except MissingTableError:
+                    rows = []
+                if rows:
+                    in_tree = self._rank_in_tree_rows(rows, blob_paths, srcarch, bits, None)
+                    if in_tree:
+                        s_row = in_tree[0]
+                        return {
+                            "version": vname,
+                            "ast_id": int(s_row["ast_id"]),
+                            "name": safe_decode(s_row["name"]),
+                            "symbol_name": safe_decode(s_row["name"]),
+                            "type_name": format_symbol_type(safe_decode(s_row["type_name"])),
+                            "file_path": safe_decode(s_row["fname"]),
+                            "line": s_row["line_s"],
+                            "line_s": s_row["line_s"],
+                            "line_e": s_row["line_e"],
+                            "definition": {
+                                "def_id": s_row["def_id"],
+                                "ast_id": s_row["ast_id"],
+                                "tag_id": s_row["tag_id"],
+                                "type_id": s_row["type_id"],
+                                "type_name": format_symbol_type(safe_decode(s_row["type_name"])),
+                                "fid": s_row["fid"],
+                                "file": safe_decode(s_row["fname"]),
+                                "line_s": s_row["line_s"],
+                                "line_e": s_row["line_e"],
+                            },
+                            "arch": arch_id,
+                        }
+            # Fallback to tag placement (m_tag + m_bridge_tag + m_ast)
+            tag_rows = reader.select_rows(
+                ("m_tag", "tg"),
+                {"tag_id": "tg.tag_id", "ast_id": "tg.ast_id", "fid": "bt.blob_id",
+                 "line_s": "bt.line_s", "line_e": "bt.line_e", "name": "a.name", "type_name": "td.name",
+                 "type_id": "a.type_id"},
+                {"tg.ast_id": ast_id},
+                joins=[
+                    Join(("m_bridge_tag", "bt"), {"bt.tag_id": "tg.tag_id"}),
+                    Join(("m_ast", "a"), {"a.ast_id": "tg.ast_id"}),
+                    Join(("m_type_descriptor", "td"), {"td.type_id": "a.type_id"}, kind="left"),
+                ],
+                limit=50,
+            )
+            in_tree_tags = [r for r in tag_rows if r["fid"] in blob_paths]
+            if in_tree_tags:
+                r = in_tree_tags[0]
+                fpath = best_path(blob_paths[r["fid"]], srcarch, bits)
+                sym_name = safe_decode(r.get("name"))
+                tname = format_symbol_type(safe_decode(r.get("type_name") or ""))
+                return {
+                    "version": vname,
+                    "ast_id": ast_id,
+                    "name": sym_name,
+                    "symbol_name": sym_name,
+                    "type_name": tname,
+                    "file_path": safe_decode(fpath),
+                    "line": r["line_s"],
+                    "line_s": r["line_s"],
+                    "line_e": r["line_e"],
+                    "definition": {
+                        "ast_id": ast_id,
+                        "tag_id": r["tag_id"],
+                        "type_id": r.get("type_id"),
+                        "type_name": tname,
+                        "fid": r["fid"],
+                        "file": safe_decode(fpath),
+                        "line_s": r["line_s"],
+                        "line_e": r["line_e"],
+                    },
+                    "arch": arch_id,
+                }
+            raise HTTPException(status_code=404, detail=f"AST node {ast_id} not found in version '{version_name}'.")
 
     def ranked_definitions(self, version_name: str, name: str, arch: str = DEFAULT_DEFINITION_ARCH,
                            from_file: str | None = None, kind: str | None = None) -> list[dict[str, Any]]:

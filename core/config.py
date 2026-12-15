@@ -16,7 +16,9 @@ import os
 import re
 import stat
 import subprocess
+import time
 from collections.abc import Iterable, Iterator, Mapping
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -113,6 +115,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "write_timeout": 300,
         # Read timeout of long statements (DDL, set-based INSERT ... SELECT / DELETE ... JOIN); 0 waits without bound
         "long_read_timeout": 7200,
+        # Read-only SELECT statement execution ceiling (seconds; MariaDB max_statement_time; 0 disables)
+        "statement_timeout": 75,
         "engine": "mariadb",
         "unix_socket": "auto",
         "ssl_disabled": False,
@@ -176,6 +180,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "port": 8001,
         "reload": False,
         "default_version": "v3.0",
+        "query_timeout_seconds": 75,
+        "client_timeout_seconds": 95,
+        "mail_max_bytes": 32768,
         "allow_writes": False,
         "nodemap_canvas_dir": "",
         "keys": [],
@@ -463,8 +470,14 @@ def _deep_merge(target: dict[str, Any], source: dict[str, Any]) -> dict[str, Any
     return target
 
 
-# `database` keys of the MariaDB client socket timeouts and their defaults (seconds), exported as DB_<KEY>
-DB_SOCKET_TIMEOUT_DEFAULTS = {"connect_timeout": 20, "read_timeout": 600, "write_timeout": 300, "long_read_timeout": 7200}
+# `database` keys of the MariaDB client socket and statement timeouts and their defaults (seconds), exported as DB_<KEY>
+DB_SOCKET_TIMEOUT_DEFAULTS = {
+    "connect_timeout": 20,
+    "read_timeout": 600,
+    "write_timeout": 300,
+    "long_read_timeout": 7200,
+    "statement_timeout": 75,
+}
 
 
 def _coerce_int(val: Any, default: int) -> int:
@@ -763,6 +776,44 @@ def load_config(config_path: str | Path | None = None) -> dict[str, dict[str, An
         api_sec["allow_writes"] = _coerce_bool(env_allow_writes, api_sec.get("allow_writes", False))
     else:
         api_sec["allow_writes"] = _coerce_bool(api_sec.get("allow_writes"), False)
+
+    env_qtimeout = _get_user_env("API_QUERY_TIMEOUT_SECONDS") or _get_user_env("KIP_API_QUERY_TIMEOUT_SECONDS")
+    q_timeout = max(
+        1,
+        min(
+            600,
+            _coerce_int(
+                env_qtimeout if env_qtimeout is not None else api_sec.get("query_timeout_seconds"),
+                DEFAULT_CONFIG["api"]["query_timeout_seconds"],
+            ),
+        ),
+    )
+    api_sec["query_timeout_seconds"] = q_timeout
+
+    env_ctimeout = _get_user_env("API_CLIENT_TIMEOUT_SECONDS") or _get_user_env("KIP_API_CLIENT_TIMEOUT_SECONDS")
+    c_timeout = max(
+        q_timeout,
+        min(
+            900,
+            _coerce_int(
+                env_ctimeout if env_ctimeout is not None else api_sec.get("client_timeout_seconds"),
+                max(DEFAULT_CONFIG["api"]["client_timeout_seconds"], q_timeout + 15),
+            ),
+        ),
+    )
+    api_sec["client_timeout_seconds"] = c_timeout
+
+    env_mail_bytes = _get_user_env("API_MAIL_MAX_BYTES") or _get_user_env("KIP_API_MAIL_MAX_BYTES")
+    api_sec["mail_max_bytes"] = max(
+        256,
+        min(
+            262144,
+            _coerce_int(
+                env_mail_bytes if env_mail_bytes is not None else api_sec.get("mail_max_bytes"),
+                DEFAULT_CONFIG["api"]["mail_max_bytes"],
+            ),
+        ),
+    )
 
     env_canvas_dir = (
         _get_user_env("API_NODEMAP_CANVAS_DIR")
@@ -2665,3 +2716,40 @@ def reset_config() -> None:
         if os.environ.get(k) == _EXPORTED_ENV_VARS[k]:
             os.environ.pop(k, None)
     _EXPORTED_ENV_VARS.clear()
+
+
+_ACTIVE_REQUEST_DEADLINE: ContextVar[float | None] = ContextVar("kip_request_deadline", default=None)
+
+
+def get_request_deadline() -> float | None:
+    """Return the active monotonic request deadline (seconds), or None when unbounded."""
+    return _ACTIVE_REQUEST_DEADLINE.get()
+
+
+def remaining_request_budget(default: float, *, reserve: float = 0.0, minimum: float = 0.1) -> float:
+    """Return `default` clamped to the remaining active request deadline (minus optional `reserve`)."""
+    deadline = _ACTIVE_REQUEST_DEADLINE.get()
+    if deadline is None:
+        return default
+    remaining = deadline - time.monotonic() - reserve
+    return max(minimum, min(default, remaining))
+
+
+@contextlib.contextmanager
+def request_deadline_context(timeout_seconds: float | None) -> Iterator[None]:
+    """Bind both a monotonic request deadline and the read-only DB `statement_timeout_context`."""
+    if timeout_seconds is None or timeout_seconds <= 0:
+        yield
+        return
+    from db_engine.base import statement_timeout_context
+
+    new_deadline = time.monotonic() + float(timeout_seconds)
+    prev = _ACTIVE_REQUEST_DEADLINE.get()
+    effective = min(prev, new_deadline) if prev is not None else new_deadline
+    effective_budget = max(0.5, effective - time.monotonic())
+    tok = _ACTIVE_REQUEST_DEADLINE.set(effective)
+    try:
+        with statement_timeout_context(effective_budget):
+            yield
+    finally:
+        _ACTIVE_REQUEST_DEADLINE.reset(tok)

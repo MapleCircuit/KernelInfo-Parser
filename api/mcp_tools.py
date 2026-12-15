@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from fastapi import HTTPException
 from fastapi.responses import Response
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from api.config import get_active_repo_name, require_feature, resolve_version
 from api.nodemap_drafts import NodemapDraft, nodemap_draft_store
@@ -47,6 +47,8 @@ CONSOLIDATED_SUBSUMED_ROUTES: frozenset[str] = frozenset(
         "get_branch_tags",
         "list_versions",
         "get_repo_status",
+        "get_file_slice",
+        "get_nodemap_source",
         "get_symbol_definition",
         "get_symbol_hover",
         "get_symbol_scope",
@@ -160,9 +162,9 @@ def _load_draft_for_active_repo(draft_id: str) -> NodemapDraft:
 class CapabilitiesArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    include_endpoints: bool = Field(default=False, description="Include full REST endpoint catalog.")
-    include_status: bool = Field(default=False, description="Include active repo ingestion status.")
-    verbose: bool = Field(default=False, description="Include full REST catalog and uncompacted metadata.")
+    include_endpoints: bool = Field(default=False, description="Include REST endpoint catalog.")
+    include_status: bool = Field(default=False, description="Include repo ingest status.")
+    verbose: bool = Field(default=False, description="Include full catalog/metadata.")
 
 
 def _handle_get_capabilities(
@@ -182,14 +184,14 @@ class ListRefsArgs(BaseModel):
 
     kind: Literal["versions", "branches", "branch_tags", "repos", "status"] = Field(
         default="versions",
-        description="Catalog to inspect: versions (tags/indexed), branches, branch_tags, repos, or status.",
+        description="Ref catalog.",
     )
-    q: str = Field(default="", max_length=128, description="Substring filter for versions.")
-    include_rc: bool = Field(default=True, description="Include -rc tags (versions).")
-    indexed_only: bool = Field(default=False, description="Only indexed revisions (versions).")
-    order: Literal["desc", "asc"] = Field(default="desc", description="Sort order for versions.")
-    branch: str | None = Field(default=None, min_length=1, max_length=256, description="Branch name (branch_tags).")
-    source: str | None = Field(default=None, min_length=1, max_length=256, description="Branch source, e.g. history/stable (branch_tags).")
+    q: str = Field(default="", max_length=128, description="Version substring filter.")
+    include_rc: bool = Field(default=True, description="Include -rc tags.")
+    indexed_only: bool = Field(default=False, description="Indexed revisions only.")
+    order: Literal["desc", "asc"] = Field(default="desc")
+    branch: str | None = Field(default=None, min_length=1, max_length=256, description="Branch (branch_tags).")
+    source: str | None = Field(default=None, min_length=1, max_length=256, description="Source, e.g. history/stable.")
     limit: int = Field(default=50, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
@@ -224,30 +226,88 @@ def _handle_list_refs(
     )
 
 
+# ------------------------------------------------------------------ 1b. File slice (consolidated with nodemap/source)
+
+
+class FileSliceArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str | None = Field(default=None, min_length=1, max_length=512, description="Repository-relative path.")
+    symbol: str | None = Field(default=None, min_length=1, max_length=256, description="Symbol span to slice.")
+    kind: Literal["struct", "union", "function", "macro", "enum"] | None = Field(default=None, description="Symbol kind.")
+    version: str | None = Field(default=None, max_length=256)
+    start_line: int | None = Field(default=None, ge=1)
+    end_line: int | None = Field(default=None, ge=1)
+    context: int = Field(default=0, ge=0, le=200, description="Extra lines around symbol.")
+    limit: int = Field(default=100, ge=1, le=500)
+
+    @model_validator(mode="after")
+    def _require_path_or_symbol(self) -> FileSliceArgs:
+        if not self.path and not self.symbol:
+            raise ValueError("Provide `path` or `symbol`.")
+        return self
+
+
+def _handle_get_file_slice(
+    *,
+    path: str | None = None,
+    symbol: str | None = None,
+    kind: str | None = None,
+    version: str | None = None,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    context: int = 0,
+    limit: int = 100,
+) -> dict[str, Any]:
+    if symbol:
+        res = v1_module.get_nodemap_source(
+            path=path,
+            symbol=symbol,
+            version=version,
+            start=start_line,
+            end=end_line,
+            kind=kind,
+            context=context,
+        )
+        out = dict(res)
+        if "content" not in out and isinstance(out.get("lines"), list):
+            out["content"] = "\n".join(out["lines"])
+        return out
+    if not path:
+        raise HTTPException(status_code=400, detail="Provide `path` or `symbol`.")
+    return v1_module.get_file_slice(
+        path=path,
+        version=version,
+        start_line=start_line or 1,
+        end_line=end_line,
+        limit=limit,
+    )
+
+
 # ------------------------------------------------------------------ 2. Symbols
 
 
 class SymbolDefinitionArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str | None = Field(default=None, min_length=1, max_length=256, description="Symbol name (optional when ast_id or include=['scope'] is used).")
+    name: str | None = Field(default=None, min_length=1, max_length=256, description="Symbol name (optional with ast_id or scope).")
     version: str | None = Field(default=None, max_length=256)
     arch: str = Field(default=DEFAULT_DEFINITION_ARCH, max_length=64)
-    from_file: str | None = Field(default=None, max_length=512, description="Source file for ranking or local scope.")
-    line: int | None = Field(default=None, ge=1, description="1-based line in from_file for local scope.")
-    col: int | None = Field(default=None, ge=0, description="0-based column in from_file for local scope.")
+    from_file: str | None = Field(default=None, max_length=512, description="Caller file for ranking/scope.")
+    line: int | None = Field(default=None, ge=1, description="1-based line in from_file.")
+    col: int | None = Field(default=None, ge=0, description="0-based column in from_file.")
     kind: Literal["type"] | None = Field(default=None, description="Restrict to type definitions.")
-    ast_id: int | None = Field(default=None, ge=1, description="AST container ID for direct subtree lookup.")
-    depth: int = Field(default=3, ge=0, le=12, description="Max AST recursion depth.")
+    ast_id: int | None = Field(default=None, ge=1, description="AST ID lookup (source context if context_lines set, else AST subtree).")
+    depth: int = Field(default=3, ge=0, le=12, description="Max AST depth.")
     include: list[Literal["hover", "scope", "ast"]] | None = Field(
         default=None,
-        description="Extra sections to bundle: hover (signature/doc), scope (local binding at from_file:line), ast (container subtree).",
+        description="Extra sections: hover, scope, ast.",
     )
     context_lines: int | None = Field(
         default=None,
         ge=0,
         le=100,
-        description="Include +/- N source lines around the primary definition.",
+        description="Include +/- N source lines around definition.",
     )
 
 
@@ -287,6 +347,43 @@ def _handle_get_symbol_definition(
     inc = set(include or ())
     if not name:
         if ast_id is not None:
+            if context_lines is not None or ("ast" not in inc and inc):
+                from api.config import get_active_repo_name, resolve_version
+
+                ver = resolve_version(version)
+                out = {
+                    "repo": get_active_repo_name(),
+                    **v1_module._symbol_service.get_definition_by_ast_id(ver, ast_id, arch=arch),
+                }
+                def_path, line_s, line_e, _ = _primary_def_location(out)
+                if "hover" in inc and out.get("name"):
+                    hov = v1_module.get_symbol_hover(
+                        name=out["name"],
+                        version=version,
+                        arch=arch,
+                        from_file=from_file,
+                        line=line,
+                        col=col,
+                    )
+                    out["hover"] = _unwrap_sub_response(hov)
+                if "ast" in inc:
+                    out["ast"] = _unwrap_sub_response(v1_module.get_symbol_ast(ast_id=ast_id, depth=depth))
+                if context_lines is not None and def_path and line_s is not None:
+                    end_l = (line_e if line_e is not None and line_e >= line_s else line_s) + context_lines
+                    start_l = max(1, line_s - context_lines)
+                    span_limit = min(500, end_l - start_l + 1)
+                    try:
+                        ctx = v1_module.get_file_slice(
+                            path=def_path,
+                            version=version,
+                            start_line=start_l,
+                            end_line=end_l,
+                            limit=span_limit,
+                        )
+                        out["source_context"] = _unwrap_sub_response(ctx)
+                    except HTTPException:
+                        pass
+                return out
             return v1_module.get_symbol_ast(ast_id=ast_id, depth=depth)
         if "scope" in inc and from_file and line is not None:
             return v1_module.get_symbol_scope(
@@ -336,11 +433,19 @@ def _handle_get_symbol_definition(
         )
         out["scope"] = _unwrap_sub_response(sc)
     def_path, line_s, line_e, def_ast_id = _primary_def_location(out)
+    if ast_id is not None and isinstance(out.get("definitions"), list):
+        for cand in out["definitions"]:
+            if isinstance(cand, dict) and cand.get("ast_id") == ast_id and cand.get("file") and cand.get("line_s"):
+                def_path = str(cand["file"])
+                line_s = int(cand["line_s"])
+                line_e = int(cand.get("line_e") or line_s)
+                def_ast_id = ast_id
+                break
     if "ast" in inc:
         target_aid = ast_id or def_ast_id
         if target_aid is not None:
             out["ast"] = _unwrap_sub_response(v1_module.get_symbol_ast(ast_id=target_aid, depth=depth))
-    if context_lines is not None and context_lines > 0 and def_path and line_s is not None:
+    if context_lines is not None and context_lines >= 0 and def_path and line_s is not None:
         end_l = (line_e if line_e is not None and line_e >= line_s else line_s) + context_lines
         start_l = max(1, line_s - context_lines)
         span_limit = min(500, end_l - start_l + 1)
@@ -364,16 +469,16 @@ def _handle_get_symbol_definition(
 class InspectStructArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(..., min_length=1, max_length=256, description="Struct or union name.")
+    name: str = Field(..., min_length=1, max_length=256, description="Struct/union name.")
     mode: Literal["layout", "compare", "history"] = Field(
         default="layout",
-        description="layout (memory offsets/holes), compare (version_a vs version_b), or history (across releases).",
+        description="layout, compare (version_a/version_b), or history.",
     )
     version: str | None = Field(default=None, max_length=256)
-    version_a: str | None = Field(default=None, max_length=256, description="Base revision (compare).")
-    version_b: str | None = Field(default=None, max_length=256, description="Target revision (compare).")
-    include_rc: bool = Field(default=False, description="Include -rc releases (history).")
-    verbose: bool = Field(default=False, description="Include default/zero member fields (layout).")
+    version_a: str | None = Field(default=None, max_length=256, description="Base rev (compare).")
+    version_b: str | None = Field(default=None, max_length=256, description="Target rev (compare).")
+    include_rc: bool = Field(default=False, description="Include -rc (history).")
+    verbose: bool = Field(default=False, description="Keep zero/default member fields.")
 
 
 def _handle_inspect_struct(
@@ -400,13 +505,13 @@ def _handle_inspect_struct(
 class CallgraphArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    function: str = Field(..., min_length=1, max_length=256, description="Function name (or starting caller when `to` is set).")
-    to: str | None = Field(default=None, min_length=1, max_length=256, description="Target callee function to find shortest call chains.")
+    function: str = Field(..., min_length=1, max_length=256, description="Function (or start caller with `to`).")
+    to: str | None = Field(default=None, min_length=1, max_length=256, description="Target callee for callpath.")
     version: str | None = Field(default=None, max_length=256)
-    max_depth: int = Field(default=6, ge=1, le=10, description="Max call-chain depth (with `to`).")
-    k: int = Field(default=5, ge=1, le=20, description="Max call chains to return (with `to`).")
-    exclude: str = Field(default="", max_length=512, description="Comma-separated functions to exclude (with `to`).")
-    indirect: bool = Field(default=False, description="Include indirect ops-table calls (with `to`).")
+    max_depth: int = Field(default=6, ge=1, le=10, description="Max chain depth.")
+    k: int = Field(default=5, ge=1, le=20, description="Max chains.")
+    exclude: str = Field(default="", max_length=512, description="CSV excluded functions.")
+    indirect: bool = Field(default=False, description="Include ops-table calls.")
     arch: str = Field(default="", max_length=32)
     limit: int = Field(default=50, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
@@ -445,14 +550,14 @@ def _handle_get_callgraph(
 class GetCommitArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    commit_hash: str = Field(..., min_length=1, max_length=256, description="Commit SHA or ref.")
+    commit_hash: str = Field(..., min_length=1, max_length=256, description="Commit SHA/ref.")
     include: list[Literal["diff", "relations", "released"]] | None = Field(
         default=None,
-        description="Extra sections: diff (unified diff), relations (Fixes/reverts/backports/CVEs/mail), released (first tag/releases).",
+        description="Extra sections to bundle.",
     )
-    context: int = Field(default=3, ge=0, le=20, description="Diff context lines (include=['diff']).")
-    path: str | None = Field(default=None, max_length=512, description="Filter diff to path (include=['diff']).")
-    limit: int = Field(default=25, ge=1, le=200, description="Max diff files (include=['diff']).")
+    context: int = Field(default=3, ge=0, le=20, description="Diff context lines.")
+    path: str | None = Field(default=None, max_length=512, description="Filter diff path.")
+    limit: int = Field(default=25, ge=1, le=200, description="Max diff files.")
     offset: int = Field(default=0, ge=0)
 
 
@@ -489,7 +594,7 @@ class FileHistoryArgs(BaseModel):
     path: str = Field(..., min_length=1, max_length=512, description="Repository-relative path.")
     mode: Literal["auto", "file", "lines", "symbol"] = Field(
         default="auto",
-        description="file (commits touching path), lines (git log -L range), symbol (release-by-release definition history), or auto.",
+        description="History mode (`lines`=git log -L, `symbol`=def releases).",
     )
     version: str | None = Field(default=None, max_length=256)
     from_rev: str | None = Field(default=None, alias="from", max_length=256, description="Base revision (lines mode).")
@@ -571,7 +676,7 @@ class CompareRevisionsArgs(BaseModel):
     version_b: str = Field(..., min_length=1, max_length=256, description="Target Git revision.")
     kind: Literal["tree", "file", "blobs", "kconfig", "kapi", "man"] = Field(
         default="tree",
-        description="Diff kind: tree (changed files or single path), file, blobs (path_a vs path_b), kconfig, kapi, or man.",
+        description="Diff kind (`blobs` compares path_a vs path_b).",
     )
     path: str | None = Field(default=None, max_length=512, description="File path filter (tree/file/man).")
     path_a: str | None = Field(default=None, max_length=512, description="Path at version_a (blobs/man).")
@@ -644,7 +749,7 @@ class KconfigSymbolArgs(BaseModel):
     symbol_name: str = Field(..., min_length=1, max_length=256, description="Kconfig symbol name (with or without CONFIG_).")
     mode: Literal["detail", "graph", "history"] = Field(
         default="detail",
-        description="detail (definition/help), graph (depends/select/reverse deps), or history (across releases).",
+        description="detail, dependency graph, or release history.",
     )
     include: list[Literal["usage", "graph", "history"]] | None = Field(
         default=None,
@@ -711,7 +816,7 @@ class EvalKconfigArgs(BaseModel):
 
     mode: Literal["eval", "solve"] = Field(
         default="eval",
-        description="eval (evaluate symbols/paths under defconfig+assign) or solve (assignments to reach value).",
+        description="eval symbols/paths or solve target value.",
     )
     symbol: list[str] = Field(default_factory=list, description="Kconfig symbol name(s). String or list.")
     path: list[str] = Field(default_factory=list, description="Source path(s) to evaluate Kbuild conditions (eval). String or list.")
@@ -761,7 +866,7 @@ class KbuildObjectsArgs(BaseModel):
 
     mode: Literal["objects", "conditions"] = Field(
         default="objects",
-        description="objects (Kbuild objects for path or module) or conditions (Kbuild compilation expressions for paths).",
+        description="Kbuild objects or path build conditions.",
     )
     path: list[str] = Field(default_factory=list, description="Source path(s). String or list.")
     module: list[str] = Field(default_factory=list, description="Kernel module name(s) (objects). String or list.")
@@ -915,15 +1020,20 @@ class GetMailArgs(BaseModel):
 
     mode: Literal["message", "thread", "merged"] = Field(
         default="message",
-        description="message (single email by mid), thread (thread messages by tid/mid), or merged (mainline commits for mid/tid).",
+        description="message (by mid/mids/nums), thread (by tid/mid), or merged (mainline commits).",
     )
     mid: str = Field(default="", max_length=512, description="Message-ID or article number.")
+    mids: list[str] | None = Field(default=None, max_length=50, description="Batch of Message-IDs or article numbers (message).")
+    nums: list[int] | None = Field(default=None, max_length=50, description="Batch of article numbers (message).")
     tid: int = Field(default=0, ge=0, description="Thread ID (thread/merged).")
-    include_versions: bool = Field(default=False, description="Include patch-series versions (thread).")
-    versions_only: bool = Field(default=False, description="Return only patch-series versions (thread).")
-    include_raw: bool = Field(default=False, description="Include raw RFC822 message text (message).")
+    include_versions: bool = Field(default=False, description="Include series versions (thread).")
+    versions_only: bool = Field(default=False, description="Only series versions (thread).")
+    include_body: bool = Field(default=False, description="Include message bodies (thread).")
+    include_diff: bool = Field(default=False, description="Include patch diffs (thread).")
+    max_bytes: int | None = Field(default=None, ge=256, le=262144, description="Per-message byte cap for body/diff.")
+    include_raw: bool = Field(default=False, description="Include raw RFC822 text (message).")
     include_headers: Literal["essential", "all"] = Field(default="essential", description="Header set (message).")
-    verbose: bool = Field(default=False, description="Include all fields without compact projection (message).")
+    verbose: bool = Field(default=False, description="Skip compact projection.")
     limit: int = Field(default=50, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
@@ -932,26 +1042,46 @@ def _handle_get_mail(
     *,
     mode: str = "message",
     mid: str = "",
+    mids: list[str] | None = None,
+    nums: list[int] | None = None,
     tid: int = 0,
     include_versions: bool = False,
     versions_only: bool = False,
+    include_body: bool = False,
+    include_diff: bool = False,
+    max_bytes: int | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> dict[str, Any]:
     if mode == "thread":
-        return v1_module.get_mail_thread(
-            tid=tid,
-            mid=mid,
-            include_versions=include_versions,
-            versions_only=versions_only,
-            limit=limit,
-            offset=offset,
-        )
+        thread_kwargs: dict[str, Any] = {
+            "tid": tid,
+            "mid": mid,
+            "include_versions": include_versions,
+            "versions_only": versions_only,
+            "limit": limit,
+            "offset": offset,
+        }
+        if include_body:
+            thread_kwargs["include_body"] = True
+        if include_diff:
+            thread_kwargs["include_diff"] = True
+        if max_bytes is not None:
+            thread_kwargs["max_bytes"] = max_bytes
+        return v1_module.get_mail_thread(**thread_kwargs)
     if mode == "merged":
         return v1_module.get_mail_merged_commits(mid=mid, tid=tid)
-    if not mid.strip():
-        raise HTTPException(status_code=400, detail="`mode='message'` requires `mid`.")
-    return v1_module.get_mail_message(mid=mid)
+    has_batch = bool(mids) or bool(nums)
+    if not mid.strip() and not has_batch:
+        raise HTTPException(status_code=400, detail="`mode='message'` requires `mid`, `mids`, or `nums`.")
+    msg_kwargs: dict[str, Any] = {"mid": mid}
+    if mids:
+        msg_kwargs["mids"] = mids
+    if nums:
+        msg_kwargs["nums"] = nums
+    if max_bytes is not None:
+        msg_kwargs["max_bytes"] = max_bytes
+    return v1_module.get_mail_message(**msg_kwargs)
 
 
 # ------------------------------------------------------------------ 10. Insights, Maintainers, CVEs
@@ -962,7 +1092,7 @@ class ReleaseInsightsArgs(BaseModel):
 
     kind: Literal["stats", "merge_window", "subsystems"] = Field(
         default="stats",
-        description="stats (release metrics/authors/employers), merge_window (PRs), or subsystems (MAINTAINERS health).",
+        description="Release stats, merge-window PRs, or subsystem health.",
     )
     version: str | None = Field(default=None, max_length=256)
     cycle: bool = Field(default=False, description="Whole cycle on -rc/latest (stats).")
@@ -1032,7 +1162,7 @@ class LookupMaintainersArgs(BaseModel):
 
     mode: Literal["auto", "path", "section", "overview", "patch", "profile", "developers", "credits"] = Field(
         default="auto",
-        description="Lookup mode: path, section, overview, patch (get_maintainer.pl), profile, developers, credits, or auto.",
+        description="Lookup mode (`patch`=get_maintainer.pl).",
     )
     path: list[str] | None = Field(default=None, description="File path(s) to match. String or list.")
     patch_text: str = Field(default="", max_length=5_000_000, description="Unified diff/patch text (patch mode).")
@@ -1093,7 +1223,7 @@ class QueryCvesArgs(BaseModel):
 
     mode: Literal["catalog", "record", "report"] = Field(
         default="catalog",
-        description="catalog (search or per-file), record (single cve_id), or report (release CVE report).",
+        description="catalog/file search, single cve_id record, or release report.",
     )
     q: str = Field(default="", max_length=256, description="Search query (catalog).")
     file_path: str = Field(default="", max_length=512, description="Repository-relative file path (catalog).")
@@ -1106,7 +1236,7 @@ class QueryCvesArgs(BaseModel):
     version: str | None = Field(default=None, max_length=256)
     include_unaffected: bool = Field(
         default=False,
-        description="Include CVEs whose affected range strictly post-dates version (default false).",
+        description="Include CVEs unaffected at version.",
     )
     limit: int = Field(default=25, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
@@ -1162,15 +1292,15 @@ def _handle_query_cves(
 class GetNodemapCanvasArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    canvas_id: str | None = Field(default=None, min_length=1, max_length=64, description="Pre-existing server canvas ID (mutually exclusive with draft_id).")
-    draft_id: str | None = Field(default=None, min_length=1, max_length=64, description="Ephemeral in-memory draft ID (mutually exclusive with canvas_id).")
+    canvas_id: str | None = Field(default=None, min_length=1, max_length=64, description="Server canvas ID (xor draft_id).")
+    draft_id: str | None = Field(default=None, min_length=1, max_length=64, description="Draft ID (xor canvas_id).")
     format: Literal["json", "mermaid", "dot"] | None = Field(
         default=None,
-        description="Export format (json/mermaid/dot). Omit to fetch canvas metadata + inline JSON.",
+        description="Export format; omit for metadata + JSON.",
     )
-    direction: Literal["LR", "RL", "TB", "TD", "BT"] = Field(default="LR", description="Graph layout direction for mermaid/dot export.")
-    include_preview: bool = Field(default=False, description="Keep computed data.preview geometry on nested nodes.")
-    verbose: bool = Field(default=False, description="Include empty/default UI-state keys on nodes and edges.")
+    direction: Literal["LR", "RL", "TB", "TD", "BT"] = Field(default="LR", description="Graph direction.")
+    include_preview: bool = Field(default=False, description="Keep nested preview geometry.")
+    verbose: bool = Field(default=False, description="Keep default UI keys.")
 
 
 def _handle_get_nodemap_canvas(
@@ -1213,9 +1343,9 @@ def _handle_get_nodemap_canvas(
 class InspectNodemapHierarchyArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    canvas: dict[str, Any] | None = Field(default=None, description="Inline canvas document (mutually exclusive with canvas_id/draft_id).")
-    canvas_id: str | None = Field(default=None, min_length=1, max_length=64, description="Pre-existing server canvas ID.")
-    draft_id: str | None = Field(default=None, min_length=1, max_length=64, description="Ephemeral in-memory draft ID.")
+    canvas: dict[str, Any] | None = Field(default=None, description="Inline canvas (xor canvas_id/draft_id).")
+    canvas_id: str | None = Field(default=None, min_length=1, max_length=64, description="Server canvas ID.")
+    draft_id: str | None = Field(default=None, min_length=1, max_length=64, description="Draft ID.")
     depth: int = Field(default=HIERARCHY_DEPTH_DEFAULT, ge=1, le=HIERARCHY_DEPTH_MAX)
 
 
@@ -1345,7 +1475,7 @@ class PreviewNodemapCanvasArgs(BaseModel):
         default=None,
         min_length=1,
         max_length=64,
-        description="Ephemeral draft handle from a prior call (mutually exclusive with `canvas`).",
+        description="Draft handle (xor `canvas`).",
     )
     name: str | None = Field(default=None, max_length=256)
     version: str | None = Field(default=None, max_length=256)
@@ -1355,10 +1485,8 @@ class PreviewNodemapCanvasArgs(BaseModel):
     ops: list[dict[str, Any]] = Field(
         default_factory=list,
         description=(
-            "Ordered mutations: add_node/upsert_nodes/update_node/remove_node, connect/disconnect, "
-            "upsert_group/assign_group, add_note, upsert_tour/remove_tour, expand, "
-            "nest ({op:'nest', child|server_canvas_id, path, name, node}), "
-            "group ({op:'group', node_ids, path, name, node})."
+            "Ops: add_node, upsert_nodes, update_node, remove_node, connect, disconnect, "
+            "upsert_group, assign_group, add_note, upsert_tour, remove_tour, expand, nest, group."
         ),
     )
     expansions: list[dict[str, Any]] = Field(default_factory=list)
@@ -1366,18 +1494,18 @@ class PreviewNodemapCanvasArgs(BaseModel):
     tours: list[NodemapTourInput] = Field(default_factory=list)
     canvas: dict[str, Any] | None = Field(
         default=None,
-        description="Inline canvas JSON (mutually exclusive with `draft_id`).",
+        description="Inline canvas JSON (xor `draft_id`).",
     )
     hydrate: bool = True
     auto_layout: str | None = Field(default="dag")
     export_format: Literal["json", "mermaid", "dot"] | None = None
     direction: Literal["LR", "RL", "TB", "TD", "BT"] = "LR"
-    include_preview: bool = Field(default=False, description="Keep computed data.preview on nested nodes.")
+    include_preview: bool = Field(default=False, description="Keep nested preview geometry.")
     include_canvas: bool | None = Field(
         default=None,
-        description="Include canvas JSON (default: false when export_format is set, true otherwise).",
+        description="Return canvas JSON (default false with export_format).",
     )
-    verbose: bool = Field(default=False, description="Include empty/default UI-state keys on nodes and edges.")
+    verbose: bool = Field(default=False, description="Keep default UI keys.")
 
 
 def _count_groups(canvas: dict[str, Any]) -> int:
@@ -1619,7 +1747,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="get_capabilities",
         title="Capabilities",
-        description="Repos, active features, limits, and MCP metadata; optional REST catalog or ingestion status.",
+        description="Repos, features, limits, timeouts, and MCP metadata.",
         rest_path="/api/v1/capabilities",
         model=CapabilitiesArgs,
         handler=_handle_get_capabilities,
@@ -1629,7 +1757,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="list_refs",
         title="List refs",
-        description="List indexed versions/tags, branches, branch tags, repositories, or ingestion status.",
+        description="List versions/tags, branches, branch tags, repos, or status.",
         rest_path="/api/v1/versions",
         model=ListRefsArgs,
         handler=_handle_list_refs,
@@ -1637,9 +1765,19 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
         toolsets=frozenset({"core"}),
     ),
     ConsolidatedToolSpec(
+        name="get_file_slice",
+        title="File slice",
+        description="Source line range of `path` or definition span of `symbol` with optional `context`.",
+        rest_path="/api/v1/file",
+        model=FileSliceArgs,
+        handler=_handle_get_file_slice,
+        required_features=(),
+        toolsets=frozenset({"core"}),
+    ),
+    ConsolidatedToolSpec(
         name="get_symbol_definition",
         title="Symbol definition",
-        description="Ranked symbol definition with optional hover, local scope, AST subtree, and source context.",
+        description="Ranked symbol definition with optional hover, scope, AST, and source context.",
         rest_path="/api/v1/symbols/definition",
         model=SymbolDefinitionArgs,
         handler=_handle_get_symbol_definition,
@@ -1649,7 +1787,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="inspect_struct",
         title="Inspect struct",
-        description="Pahole struct/union memory layout, cross-version layout comparison, or release history.",
+        description="Pahole struct/union memory layout, diff, or release history.",
         rest_path="/api/v1/struct",
         model=InspectStructArgs,
         handler=_handle_inspect_struct,
@@ -1659,7 +1797,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="get_callgraph",
         title="Callgraph",
-        description="Callers/callees of a function, or shortest call chains to target `to`.",
+        description="Function callers/callees or shortest call chains to `to`.",
         rest_path="/api/v1/callgraph",
         model=CallgraphArgs,
         handler=_handle_get_callgraph,
@@ -1669,7 +1807,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="get_commit",
         title="Commit detail",
-        description="Commit metadata, trailers, and touched files; optionally bundle diff, relations, and release tags.",
+        description="Commit metadata/files; optionally bundle diff, relations, and release tags.",
         rest_path="/api/v1/commits/{commit_hash}",
         model=GetCommitArgs,
         handler=_handle_get_commit,
@@ -1679,7 +1817,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="get_file_history",
         title="File history",
-        description="File commit log, line-range history (git log -L), or release-by-release symbol definition history.",
+        description="File commits, line-range log (`git log -L`), or symbol release history.",
         rest_path="/api/v1/history/file",
         model=FileHistoryArgs,
         handler=_handle_get_file_history,
@@ -1689,7 +1827,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="compare_revisions",
         title="Compare revisions",
-        description="Diff two revisions: changed files/single file, arbitrary blobs, Kconfig, KAPI, or man pages.",
+        description="Diff revisions: tree, file, blobs, Kconfig, KAPI, or man pages.",
         rest_path="/api/v1/diff",
         model=CompareRevisionsArgs,
         handler=_handle_compare_revisions,
@@ -1709,7 +1847,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="eval_kconfig",
         title="Evaluate Kconfig",
-        description="Evaluate Kconfig symbols/path build conditions or solve assignments to reach a target value.",
+        description="Evaluate Kconfig symbols/paths or solve target symbol values.",
         rest_path="/api/v1/kconfig/eval",
         model=EvalKconfigArgs,
         handler=_handle_eval_kconfig,
@@ -1719,7 +1857,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="lookup_kbuild_objects",
         title="Kbuild objects",
-        description="Lookup Kbuild objects owning a path/module or compilation condition expressions for paths.",
+        description="Kbuild objects for path/module or path compilation conditions.",
         rest_path="/api/v1/kconfig/kbuild",
         model=KbuildObjectsArgs,
         handler=_handle_lookup_kbuild_objects,
@@ -1729,7 +1867,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="query_kapi",
         title="Query KAPI",
-        description="Query Kernel API catalogs: summary, syscalls, exports, params, tracepoints, modules, or devices.",
+        description="Query KAPI catalogs: summary, syscalls, exports, params, tracepoints, modules, devices.",
         rest_path="/api/v1/kapi/summary",
         model=QueryKapiArgs,
         handler=_handle_query_kapi,
@@ -1739,7 +1877,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="get_mail",
         title="Get mail",
-        description="Fetch an LKML message, thread (with optional series versions), or mainline merged commits.",
+        description="LKML message(s), thread (optional bodies/diffs/versions), or merged commits.",
         rest_path="/api/v1/mail/message",
         model=GetMailArgs,
         handler=_handle_get_mail,
@@ -1749,7 +1887,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="get_release_insights",
         title="Release insights",
-        description="Release statistics, merge-window pull requests, or MAINTAINERS subsystem health.",
+        description="Release stats, merge-window PRs, or subsystem health.",
         rest_path="/api/v1/insights/release-stats",
         model=ReleaseInsightsArgs,
         handler=_handle_get_release_insights,
@@ -1759,7 +1897,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="lookup_maintainers",
         title="Lookup maintainers",
-        description="Lookup MAINTAINERS by path/section/overview/patch text, developer profile/directory, or CREDITS.",
+        description="MAINTAINERS lookup by path/section/overview/patch, developer profiles, or CREDITS.",
         rest_path="/api/v1/maintainers",
         model=LookupMaintainersArgs,
         handler=_handle_lookup_maintainers,
@@ -1769,10 +1907,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="query_cves",
         title="Query CVEs",
-        description=(
-            "Search CVE catalog or per-file CVEs, inspect a single CVE record (with status fixed/unfixed/unaffected), "
-            "or fetch a release CVE report (excludes unaffected by default unless include_unaffected=true)."
-        ),
+        description="CVE catalog/file search, single record, or release report (excludes unaffected by default).",
         rest_path="/api/v1/cve",
         model=QueryCvesArgs,
         handler=_handle_query_cves,
@@ -1782,7 +1917,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="get_nodemap_canvas",
         title="Get canvas",
-        description="Read or export (json/mermaid/dot) a server NodeMap canvas or ephemeral draft.",
+        description="Read or export (json/mermaid/dot) a server NodeMap canvas or draft.",
         rest_path="/api/v1/nodemap/canvases/{canvas_id}",
         model=GetNodemapCanvasArgs,
         handler=_handle_get_nodemap_canvas,
@@ -1792,10 +1927,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="preview_nodemap_canvas",
         title="Preview canvas",
-        description=(
-            "Build, mutate, nest, group, and export a NodeMap canvas (ephemeral draft_id or stateless inline canvas); "
-            "hydrate resolves paths, astId, subjects, and sizes server-side."
-        ),
+        description="Build, edit, nest, group, hydrate, and export a NodeMap canvas (`draft_id` or inline `canvas`).",
         rest_path="/api/v1/nodemap/preview",
         model=PreviewNodemapCanvasArgs,
         handler=_handle_preview_nodemap_canvas,
@@ -1807,7 +1939,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="inspect_nodemap_hierarchy",
         title="Canvas hierarchy",
-        description="Inspect nested NodeMap hierarchy tree and counts for an inline canvas, draft_id, or server canvas_id.",
+        description="Inspect nested NodeMap hierarchy tree and counts.",
         rest_path="/api/v1/nodemap/hierarchy",
         model=InspectNodemapHierarchyArgs,
         handler=_handle_inspect_nodemap_hierarchy,

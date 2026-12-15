@@ -297,12 +297,13 @@ class TestMcpTools(_McpFixture):
                 if key in ("version", "arch"):
                     self.assertNotIn("description", prop, f"{tool['name']}.{key}")
                 if prop["type"] == "array":
-                    self.assertIn(prop["items"].get("type"), ("string", "object"), f"{tool['name']}.{key}")
+                    self.assertIn(prop["items"].get("type"), ("string", "integer", "object"), f"{tool['name']}.{key}")
 
         by_name = {t["name"]: t["inputSchema"] for t in tools}
         fs = by_name["get_file_slice"]
-        self.assertEqual(fs["required"], ["path"])
+        self.assertNotIn("get_nodemap_source", by_name)
         self.assertEqual(fs["properties"]["path"], {"type": "string", "description": "Repository-relative path."})
+        self.assertIn("symbol", fs["properties"])
         self.assertEqual(fs["properties"]["limit"]["default"], 100)
         self.assertNotIn("default", fs["properties"]["version"])
         self.assertEqual(by_name["grep_code"]["properties"]["mode"]["enum"], ["fixed", "regex"])
@@ -493,8 +494,9 @@ class TestMcpTools(_McpFixture):
             self.assertIn("oops", self.assertToolError(self.call("get_callgraph", {"function": "a", "to": "b"}), 500)["detail"])
 
     def test_argument_validation_and_handler_errors(self) -> None:
+        # Empty get_file_slice (neither path nor symbol) -> 422
+        self.assertToolError(self.call("get_file_slice", {}), 422)
         cases = [
-            ("get_file_slice", {}, "path"),
             ("get_file_slice", {"path": "kernel/foo.c", "limit": 0}, "limit"),
             ("get_file_slice", {"path": "kernel/foo.c", "limit": 501}, "limit"),
             ("get_file_slice", {"path": "kernel/foo.c", "start_line": "abc"}, "start_line"),
@@ -648,9 +650,9 @@ class TestMcpTools(_McpFixture):
             r = rpc_with("mcp-write-token", "tools/call", {"name": name, "arguments": {}})
             self.assertEqual(r["error"]["code"], mcp.INVALID_PARAMS)
         for name in ("preview_nodemap_canvas", "inspect_nodemap_hierarchy",
-                     "get_nodemap_canvas", "list_nodemap_canvases", "get_nodemap_struct", "get_nodemap_source"):
+                     "get_nodemap_canvas", "list_nodemap_canvases", "get_nodemap_struct"):
             self.assertIn(name, read_tools)
-        for removed_nm in ("nest_nodemap_canvas", "group_nodemap_canvas", "get_nodemap_hierarchy", "export_nodemap_canvas"):
+        for removed_nm in ("nest_nodemap_canvas", "group_nodemap_canvas", "get_nodemap_hierarchy", "export_nodemap_canvas", "get_nodemap_source"):
             self.assertNotIn(removed_nm, read_tools)
         self.assertNotIn("insertable_into", read_tools["list_nodemap_canvases"]["inputSchema"]["properties"])
 
@@ -1413,20 +1415,20 @@ class TestMcpTools(_McpFixture):
         core_names = {t["name"] for t in core_r.json()["result"]["tools"]}
         nm_names = {t["name"] for t in nm_r.json()["result"]["tools"]}
 
-        # Clean disjoint partition; nodemap retains standalone struct/source helpers
+        # Clean disjoint partition; get_nodemap_source is consolidated into get_file_slice
         self.assertEqual(core_names & nm_names, set())
         self.assertEqual(core_names | nm_names, all_names)
         self.assertEqual(
             nm_names,
             {
                 "get_nodemap_struct",
-                "get_nodemap_source",
                 "list_nodemap_canvases",
                 "get_nodemap_canvas",
                 "preview_nodemap_canvas",
                 "inspect_nodemap_hierarchy",
             },
         )
+        self.assertNotIn("get_nodemap_source", all_names)
         self.assertIn("get_capabilities", core_names)
         self.assertNotIn("preview_nodemap_canvas", core_names)
 
@@ -1956,6 +1958,204 @@ class TestMcpTools(_McpFixture):
         # Max limit (500) still accepted on MCP
         mcp_tree_max = self.assertToolOk(self.call("get_tree", {"limit": 500}))
         self.assertEqual(mcp_tree_max["limit"], 500)
+
+    def test_timeout_alignment_singleflight_progress_and_routing(self) -> None:
+        import time as _time
+        from api.config import get_api_server_config
+        from db_engine.errors import QueryTimeoutError
+
+        # 1. Default 60-90s aligned timeout configuration & env overrides
+        cfg = get_api_server_config()
+        self.assertTrue(60 <= cfg["query_timeout_seconds"] <= 90)
+        self.assertGreaterEqual(cfg["client_timeout_seconds"], cfg["query_timeout_seconds"])
+        with patch.dict(os.environ, {"API_QUERY_TIMEOUT_SECONDS": "65", "API_CLIENT_TIMEOUT_SECONDS": "95"}):
+            env_cfg = get_api_server_config()
+            self.assertEqual(env_cfg["query_timeout_seconds"], 65)
+            self.assertEqual(env_cfg["client_timeout_seconds"], 95)
+
+        caps = self.assertToolOk(self.call("get_capabilities", {}))
+        self.assertIn("timeouts", caps["mcp"])
+        self.assertEqual(caps["mcp"]["timeouts"]["query_timeout_seconds"], cfg["query_timeout_seconds"])
+        self.assertEqual(caps["mcp"]["timeouts"]["client_timeout_seconds"], cfg["client_timeout_seconds"])
+
+        # 2. Structured 504 timeout error when server ceiling is exceeded or QueryTimeoutError raised
+        def _slow_tree(*_a, **_kw):
+            _time.sleep(0.5)
+            return {"version": "v3.0", "entries": []}
+
+        with patch.object(mcp, "_query_timeout_seconds", return_value=0.05), patch.object(
+            v1_router._fs_service, "get_tree", side_effect=_slow_tree
+        ):
+            mcp.clear_singleflight()
+            err = self.assertToolError(self.call("get_tree", {"path": "slow_case"}), 504)
+            self.assertEqual(err["detail"]["code"], "query_timeout")
+            self.assertEqual(err["detail"]["tool"], "get_tree")
+
+        def _db_timeout_tree(*_a, **_kw):
+            raise QueryTimeoutError("max_statement_time exceeded")
+
+        with patch.object(v1_router._fs_service, "get_tree", side_effect=_db_timeout_tree):
+            mcp.clear_singleflight()
+            err_db = self.assertToolError(self.call("get_tree", {"path": "db_timeout_case"}), 504)
+            self.assertEqual(err_db["detail"]["code"], "query_timeout")
+
+        # 3. Singleflight coalescing of concurrent identical calls
+        mcp.clear_singleflight()
+        calls_seen = 0
+        started_evt = threading.Event()
+        release_evt = threading.Event()
+
+        def _coalesced_tree(*_a, **_kw):
+            nonlocal calls_seen
+            calls_seen += 1
+            started_evt.set()
+            release_evt.wait(timeout=5.0)
+            return {"version": "v3.0", "entries": [{"name": "a.c"}]}
+
+        results: list[dict[str, Any]] = []
+        with patch.object(v1_router._fs_service, "get_tree", side_effect=_coalesced_tree):
+            t1 = threading.Thread(target=lambda: results.append(mcp.call_tool("get_tree", {"path": "sf_dir"})))
+            t2 = threading.Thread(target=lambda: results.append(mcp.call_tool("get_tree", {"path": "sf_dir"})))
+            t1.start()
+            self.assertTrue(started_evt.wait(timeout=3.0))
+            t2.start()
+            _time.sleep(0.08)
+            release_evt.set()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        self.assertEqual(calls_seen, 1)
+        self.assertEqual(len(results), 2)
+        self.assertFalse(results[0]["isError"])
+        self.assertFalse(results[1]["isError"])
+        self.assertEqual(results[0]["structuredContent"], results[1]["structuredContent"])
+        self.assertGreaterEqual(mcp.singleflight_stats()["coalesced_total"], 1)
+
+        # 4. Progress notifications over stdio and SSE Streamable HTTP
+        def _progress_tree(*_a, **_kw):
+            _time.sleep(0.12)
+            return {"version": "v3.0", "entries": []}
+
+        with patch.object(mcp, "PROGRESS_INTERVAL_SECONDS", 0.03), patch.object(
+            v1_router._fs_service, "get_tree", side_effect=_progress_tree
+        ):
+            mcp.clear_singleflight()
+            out_buf = io.BytesIO()
+            req_line = (
+                json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {"name": "get_tree", "arguments": {"path": "prog_stdio"}, "_meta": {"progressToken": "tok-1"}},
+                })
+                + "\n"
+            ).encode("utf-8")
+            mcp_stdio.serve([req_line], out_buf)
+            stdio_frames = [json.loads(ln) for ln in out_buf.getvalue().decode("utf-8").splitlines() if ln]
+            prog_frames = [f for f in stdio_frames if f.get("method") == "notifications/progress"]
+            resp_frames = [f for f in stdio_frames if f.get("id") == 99]
+            self.assertGreaterEqual(len(prog_frames), 1)
+            self.assertEqual(prog_frames[0]["params"]["progressToken"], "tok-1")
+            self.assertEqual(len(resp_frames), 1)
+            self.assertFalse(resp_frames[0]["result"]["isError"])
+
+            mcp.clear_singleflight()
+            sse_resp = self.client.post(
+                mcp.MCP_PATH,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 100,
+                    "method": "tools/call",
+                    "params": {"name": "get_tree", "arguments": {"path": "prog_sse"}, "_meta": {"progressToken": "tok-sse"}},
+                },
+                headers={**self.auth, "Accept": "text/event-stream"},
+            )
+            self.assertEqual(sse_resp.status_code, 200)
+            self.assertIn("text/event-stream", sse_resp.headers.get("content-type", ""))
+            sse_events = [
+                json.loads(line[len("data: "):])
+                for line in sse_resp.text.splitlines()
+                if line.startswith("data: ")
+            ]
+            self.assertTrue(any(e.get("method") == "notifications/progress" and e["params"]["progressToken"] == "tok-sse" for e in sse_events))
+            self.assertTrue(any(e.get("id") == 100 and not e["result"]["isError"] for e in sse_events))
+
+        # 5. Consolidated get_file_slice (line slice + symbol span) and get_nodemap_source removed
+        by_sym = self.assertToolOk(self.call("get_file_slice", {"path": "include/linux/foo.h", "symbol": "foo", "context": 1}))
+        self.assertEqual(by_sym["symbol"]["name"], "foo")
+        self.assertIn("content", by_sym)
+        removed_call = self.rpc("tools/call", {"name": "get_nodemap_source", "arguments": {"path": "kernel/foo.c"}}).json()
+        self.assertEqual(removed_call["error"]["code"], mcp.INVALID_PARAMS)
+
+        # 6. get_symbol_definition honors context_lines with ast_id without returning raw AST subtree
+        with patch.object(
+            v1_router._symbol_service,
+            "get_definition_by_ast_id",
+            return_value={
+                "version": "v3.0",
+                "ast_id": 7,
+                "name": "foo_helper",
+                "type_name": "function",
+                "file_path": "kernel/foo.c",
+                "line": 2,
+                "line_s": 2,
+                "line_e": 3,
+                "definition": {"ast_id": 7, "file": "kernel/foo.c", "line_s": 2, "line_e": 3},
+            },
+        ), patch.object(v1_router._symbol_service, "get_ast_tree") as ast_spy:
+            res_ctx = self.assertToolOk(self.call("get_symbol_definition", {"ast_id": 7, "context_lines": 1}))
+            self.assertIn("source_context", res_ctx)
+            self.assertNotIn("ast", res_ctx)
+            self.assertNotIn("children", res_ctx)
+            ast_spy.assert_not_called()
+
+        # 7. Batched get_mail (thread include_body/include_diff + max_bytes, multi-mids message)
+        from api.routers import mail as mail_router
+
+        with patch.object(
+            mail_router.mailing_list_service,
+            "get_thread",
+            return_value={
+                "available": True,
+                "tid": 77,
+                "total": 2,
+                "messages": [
+                    {"num": 1, "message_id": "m1@k.org", "subject": "[PATCH 0/1] cover"},
+                    {"num": 2, "message_id": "m2@k.org", "subject": "[PATCH 1/1] fix"},
+                ],
+            },
+        ), patch.object(
+            mail_router.mailing_list_service,
+            "get_messages_batch",
+            return_value={
+                "available": True,
+                "requested": 2,
+                "total": 2,
+                "missing": [],
+                "messages": [
+                    {"available": True, "num": 1, "message_id": "m1@k.org", "body": "Cover " + ("A" * 500), "diff": None},
+                    {"available": True, "num": 2, "message_id": "m2@k.org", "body": "Fix body", "diff": "+" * 600},
+                ],
+            },
+        ):
+            th = self.assertToolOk(
+                self.call(
+                    "get_mail",
+                    {"mode": "thread", "tid": 77, "include_body": True, "include_diff": True, "max_bytes": 256},
+                )
+            )
+            self.assertEqual(len(th["messages"]), 2)
+            self.assertTrue(th["messages"][0].get("body_truncated"))
+            self.assertLessEqual(len(th["messages"][0]["body"].encode("utf-8")), 256)
+            self.assertTrue(th["messages"][1].get("diff_truncated"))
+            self.assertLessEqual(len(th["messages"][1]["diff"].encode("utf-8")), 256)
+
+            batch_msg = self.assertToolOk(self.call("get_mail", {"mode": "message", "mids": ["m1@k.org", "m2@k.org"]}))
+            self.assertEqual(batch_msg["mode"], "batch")
+            self.assertEqual(batch_msg["total"], 2)
+
+        # 8. lookup_man auto-routes to man-pages when repo is omitted (even when active repo is linux)
+        res_man = self.assertToolOk(self.call("lookup_man", {"version": "man-pages-6.10", "name": "read"}))
+        self.assertEqual(res_man["repo"], "man-pages")
 
 
 class TestMcpSecurity(unittest.TestCase):

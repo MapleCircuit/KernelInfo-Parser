@@ -10,25 +10,37 @@ while keeping full server-side Pydantic validation, and executes handlers in-pro
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import contextvars
+import copy
 import json
 import logging
 import re
+import subprocess
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal, get_args, get_origin
 
 from fastapi import APIRouter, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from api.config import (
+    DEFAULT_QUERY_TIMEOUT_SECONDS,
+    default_man_repo_name,
     get_active_features,
+    get_active_repo_name,
+    get_api_server_config,
+    remaining_request_budget,
+    request_deadline_context,
     require_feature,
     reset_active_repository,
     set_active_repository,
@@ -41,6 +53,7 @@ from api.mcp_tools import (
 )
 from api.routers import v1 as v1_module
 from api.security import has_write_scope
+from db_engine.errors import QueryTimeoutError
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +69,8 @@ LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
 MAX_BODY_BYTES = 1 << 20
 MAX_BATCH_SIZE = 16
 MAX_REPO_NAME_LENGTH = 128
+PROGRESS_INTERVAL_SECONDS = 5.0
+_SINGLEFLIGHT_BYPASS_TOOLS: frozenset[str] = frozenset({"preview_nodemap_canvas"})
 
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
@@ -65,6 +80,10 @@ INTERNAL_ERROR = -32603
 _ENVELOPE_ERRORS = (PARSE_ERROR, INVALID_REQUEST)
 
 _ACTIVE_MCP_TOOLSET: ContextVar[str] = ContextVar("kip_mcp_toolset", default="all")
+_ACTIVE_PROGRESS_EMITTER: ContextVar[Callable[[dict[str, Any]], None] | None] = ContextVar(
+    "kip_mcp_progress_emitter", default=None
+)
+_ACTIVE_PROGRESS_TOKEN: ContextVar[str | int | None] = ContextVar("kip_mcp_progress_token", default=None)
 
 TOOL_ANNOTATIONS: dict[str, bool] = {
     "readOnlyHint": True,
@@ -75,22 +94,19 @@ TOOL_ANNOTATIONS: dict[str, bool] = {
 
 SERVER_INSTRUCTIONS = (
     "Indexed kernel repository analysis: source, ASTs, symbols, call graphs, git history, Kconfig, "
-    "Kernel API, LKML, maintainers, docs, man pages, CVEs, and NodeMap canvases. Call `get_capabilities` "
-    "first for repos, features, and limits. Optional `repo` overrides the active repository; `version` "
-    "defaults to the latest indexed mainline release; `arch` defaults to `x86_64`.\n"
-    "NodeMap: call `preview_nodemap_canvas` directly to build, edit, nest, group, or export diagrams "
-    "(returns webapp-importable `kip-nodemap-canvas` JSON plus an ephemeral `draft_id`). With "
-    "`hydrate=true` (default) pass identifiers only (struct `name`, symbol `name`, commit `commitHash`, "
-    "mail `mid`/`tid`). For multi-step edits, pass `draft_id` with `include_canvas=false` to avoid "
-    "echoing full canvas JSON, then fetch with `include_canvas=true` or `export_format` (`mermaid`/`dot`/`json`) "
-    "and keep `verbose=false`."
+    "KAPI, LKML, maintainers, docs, man pages, CVEs, and NodeMap canvases. Call `get_capabilities` "
+    "first for repos, features, limits, and timeouts. Optional `repo` overrides active repo "
+    "(`lookup_man` defaults to `man-pages` when configured); `version` defaults to latest indexed "
+    "mainline release; `arch` defaults to `x86_64`.\n"
+    "NodeMap: call `preview_nodemap_canvas` to build/edit/nest/group/export (`hydrate=true` resolves "
+    "identifiers server-side). Pass `draft_id` + `include_canvas=false` for multi-step edits, then "
+    "fetch with `include_canvas=true` or `export_format` (`mermaid`/`dot`/`json`) and `verbose=false`."
 )
 
 # Concise 2-4 word titles for direct v1 tools (used in both `title` and `annotations.title`).
 _DIRECT_TOOL_TITLES: dict[str, str] = {
     "get_tree": "Directory tree",
     "search_files": "Search files",
-    "get_file_slice": "File slice",
     "get_file_outline": "File outline",
     "get_file_imports": "File imports",
     "resolve_file_target": "Resolve target",
@@ -109,8 +125,32 @@ _DIRECT_TOOL_TITLES: dict[str, str] = {
     "lookup_docs": "Lookup docs",
     "lookup_man": "Lookup man pages",
     "get_nodemap_struct": "NodeMap struct",
-    "get_nodemap_source": "NodeMap source",
     "list_nodemap_canvases": "List canvases",
+}
+
+# Tightened MCP tool descriptions for direct v1 tools (REST OpenAPI docstrings stay untouched).
+_DIRECT_TOOL_DESCS: dict[str, str] = {
+    "get_tree": "Paginated directory listing.",
+    "search_files": "Fuzzy file path search.",
+    "get_file_outline": "AST/symbol outline of a file.",
+    "get_file_imports": "File includes, imported symbols, and optional header resolution.",
+    "resolve_file_target": "Resolve `#include` header or `.o` Kbuild target to repo path.",
+    "get_file_references": "Files, Kconfig, docs, and Kbuild rules referencing `path`.",
+    "search_symbols": "Prefix search over symbol definitions.",
+    "get_symbol_references": "Symbol cross-references, local scope, and `CPPro_include` lookup.",
+    "get_implementations": "Ops-table / function-pointer implementations by `struct` or `function`.",
+    "grep_code": "Bounded `git grep` over a revision tree.",
+    "query_commits": "Commit search and structured `git log` query.",
+    "get_file_blame": "Bounded `git blame` line slice.",
+    "search_kconfig": "Search Kconfig symbols by name or prompt.",
+    "lookup_kconfig_defconfigs": "List/read arch defconfigs or ARCH presets.",
+    "search_mail": "Search LKML archive messages.",
+    "get_stable_backport_gaps": "Stable series list, summary, or missing backport candidates.",
+    "check_watched_changes": "Check watched files/dirs/symbols/Kconfig/sections between `from` and `to`.",
+    "lookup_docs": "Kernel-doc for `path` or `Documentation/` RST label search.",
+    "lookup_man": "Linux man-pages lookup (auto-routes to `man-pages` when `repo` omitted).",
+    "get_nodemap_struct": "Struct/union AST members with preprocessor guards.",
+    "list_nodemap_canvases": "List server NodeMap canvases.",
 }
 
 # Multi-feature overrides for direct v1 routes whose runtime dependencies check more than one feature.
@@ -122,7 +162,6 @@ _DIRECT_TOOL_FEATURES: dict[str, tuple[str, ...]] = {
 _MCP_DEFAULT_LIMIT_OVERRIDES: dict[str, int] = {
     "get_tree": 50,
     "search_files": 25,
-    "get_file_slice": 100,
     "get_file_outline": 100,
     "get_file_imports": 50,
     "get_file_references": 50,
@@ -299,6 +338,140 @@ def reset_active_mcp_toolset(token: Token[str] | None) -> None:
     """Restore the active MCP toolset profile."""
     if token is not None:
         _ACTIVE_MCP_TOOLSET.reset(token)
+
+
+@contextlib.contextmanager
+def progress_emitter_context(emitter: Callable[[dict[str, Any]], None] | None) -> Iterator[None]:
+    """Bind a transport callback that emits MCP `notifications/progress` frames during long tool calls."""
+    tok = _ACTIVE_PROGRESS_EMITTER.set(emitter)
+    try:
+        yield
+    finally:
+        _ACTIVE_PROGRESS_EMITTER.reset(tok)
+
+
+def _valid_progress_token(value: Any) -> str | int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def _emit_progress(progress: int, message: str, *, total: int | None = None) -> None:
+    emitter = _ACTIVE_PROGRESS_EMITTER.get()
+    token = _ACTIVE_PROGRESS_TOKEN.get()
+    if emitter is None or token is None:
+        return
+    params: dict[str, Any] = {
+        "progressToken": token,
+        "progress": progress,
+        "message": message,
+    }
+    if total is not None:
+        params["total"] = total
+    try:
+        emitter({"jsonrpc": "2.0", "method": "notifications/progress", "params": params})
+    except Exception as exc:  # noqa: BLE001 - progress is best-effort
+        logger.debug("MCP progress notification dropped: %s", exc)
+
+
+@dataclass
+class _InFlightCall:
+    done: threading.Event = field(default_factory=threading.Event)
+    started: float = field(default_factory=time.monotonic)
+    result: dict[str, Any] | None = None
+    waiters: int = 0
+
+
+class _SingleflightRegistry:
+    """Thread-safe in-flight deduplication keyed by canonical `(repo, tool_name, normalized_args)`."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._in_flight: dict[tuple[str, str, str], _InFlightCall] = {}
+        self._coalesced_total: int = 0
+
+    def acquire(self, key: tuple[str, str, str]) -> tuple[_InFlightCall, bool]:
+        with self._lock:
+            existing = self._in_flight.get(key)
+            if existing is not None:
+                existing.waiters += 1
+                self._coalesced_total += 1
+                return existing, False
+            entry = _InFlightCall()
+            self._in_flight[key] = entry
+            return entry, True
+
+    def finish(self, key: tuple[str, str, str], entry: _InFlightCall, result: dict[str, Any]) -> None:
+        with self._lock:
+            entry.result = result
+            if self._in_flight.get(key) is entry:
+                self._in_flight.pop(key, None)
+            entry.done.set()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._in_flight.clear()
+            self._coalesced_total = 0
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {"in_flight": len(self._in_flight), "coalesced_total": self._coalesced_total}
+
+
+_SINGLEFLIGHT = _SingleflightRegistry()
+
+
+def clear_singleflight() -> None:
+    """Clear the MCP singleflight in-flight registry and counters (for tests)."""
+    _SINGLEFLIGHT.clear()
+
+
+def singleflight_stats() -> dict[str, int]:
+    """Return current in-flight count and cumulative coalesced call count."""
+    return _SINGLEFLIGHT.stats()
+
+
+def _canonical_singleflight_key(
+    repo_name: str,
+    tool_name: str,
+    validated_args: dict[str, Any],
+    proj_opts: dict[str, Any],
+) -> tuple[str, str, str]:
+    payload = {"args": validated_args, "proj": proj_opts}
+    canon = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return (repo_name, tool_name, canon)
+
+
+def _query_timeout_seconds() -> float:
+    try:
+        val = float(get_api_server_config().get("query_timeout_seconds", DEFAULT_QUERY_TIMEOUT_SECONDS))
+        if val > 0:
+            return val
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Falling back to default query timeout: %s", exc)
+    return float(DEFAULT_QUERY_TIMEOUT_SECONDS)
+
+
+def _timeout_tool_error(tool_name: str, timeout_seconds: float, detail: str | None = None) -> dict[str, Any]:
+    rounded = round(float(timeout_seconds), 2)
+    msg = detail or (
+        f"Tool '{tool_name}' exceeded the server query timeout ({rounded:g}s). "
+        "Narrow the scope (e.g., path, version, range, or limit) and retry."
+    )
+    return _tool_error(
+        504,
+        {
+            "code": "query_timeout",
+            "status": 504,
+            "tool": tool_name,
+            "timeout_seconds": rounded,
+            "message": msg,
+        },
+    )
 
 
 class McpError(Exception):
@@ -703,7 +876,7 @@ def _build_tool(route: APIRoute, catalog: dict[tuple[str, str], dict[str, Any]],
     feature = entry.get("feature")
     req_features = _DIRECT_TOOL_FEATURES.get(name, (feature,) if feature else ())
     title = _DIRECT_TOOL_TITLES.get(name) or name.replace("_", " ").capitalize()
-    doc = " ".join((endpoint.__doc__ or title).split())
+    doc = _DIRECT_TOOL_DESCS.get(name) or " ".join((endpoint.__doc__ or title).split())
     annotations = _annotations_for_route(http_method, required_scope)
     is_nodemap = route.path.startswith("/api/v1/nodemap")
     toolsets = frozenset({"nodemap"}) if is_nodemap else frozenset({"core"})
@@ -1016,17 +1189,23 @@ def _project_mcp_result(
         return result
 
     if name == "get_mail" and (input_args.get("mode") in (None, "message")):
-        out = dict(result)
-        if not proj_opts.get("include_raw"):
-            out.pop("raw", None)
-        if proj_opts.get("include_headers", "essential") != "all" and isinstance(out.get("headers"), dict):
-            out["headers"] = {
-                k: v for k, v in out["headers"].items() if str(k).lower() in _ESSENTIAL_MAIL_HEADERS
-            }
-        if "commit_message" in out and (out["commit_message"] is None or out["commit_message"] == out.get("body")):
-            out.pop("commit_message", None)
-        if "review_trailers" in out and "trailers" in out and out["review_trailers"] == out["trailers"]:
-            out.pop("review_trailers", None)
+        def _compact_msg(msg_obj: dict[str, Any]) -> dict[str, Any]:
+            c = dict(msg_obj)
+            if not proj_opts.get("include_raw"):
+                c.pop("raw", None)
+            if proj_opts.get("include_headers", "essential") != "all" and isinstance(c.get("headers"), dict):
+                c["headers"] = {
+                    k: v for k, v in c["headers"].items() if str(k).lower() in _ESSENTIAL_MAIL_HEADERS
+                }
+            if "commit_message" in c and (c["commit_message"] is None or c["commit_message"] == c.get("body")):
+                c.pop("commit_message", None)
+            if "review_trailers" in c and "trailers" in c and c["review_trailers"] == c["trailers"]:
+                c.pop("review_trailers", None)
+            return c
+
+        out = _compact_msg(result)
+        if isinstance(out.get("messages"), list):
+            out["messages"] = [_compact_msg(m) if isinstance(m, dict) else m for m in out["messages"]]
         return out
 
     if name == "get_kconfig_symbol" and (input_args.get("mode") in (None, "detail")):
@@ -1231,47 +1410,129 @@ def call_tool(name: Any, arguments: Any) -> dict[str, Any]:
         token = set_active_repository(repo_name)
         if token is None:
             return _tool_error(404, f"Unknown repository: {repo_name[:64]!r} (see get_capabilities or list_refs)")
-    try:
-        for dep in tool.dependencies:
-            dep()
-        result = tool.endpoint(**kwargs)
-        # If a real background job is actively building in `jobs`, wait up to 15s for it to finish.
-        if isinstance(result, Response) and result.status_code == 202:
-            try:
-                from webapp.backend.services.jobs import jobs as _job_mgr
+    elif name == "lookup_man":
+        auto_man_repo = default_man_repo_name()
+        if auto_man_repo:
+            token = set_active_repository(auto_man_repo)
 
-                deadline = time.monotonic() + 15.0
-                while (
-                    isinstance(result, Response)
-                    and result.status_code == 202
-                    and time.monotonic() < deadline
-                ):
-                    with _job_mgr._lock:
-                        has_active_jobs = bool(_job_mgr._jobs)
-                    if not has_active_jobs:
-                        break
-                    time.sleep(0.5)
-                    result = tool.endpoint(**kwargs)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("MCP job wait interrupted: %s", exc)
-    except StarletteHTTPException as exc:
-        return _tool_error(exc.status_code, exc.detail)
-    except Exception:
-        logger.exception("MCP tool %s failed", name)
-        return _tool_error(500, "Internal server error")
+    def _run_once(timeout_s: float) -> dict[str, Any]:
+        with request_deadline_context(timeout_s):
+            try:
+                for dep in tool.dependencies:
+                    dep()
+                result = tool.endpoint(**kwargs)
+                # If a real background job is actively building in `jobs`, wait up to remaining budget.
+                if isinstance(result, Response) and result.status_code == 202:
+                    try:
+                        from webapp.backend.services.jobs import jobs as _job_mgr
+
+                        wait_budget = remaining_request_budget(timeout_s, reserve=2.0, minimum=1.0)
+                        deadline = time.monotonic() + wait_budget
+                        while (
+                            isinstance(result, Response)
+                            and result.status_code == 202
+                            and time.monotonic() < deadline
+                        ):
+                            with _job_mgr._lock:
+                                has_active_jobs = bool(_job_mgr._jobs)
+                            if not has_active_jobs:
+                                break
+                            time.sleep(0.5)
+                            result = tool.endpoint(**kwargs)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("MCP job wait interrupted: %s", exc)
+            except (QueryTimeoutError, TimeoutError, subprocess.TimeoutExpired) as exc:
+                return _timeout_tool_error(name, timeout_s, str(exc) or None)
+            except StarletteHTTPException as exc:
+                if exc.status_code == 504:
+                    detail_msg = exc.detail if isinstance(exc.detail, str) else None
+                    return _timeout_tool_error(name, timeout_s, detail_msg)
+                return _tool_error(exc.status_code, exc.detail)
+            except Exception:
+                logger.exception("MCP tool %s failed", name)
+                return _tool_error(500, "Internal server error")
+            if isinstance(result, Response):
+                return _response_result(result)
+            projected = _project_mcp_result(name, result, proj_opts, args)
+            out = _tool_success(projected)
+            if (
+                name in ("search_mail", "get_mail")
+                and isinstance(projected, dict)
+                and (projected.get("available") is False or bool(projected.get("error")))
+            ):
+                out["isError"] = True
+            return out
+
+    def _wait_with_progress(event: threading.Event, timeout_s: float, *, label: str) -> bool:
+        started = time.monotonic()
+        deadline = started + timeout_s
+        step = max(0.01, float(PROGRESS_INTERVAL_SECONDS))
+        tick = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return event.is_set()
+            if event.wait(timeout=min(step, remaining)):
+                return True
+            tick += 1
+            elapsed = time.monotonic() - started
+            _emit_progress(tick, f"{label} ({elapsed:.1f}s elapsed)")
+
+    try:
+        timeout_s = _query_timeout_seconds()
+        resolved_repo = get_active_repo_name()
+        use_singleflight = name not in _SINGLEFLIGHT_BYPASS_TOOLS
+        if not use_singleflight:
+            done_evt = threading.Event()
+            holder: dict[str, Any] = {}
+            ctx = contextvars.copy_context()
+
+            def _direct_worker() -> None:
+                try:
+                    holder["result"] = ctx.run(_run_once, timeout_s)
+                except Exception:
+                    logger.exception("MCP worker %s failed", name)
+                    holder["result"] = _tool_error(500, "Internal server error")
+                finally:
+                    done_evt.set()
+
+            worker_t = threading.Thread(target=_direct_worker, name=f"mcp-{name}", daemon=True)
+            worker_t.start()
+            if _wait_with_progress(done_evt, timeout_s, label=f"Running {name}"):
+                return holder["result"]
+            return _timeout_tool_error(name, timeout_s)
+
+        normalized_for_key = validated.model_dump(mode="python")
+        sf_key = _canonical_singleflight_key(resolved_repo, name, normalized_for_key, proj_opts)
+        entry, is_leader = _SINGLEFLIGHT.acquire(sf_key)
+        if is_leader:
+            worker_done = threading.Event()
+            holder_sf: dict[str, Any] = {}
+            ctx = contextvars.copy_context()
+
+            def _sf_worker() -> None:
+                try:
+                    res = ctx.run(_run_once, timeout_s)
+                except Exception:
+                    logger.exception("MCP singleflight worker %s failed", name)
+                    res = _tool_error(500, "Internal server error")
+                holder_sf["result"] = res
+                _SINGLEFLIGHT.finish(sf_key, entry, res)
+                worker_done.set()
+
+            worker_t = threading.Thread(target=_sf_worker, name=f"mcp-{name}", daemon=True)
+            worker_t.start()
+            if _wait_with_progress(worker_done, timeout_s, label=f"Running {name}"):
+                return copy.deepcopy(holder_sf["result"])
+            timeout_err = _timeout_tool_error(name, timeout_s)
+            _SINGLEFLIGHT.finish(sf_key, entry, timeout_err)
+            return copy.deepcopy(timeout_err)
+
+        if _wait_with_progress(entry.done, timeout_s, label=f"Waiting on coalesced {name}") and entry.result is not None:
+            return copy.deepcopy(entry.result)
+        return _timeout_tool_error(name, timeout_s)
     finally:
         reset_active_repository(token)
-    if isinstance(result, Response):
-        return _response_result(result)
-    result = _project_mcp_result(name, result, proj_opts, args)
-    out = _tool_success(result)
-    if (
-        name in ("search_mail", "get_mail")
-        and isinstance(result, dict)
-        and (result.get("available") is False or bool(result.get("error")))
-    ):
-        out["isError"] = True
-    return out
 
 
 # ------------------------------------------------------------------ JSON-RPC dispatcher
@@ -1328,6 +1589,7 @@ def visible_tools(
             active_features is not None
             and tool.required_features
             and not all(active_features.get(feat, False) for feat in tool.required_features)
+            and not (tool.name == "lookup_man" and default_man_repo_name() is not None)
         ):
             continue
         visible.append(tool)
@@ -1343,7 +1605,13 @@ def _tools_list(params: dict[str, Any]) -> dict[str, Any]:
 def _tools_call(params: dict[str, Any]) -> dict[str, Any]:
     if "name" not in params:
         raise McpError(INVALID_PARAMS, "tools/call requires `name`.")
-    return call_tool(params.get("name"), params.get("arguments"))
+    meta = params.get("_meta")
+    progress_token = _valid_progress_token(meta.get("progressToken")) if isinstance(meta, dict) else None
+    tok = _ACTIVE_PROGRESS_TOKEN.set(progress_token)
+    try:
+        return call_tool(params.get("name"), params.get("arguments"))
+    finally:
+        _ACTIVE_PROGRESS_TOKEN.reset(tok)
 
 
 _METHODS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
@@ -1523,6 +1791,54 @@ async def _mcp_post_impl(request: Request, *, fixed_toolset: str | None = None) 
         return JSONResponse(_error(None, PARSE_ERROR, "Parse error: invalid JSON."), status_code=400)
     summary = _summarize_mcp_call(payload)
     started = time.monotonic()
+    accept_header = (request.headers.get("accept") or "").lower()
+    wants_sse = (
+        "text/event-stream" in accept_header
+        and isinstance(payload, dict)
+        and payload.get("method") == "tools/call"
+        and isinstance(payload.get("params"), dict)
+        and isinstance(payload["params"].get("_meta"), dict)
+        and _valid_progress_token(payload["params"]["_meta"].get("progressToken")) is not None
+    )
+    if wants_sse:
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        def _push_event(frame: dict[str, Any]) -> None:
+            loop.call_soon_threadsafe(queue.put_nowait, frame)
+
+        async def _sse_stream():
+            toolset_tok = set_active_mcp_toolset(active_toolset)
+            try:
+                ctx = contextvars.copy_context()
+
+                def _run_sse() -> None:
+                    try:
+                        with progress_emitter_context(_push_event):
+                            resp_obj = handle_payload(payload)
+                        if resp_obj is not None:
+                            _push_event(resp_obj)
+                    finally:
+                        loop.call_soon_threadsafe(queue.put_nowait, None)
+
+                fut = loop.run_in_executor(None, ctx.run, _run_sse)
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    yield f"data: {_dump(item)}\n\n".encode()
+                await fut
+            finally:
+                reset_active_mcp_toolset(toolset_tok)
+                elapsed_ms = (time.monotonic() - started) * 1000.0
+                logger.info("MCP[%s] %s -> sse (%.1f ms)", active_toolset, summary, elapsed_ms)
+
+        return StreamingResponse(
+            _sse_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     toolset_token = set_active_mcp_toolset(active_toolset)
     try:
         response = await run_in_threadpool(handle_payload, payload)
@@ -1578,6 +1894,7 @@ __all__ = [
     "MCP_CORE_PATH",
     "MCP_NODEMAP_PATH",
     "MCP_PATH",
+    "PROGRESS_INTERVAL_SECONDS",
     "SUPPORTED_PROTOCOL_VERSIONS",
     "TOOLS",
     "VALID_TOOLSETS",
@@ -1585,14 +1902,17 @@ __all__ = [
     "McpTool",
     "build_tool_registry",
     "call_tool",
+    "clear_singleflight",
     "get_active_mcp_toolset",
     "handle_message",
     "handle_payload",
     "handle_raw",
     "is_envelope_error",
     "negotiate_protocol_version",
+    "progress_emitter_context",
     "reset_active_mcp_toolset",
     "router",
     "set_active_mcp_toolset",
+    "singleflight_stats",
     "visible_tools",
 ]

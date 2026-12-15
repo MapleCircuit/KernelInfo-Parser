@@ -17,6 +17,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from core.config import remaining_request_budget
 from webapp.backend.config import get_repo_dir
 from webapp.backend.security.git import (
     git_pathspecs,
@@ -27,7 +28,10 @@ from webapp.backend.security.git import (
 
 MAX_TEXT = 100
 MAX_OFFSET = 1_000_000
-QUERY_TIMEOUT = 45.0
+QUERY_TIMEOUT = 60.0
+# Default lookback window (days relative to target revision tip) applied when `path` is queried
+# without explicit `since`, `until`, `range`, or `release`, preventing full 20-year history scans.
+DEFAULT_PATH_WINDOW_DAYS = 730
 ROLE_TRAILERS = {
     "reviewer": "Reviewed-by", "acked": "Acked-by", "tested": "Tested-by", "reported": "Reported-by",
     "suggested": "Suggested-by", "signed": "Signed-off-by", "codev": "Co-developed-by", "cc": "Cc",
@@ -93,6 +97,23 @@ def _resolve(rev: str, what: str) -> str:
     if not _FULL_SHA.match(out):
         raise HTTPException(status_code=404, detail=f"Unknown {what}: {rev}")
     return out
+
+
+def _commit_timestamp(sha: str) -> int | None:
+    """Committer Unix timestamp of one commit SHA (used to compute a relative lookback window)."""
+    if not _FULL_SHA.match(sha):
+        return None
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(get_repo_dir()), "show", "-s", "--format=%ct", sha],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout.strip()
+        return int(out) if out.isdigit() else None
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def parse_roles(roles: list[str] | None) -> list[tuple[str, str]]:
@@ -223,12 +244,26 @@ def query_commits(version_name: str, *, paths: list[str] | None = None, author: 
                 start = [_resolve("HEAD", "revision")]
         else:
             start = [_resolve(version_name, "revision")]
+
+    effective_since = since
+    window_applied: str | None = None
+    if specs and not since and not until and not range_ and not release and DEFAULT_PATH_WINDOW_DAYS > 0:
+        tip_ts = _commit_timestamp(start[0])
+        if tip_ts is not None and tip_ts > DEFAULT_PATH_WINDOW_DAYS * 86400:
+            effective_since = _dt.datetime.fromtimestamp(
+                tip_ts - DEFAULT_PATH_WINDOW_DAYS * 86400, tz=_dt.UTC
+            ).strftime("%Y-%m-%d")
+            window_applied = f"since:{effective_since}"
+            if not range_desc:
+                range_desc = f"last {DEFAULT_PATH_WINDOW_DAYS}d (since {effective_since})"
+
     args = build_log_args(start=start, paths=specs, author=author, committer=committer, roles=role_list,
-                          since=since, until=until, merges="" if merges == "all" else merges, text=text,
+                          since=effective_since, until=until, merges="" if merges == "all" else merges, text=text,
                           skip=skip_rows, limit=limit)
+    eff_timeout = remaining_request_budget(QUERY_TIMEOUT, reserve=1.0, minimum=1.0)
     try:
         proc = subprocess.run(["git", "-C", str(get_repo_dir()), *args], check=False, capture_output=True, text=True,
-                              timeout=QUERY_TIMEOUT, errors="replace")
+                              timeout=eff_timeout, errors="replace")
     except subprocess.TimeoutExpired:
         raise HTTPException(status_code=504, detail="The commit query took too long: narrow it with a path or a release.") from None
     except OSError as exc:
@@ -254,7 +289,10 @@ def query_commits(version_name: str, *, paths: list[str] | None = None, author: 
     for r in rows:
         if r["commit_hash"] in ids:
             r["commit_id"] = ids[r["commit_hash"]]
-    return {
+    out: dict[str, Any] = {
         "version": version_name, "page": page, "limit": limit, "total": None, "has_more": has_more,
         "range": range_desc, "commits": rows,
     }
+    if window_applied:
+        out["window_applied"] = window_applied
+    return out

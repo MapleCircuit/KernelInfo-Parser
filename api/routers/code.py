@@ -8,17 +8,17 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from api.config import (
     get_active_features,
     get_active_repo_name,
+    get_api_server_config,
     paginate_items,
     require_feature,
     resolve_default_version,
     resolve_version,
 )
-from api.security import get_active_api_scopes
 from api.routers.common import (
-    DEFAULT_DEFINITION_ARCH,
     _ENDPOINT_CATALOG,
     _LIMITS,
     _MAX_SEARCH_OFFSET,
+    DEFAULT_DEFINITION_ARCH,
     _callgraph_service,
     _fs_service,
     _locate_local,
@@ -34,6 +34,7 @@ from api.routers.common import (
     imports_service,
     outline_service,
 )
+from api.security import get_active_api_scopes
 from webapp.backend.routers.insights import job_answer
 from webapp.backend.routers.versions import get_branch_tags as _webapp_get_branch_tags
 from webapp.backend.security.git import (
@@ -70,6 +71,11 @@ def get_capabilities(
     exposed = visible_tools()
     active_scopes = sorted(get_active_api_scopes())
     read_only = True  # no endpoint or MCP tool persists server state (canvas authoring is stateless)
+    srv_cfg = get_api_server_config()
+    timeouts = {
+        "query_timeout_seconds": srv_cfg["query_timeout_seconds"],
+        "client_timeout_seconds": srv_cfg["client_timeout_seconds"],
+    }
     repos = [
         {
             "repo": p["repo"],
@@ -97,12 +103,13 @@ def get_capabilities(
             "stdio": "python3 api/mcp_stdio.py [-c config.json] [--repo NAME] [--allow-writes]",
             "read_only": read_only,
             "tools": len(exposed),
+            "timeouts": timeouts,
         },
         "active_repo": active_repo,
         "default_version": resolve_default_version(),
         "repo_selection": {"header": "X-KI-Repo", "query": "repo"},
         "features": get_active_features(),
-        "limits": _LIMITS,
+        "limits": {**_LIMITS, **timeouts},
         "repositories": repos,
     }
     if include_endpoints:

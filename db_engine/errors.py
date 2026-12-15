@@ -54,6 +54,10 @@ class DeadlockError(DBError):
     """A transaction failed due to a lock deadlock, lock wait timeout, snapshot conflict, or auto-increment lock failure; callers may retry."""
 
 
+class QueryTimeoutError(DBError, TimeoutError):
+    """A database query exceeded its server-side statement execution time limit (`max_statement_time`)."""
+
+
 # Errors that a retry of the same statement repeats: the data or the request is wrong, not the connection
 NON_RETRYABLE_ERRORS: tuple[type[DBError], ...] = (
     DuplicateKeyError,
@@ -62,6 +66,7 @@ NON_RETRYABLE_ERRORS: tuple[type[DBError], ...] = (
     ConfigurationError,
     UnsupportedOperation,
     ReadOnlyViolation,
+    QueryTimeoutError,
 )
 
 
@@ -88,6 +93,8 @@ _MISSING_TABLE_ERRNOS = frozenset({1146, 1051})
 _PACKET_ERRNOS = frozenset({1153, 1154})
 # 1467 (failed to read auto-increment value): InnoDB reports a deadlock or timeout on the table AUTO-INC lock this way
 _DEADLOCK_ERRNOS = frozenset({1213, 1205, 1020, 1467})
+# 1969 (MariaDB ER_STATEMENT_TIMEOUT), 3024 (MySQL ER_QUERY_TIMEOUT)
+_QUERY_TIMEOUT_ERRNOS = frozenset({1969, 3024})
 _CONN_ERRNOS = frozenset({2002, 2003, 2006, 2013, 2055, 1927})
 # Driver client-side socket timeouts (read / write / connect) leave the connection unusable as well
 _CONN_CLASS_NAMES = frozenset({"InterfaceError", "PoolError", "ReadTimeoutError", "WriteTimeoutError", "ConnectionTimeoutError"})
@@ -110,6 +117,10 @@ def translate_mysql_error(exc: BaseException) -> DBError | None:
         return MissingTableError(f"{text}; create the table or check its name - see DB_API.md 'DDL & Index Management'")
     if errno in _PACKET_ERRNOS or "max_allowed_packet" in low:
         return PacketTooLargeError(text)
+    if errno in _QUERY_TIMEOUT_ERRNOS or (
+        "max_statement_time" in low or "maximum execution time" in low or "statement timeout" in low
+    ):
+        return QueryTimeoutError(text)
     if errno in _DEADLOCK_ERRNOS or (
         errno is None
         and ("deadlock found" in low or "lock wait timeout" in low or "record has changed since last read" in low)
@@ -164,6 +175,7 @@ __all__ = [
     "PacketTooLargeError",
     "ReadOnlyViolation",
     "DeadlockError",
+    "QueryTimeoutError",
     "ConfigurationError",
     "NON_RETRYABLE_ERRORS",
     "is_retryable_error",
