@@ -51,6 +51,8 @@ DEFAULT_API_PORT = 8001
 DEFAULT_QUERY_TIMEOUT_SECONDS = 75
 DEFAULT_CLIENT_TIMEOUT_SECONDS = 95
 DEFAULT_MAIL_MAX_BYTES = 32768
+DEFAULT_MCP_TOOLSET = "core"
+VALID_MCP_TOOLSETS: frozenset[str] = frozenset({"all", "core", "nodemap"})
 DEFAULT_API_SCOPES: frozenset[str] = frozenset({"read"})
 VALID_API_SCOPES: frozenset[str] = frozenset({"read", "nodemap:write", "write"})
 
@@ -447,11 +449,17 @@ def get_api_server_config() -> dict[str, Any]:
         ),
     )
 
+    env_toolset = _get_user_env("API_MCP_TOOLSET") or _get_user_env("KIP_API_MCP_TOOLSET")
+    raw_toolset = env_toolset if env_toolset is not None else raw.get("mcp_toolset", raw.get("toolset", DEFAULT_MCP_TOOLSET))
+    norm_toolset = str(raw_toolset or DEFAULT_MCP_TOOLSET).strip().lower()
+    mcp_toolset = norm_toolset if norm_toolset in VALID_MCP_TOOLSETS else DEFAULT_MCP_TOOLSET
+
     return {
         "host": host,
         "port": port,
         "reload": reload_flag,
         "default_version": default_version,
+        "mcp_toolset": mcp_toolset,
         "query_timeout_seconds": query_timeout_seconds,
         "client_timeout_seconds": client_timeout_seconds,
         "mail_max_bytes": mail_max_bytes,
@@ -465,6 +473,11 @@ def get_api_server_config() -> dict[str, Any]:
         "client_ip_header": client_ip_header,
         "oauth": oauth,
     }
+
+
+def get_default_mcp_toolset() -> str:
+    """Return the configured default MCP toolset (`core`, `nodemap`, or `all`)."""
+    return str(get_api_server_config().get("mcp_toolset") or DEFAULT_MCP_TOOLSET)
 
 
 def apply_config_file(path: str | os.PathLike[str]) -> Path:

@@ -113,11 +113,14 @@ def get_mail_thread(
     versions_only: bool = False,
     include_body: bool = False,
     include_diff: bool = False,
+    include_merged: bool = False,
+    strip_quotes: bool = False,
     max_bytes: Annotated[int | None, Query(ge=256, le=262144)] = None,
+    max_total_bytes: Annotated[int | None, Query(ge=256, le=4194304)] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict[str, Any]:
-    """Messages of an LKML thread (or `sid`/`subthread` slice) chronologically, with optional versions, bodies, and diffs."""
+    """Messages of an LKML thread (or `sid`/`subthread` slice) chronologically, with optional versions, bodies, diffs, and merged commits."""
     clean_mid = mid.strip()
     if not tid and not clean_mid:
         raise HTTPException(status_code=400, detail="Provide `tid` or `mid`.")
@@ -133,14 +136,22 @@ def get_mail_thread(
         res = mailing_list_service.get_thread(tid, mid_hint=clean_mid)
     msgs = list(res.get("messages") or [])
     page, total, truncated = paginate_items(msgs, limit, offset)
+    budget_info: dict[str, Any] = {}
     if (include_body or include_diff) and page and res.get("available", True):
         cap = max_bytes if max_bytes is not None else _default_mail_max_bytes()
-        page = mailing_list_service.enrich_thread_messages(
-            page,
-            include_body=include_body,
-            include_diff=include_diff,
-            max_bytes=cap,
-        )
+        enrich_kwargs: dict[str, Any] = {
+            "include_body": include_body,
+            "include_diff": include_diff,
+            "max_bytes": cap,
+        }
+        if strip_quotes:
+            enrich_kwargs["strip_quotes"] = True
+        if max_total_bytes is not None:
+            enrich_kwargs["max_total_bytes"] = max_total_bytes
+            enrich_kwargs["budget_info"] = budget_info
+        page = mailing_list_service.enrich_thread_messages(page, **enrich_kwargs)
+        if budget_info.get("truncated"):
+            truncated = True
     out: dict[str, Any] = {
         "repo": get_active_repo_name(),
         **res,
@@ -152,9 +163,13 @@ def get_mail_thread(
     }
     if include_body or include_diff:
         out["max_bytes"] = max_bytes if max_bytes is not None else _default_mail_max_bytes()
+        if max_total_bytes is not None:
+            out["max_total_bytes"] = max_total_bytes
+    resolved_tid = int(res.get("thread_id") or res.get("tid") or tid or 0)
     if include_versions:
-        resolved_tid = int(res.get("thread_id") or res.get("tid") or tid or 0)
         out["versions"] = mailing_list_service.get_thread_versions(resolved_tid, mid_hint=clean_mid)
+    if include_merged and res.get("available", True) and (resolved_tid or clean_mid):
+        out["merged"] = merged_commits(clean_mid, resolved_tid)
     return out
 
 

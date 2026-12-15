@@ -330,12 +330,19 @@ class KernelCommitEmailResolver:
         # ---------------------------------------------------------------------
         # Tier 1: Direct Trailer Message-ID Lookup
         # ---------------------------------------------------------------------
+        cover_fallback: SmsgRecord | None = None
         for mid in feat.trailer_mids:
             rec = self.store.get_by_mid(mid)
             if rec:
-                matched = rec
-                matched_tier = int(MLMatchTier.Trailer)
-                break
+                if not self.COVER_LETTER_RE.search(rec.subject):
+                    matched = rec
+                    matched_tier = int(MLMatchTier.Trailer)
+                    break
+                if cover_fallback is None:
+                    cover_fallback = rec
+        if not matched and cover_fallback is not None:
+            matched = cover_fallback
+            matched_tier = int(MLMatchTier.Trailer)
 
         # ---------------------------------------------------------------------
         # Tier 2: Multi-Algorithm Stable Patch-ID Match

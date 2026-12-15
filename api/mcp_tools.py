@@ -558,6 +558,7 @@ class GetCommitArgs(BaseModel):
     )
     context: int = Field(default=3, ge=0, le=20, description="Diff context lines.")
     path: str | None = Field(default=None, max_length=512, description="Filter diff path.")
+    verbose: bool = Field(default=False, description="Skip compact projection.")
     limit: int = Field(default=25, ge=1, le=200, description="Max diff files or merged_commits.")
     offset: int = Field(default=0, ge=0)
 
@@ -1037,7 +1038,10 @@ class GetMailArgs(BaseModel):
     versions_only: bool = Field(default=False, description="Only series versions (thread).")
     include_body: bool = Field(default=False, description="Include message bodies (thread).")
     include_diff: bool = Field(default=False, description="Include patch diffs (thread).")
+    include_merged: bool = Field(default=False, description="Include merged mainline commits and release summary (thread).")
+    strip_quotes: bool = Field(default=False, description="Strip quoted reply text from non-patch replies (thread).")
     max_bytes: int | None = Field(default=None, ge=256, le=262144, description="Per-message byte cap for body/diff.")
+    max_total_bytes: int | None = Field(default=None, ge=256, le=4194304, description="Cumulative byte budget across thread bodies/diffs (thread).")
     include_raw: bool = Field(default=False, description="Include raw RFC822 text (message).")
     include_headers: Literal["essential", "all"] = Field(default="essential", description="Header set (message).")
     verbose: bool = Field(default=False, description="Skip compact projection.")
@@ -1058,7 +1062,10 @@ def _handle_get_mail(
     versions_only: bool = False,
     include_body: bool = False,
     include_diff: bool = False,
+    include_merged: bool = False,
+    strip_quotes: bool = False,
     max_bytes: int | None = None,
+    max_total_bytes: int | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> dict[str, Any]:
@@ -1079,8 +1086,14 @@ def _handle_get_mail(
             thread_kwargs["include_body"] = True
         if include_diff:
             thread_kwargs["include_diff"] = True
+        if include_merged:
+            thread_kwargs["include_merged"] = True
+        if strip_quotes:
+            thread_kwargs["strip_quotes"] = True
         if max_bytes is not None:
             thread_kwargs["max_bytes"] = max_bytes
+        if max_total_bytes is not None:
+            thread_kwargs["max_total_bytes"] = max_total_bytes
         return v1_module.get_mail_thread(**thread_kwargs)
     if mode == "merged":
         return v1_module.get_mail_merged_commits(mid=mid, tid=tid)

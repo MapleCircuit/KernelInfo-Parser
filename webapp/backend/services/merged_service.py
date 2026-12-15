@@ -12,6 +12,7 @@ Each commit gets its first release (section 2.17).
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 from typing import Any
 
@@ -38,7 +39,20 @@ MATCH_TIER_NAMES = {
     9: "PR Merge Tag Match",
 }
 _RELATION_RANK = {"patch": 0, "sibling": 1, "cover": 2, "pull": 3, "pr_tracker_bot": 4}
+_REPLY_PREFIX_RE = re.compile(r"^\s*(?:re|aw|fw|fwd)\s*:\s*", re.IGNORECASE)
 MAX_THREAD_MIDS = 300
+
+
+def _commit_rank(c: dict[str, Any]) -> tuple[int, int, int, int]:
+    """Rank candidate commit links so direct patch (patch_idx >= 1) beats cover (patch_idx == 0)."""
+    rel = str(c.get("relation") or "")
+    idx = int(c.get("patch_idx") or 0)
+    tier = int(c.get("match_tier") or 0)
+    rel_rank = _RELATION_RANK.get(rel, 9)
+    no_idx = 1 if (rel == "patch" and idx <= 0) else 0
+    # Prefer m_commit_email (tier >= 1) over trailer fallback (tier == 0) at equal specificity.
+    tier_rank = 99 if tier == 0 else tier
+    return (rel_rank, no_idx, tier_rank, idx)
 
 
 def clean_mid(mid: str) -> str:
@@ -434,6 +448,34 @@ def merged_commits(mid: str = "", tid: int = 0) -> dict[str, Any]:
     commits: list[dict[str, Any]] = []
     source = "db"
     use_db = False
+
+    def _run_db_probes(reader: Any, network_id: int, probes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        rows_out: list[dict[str, Any]] = []
+        for probe in probes:
+            for r in reader.select_rows(
+                ("m_commit_email", "e"),
+                [
+                    "c.commit_id", "e.message_id", "e.thread_id", "e.relation_type", "e.match_tier",
+                    "e.patch_version", "e.patch_idx", "e.patch_total", "c.commit_hash", "c.subject",
+                ],
+                {"c.network_id": network_id, "e.relation_type": [1, 2, 3, 4, 5], **probe},
+                joins=[Join(("m_commit", "c"), {"c.commit_id": "e.commit_id"})],
+                limit=1000,
+            ):
+                rt = int(r["relation_type"])
+                tier = int(r["match_tier"])
+                rel_name = RELATIONS.get(rt, "patch")
+                rows_out.append({
+                    "_cid": int(r["commit_id"]),
+                    "hash": _hex(r["commit_hash"]), "subject": safe_decode(r["subject"]),
+                    "relation": rel_name, "match_tier": tier,
+                    "match_tier_name": MATCH_TIER_NAMES.get(tier, "Matched"),
+                    "patch_version": int(r["patch_version"]), "patch_idx": int(r["patch_idx"]),
+                    "patch_total": int(r["patch_total"]), "message_id": safe_decode(r["message_id"]),
+                    "thread_id": int(r["thread_id"]),
+                })
+        return rows_out
+
     with get_reader() as reader:
         network_id = get_active_network_id(reader)
         use_db = network_id is not None and indexes_present(reader)
@@ -445,30 +487,29 @@ def merged_commits(mid: str = "", tid: int = 0) -> dict[str, Any]:
                 probes.append({"e.thread_id": tid})
             if mid:
                 probes.append({"e.message_id": mid})
-            raw_db_rows: list[dict[str, Any]] = []
-            for probe in probes:
-                for r in reader.select_rows(
-                    ("m_commit_email", "e"),
-                    [
-                        "c.commit_id", "e.message_id", "e.thread_id", "e.relation_type", "e.match_tier",
-                        "e.patch_version", "e.patch_idx", "e.patch_total", "c.commit_hash", "c.subject",
-                    ],
-                    {"c.network_id": network_id, "e.relation_type": [1, 2, 3, 4, 5], **probe},
-                    joins=[Join(("m_commit", "c"), {"c.commit_id": "e.commit_id"})],
-                    limit=1000,
-                ):
-                    rt = int(r["relation_type"])
-                    tier = int(r["match_tier"])
-                    rel_name = RELATIONS.get(rt, "patch")
-                    raw_db_rows.append({
-                        "_cid": int(r["commit_id"]),
-                        "hash": _hex(r["commit_hash"]), "subject": safe_decode(r["subject"]),
-                        "relation": rel_name, "match_tier": tier,
-                        "match_tier_name": MATCH_TIER_NAMES.get(tier, "Matched"),
-                        "patch_version": int(r["patch_version"]), "patch_idx": int(r["patch_idx"]),
-                        "patch_total": int(r["patch_total"]), "message_id": safe_decode(r["message_id"]),
-                        "thread_id": int(r["thread_id"]),
-                    })
+            raw_db_rows = _run_db_probes(reader, network_id, probes)
+            # If mid-only lookup landed on cover-letter (patch_idx=0) rows, also probe the discovered thread_id
+            # so each commit gets its per-patch (patch_idx >= 1) attribution rather than collapsing onto cover.
+            if (
+                tid == 0
+                and mid
+                and raw_db_rows
+                and not any(r["relation"] in ("pull", "pr_tracker_bot") for r in raw_db_rows)
+                and (
+                    any(r["relation"] == "cover" for r in raw_db_rows)
+                    or all((r.get("patch_idx") or 0) == 0 for r in raw_db_rows)
+                )
+            ):
+                discovered_tid = next((int(r["thread_id"]) for r in raw_db_rows if r.get("thread_id")), 0)
+                if discovered_tid > 0:
+                    tid = discovered_tid
+                    raw_db_rows.extend(_run_db_probes(reader, network_id, [{"e.thread_id": discovered_tid}]))
+            elif tid == 0 and mid and not raw_db_rows:
+                resolved_tid = _resolve_mid_tid(mid)
+                if resolved_tid > 0:
+                    tid = resolved_tid
+                    raw_db_rows = _run_db_probes(reader, network_id, [{"e.thread_id": resolved_tid}])
+
             if raw_db_rows:
                 # When PR rows (relation 4) exist for a mid query, identify merge commits so we prefer the merge
                 # commit over propagated child commits; preserve all patch/cover/sibling rows for series views.
@@ -488,6 +529,17 @@ def merged_commits(mid: str = "", tid: int = 0) -> dict[str, Any]:
     if not commits:
         source = "trailers"
         commits = _from_trailers(mid, tid)
+    else:
+        best_db: dict[str, dict[str, Any]] = {}
+        for c in sorted(commits, key=_commit_rank):
+            best_db.setdefault(c["hash"], c)
+        if any(
+            c.get("relation") == "cover" or (c.get("relation") == "patch" and not c.get("patch_idx"))
+            for c in best_db.values()
+        ):
+            trailer_commits = _from_trailers(mid, tid)
+            if trailer_commits:
+                commits = [*commits, *trailer_commits]
 
     if not commits:
         if tid == 0 and mid:
@@ -496,8 +548,8 @@ def merged_commits(mid: str = "", tid: int = 0) -> dict[str, Any]:
         if pr_commits:
             commits = pr_commits
             source = str(pr_commits[0].get("match_source") or "pull_request")
-            if tid == 0:
-                tid = next((int(c["thread_id"]) for c in commits if c.get("thread_id")), 0)
+    if tid == 0 and commits:
+        tid = next((int(c["thread_id"]) for c in commits if c.get("thread_id")), 0)
 
     if not commits:
         # Short-circuit immediately when no commit link exists (skip sorting and release_badges lookups).
@@ -508,9 +560,9 @@ def merged_commits(mid: str = "", tid: int = 0) -> dict[str, Any]:
             "commits": [],
             "series": {"total": 0, "merged": 0, "first_release": None},
         }
-    # One entry per commit (Patch/Sibling/Cover take precedence over PullRequest/PRTrackerBot for the same SHA)
+    # One entry per commit (Patch with patch_idx >= 1 beats Sibling/Cover/PullRequest/PRTrackerBot for the same SHA)
     seen: dict[str, dict[str, Any]] = {}
-    for c in sorted(commits, key=lambda x: _RELATION_RANK.get(str(x.get("relation")), 9)):
+    for c in sorted(commits, key=_commit_rank):
         seen.setdefault(c["hash"], c)
     commits = sorted(seen.values(), key=lambda c: (c.get("patch_idx") or 0, c["hash"]))
     from webapp.backend.services.commit_facts import release_badges
@@ -520,42 +572,123 @@ def merged_commits(mid: str = "", tid: int = 0) -> dict[str, Any]:
     return {"mid": mid, "tid": tid, "source": source, "commits": commits, "series": summarize(commits)}
 
 
+def _classify_trailer_message(msg: dict[str, Any] | None) -> tuple[str, int, int, int, bool]:
+    """Derive `(relation, patch_version, patch_idx, patch_total, is_reply)` for a message matched via `Link:`."""
+    if not msg:
+        return ("patch", 0, 0, 0, False)
+    subj = str(msg.get("subject") or "")
+    is_reply = bool(_REPLY_PREFIX_RE.match(subj))
+    is_cover = bool(msg.get("is_cover")) and not is_reply
+    is_pull = bool(msg.get("is_pull")) and not is_reply
+    patch_version = int(msg.get("patch_version") or 0)
+    patch_idx = int(msg.get("patch_idx") or 0)
+    patch_total = int(msg.get("patch_total") or 0)
+    if patch_idx == 0 and patch_total == 0 and subj:
+        try:
+            from parser.mailing_list.ml_patch_parser import COVER_LETTER_RE, PATCH_SUBJECT_RE
+            from parser.mailing_list.ml_resolver import KernelCommitEmailResolver
+
+            if COVER_LETTER_RE.search(subj) or KernelCommitEmailResolver.PATCH_NUM_RE.search(subj) or PATCH_SUBJECT_RE.search(subj):
+                pv, pi, pt = KernelCommitEmailResolver.extract_patch_metadata(subj)
+                patch_version = patch_version or pv
+                patch_idx = pi
+                patch_total = pt
+                if COVER_LETTER_RE.search(subj) and not is_reply:
+                    is_cover = True
+        except Exception:  # noqa: BLE001
+            pass
+    if is_cover or (patch_idx == 0 and patch_total > 0 and not is_reply):
+        return ("cover", patch_version, 0, patch_total, is_reply)
+    if is_pull:
+        return ("pull", patch_version, patch_idx, patch_total, is_reply)
+    return ("patch", patch_version, patch_idx, patch_total, is_reply)
+
+
 def _from_trailers(mid: str, tid: int) -> list[dict[str, Any]]:
     from webapp.backend.services import commit_relations
+
+    eff_tid = int(tid or 0)
+    if eff_tid <= 0 and mid:
+        eff_tid = _resolve_mid_tid(mid)
     mids = [mid] if mid else []
-    if tid:
+    msg_meta: dict[str, dict[str, Any]] = {}
+    if eff_tid:
         try:
             from webapp.backend.services.mailing_list_service import (
                 mailing_list_service,
             )
-            thread = mailing_list_service.get_thread(tid, mid_hint=mid)
+            thread = mailing_list_service.get_thread(eff_tid, mid_hint=mid)
             for m in (thread.get("messages") or [])[:MAX_THREAD_MIDS]:
-                if m.get("message_id"):
-                    mids.append(clean_mid(m["message_id"]))
+                raw_mid = clean_mid(str(m.get("message_id") or ""))
+                if raw_mid:
+                    mids.append(raw_mid)
+                    msg_meta.setdefault(commit_relations.normalize_mid(raw_mid), m)
+                for alias in m.get("mids") or ():
+                    c_alias = clean_mid(str(alias or ""))
+                    if c_alias:
+                        msg_meta.setdefault(commit_relations.normalize_mid(c_alias), m)
         except Exception as exc:  # noqa: BLE001 - the thread service may be unavailable
-            logger.debug("thread %s unavailable for the trailer fallback: %s", tid, exc)
+            logger.debug("thread %s unavailable for the trailer fallback: %s", eff_tid, exc)
     unique_mids = [m for m in dict.fromkeys(mids) if m]
     if not unique_mids:
         return []
-    hashes: dict[str, str] = {}
     # m_commit_link first (ingested commits); the relation index only when the database does not answer
     stored = commit_relations.db_commits_for_mids(unique_mids)
     if stored is None:
         state = commit_relations.ensure_index()
         if state.get("state") != "done":
             return []
+
+    candidates_by_hash: dict[str, list[str]] = {}
     for m in unique_mids:
         found = stored.get(commit_relations.normalize_mid(m), []) if stored is not None else \
             commit_relations.relation_index.commits_for_mid(m)
         for h in found:
-            hashes.setdefault(h, m)
-    if not hashes:
+            candidates_by_hash.setdefault(h, []).append(m)
+    if not candidates_by_hash:
         return []
+
+    # Best-effort metadata lookup when tid was unavailable so single-patch/cover links still classify accurately.
+    if eff_tid <= 0 and mid and commit_relations.normalize_mid(mid) not in msg_meta:
+        try:
+            from webapp.backend.services.mailing_list_service import mailing_list_service
+
+            detail = mailing_list_service.get_message(mid)
+            if isinstance(detail, dict) and detail.get("available"):
+                msg_meta[commit_relations.normalize_mid(mid)] = detail
+                if detail.get("tid"):
+                    eff_tid = int(detail["tid"])
+        except Exception:  # noqa: BLE001
+            pass
+
+    chosen: dict[str, tuple[tuple[int, int, int], str, str, int, int, int]] = {}
+    for h, matched_mids in candidates_by_hash.items():
+        for m in matched_mids:
+            meta = msg_meta.get(commit_relations.normalize_mid(m))
+            rel, pv, pi, pt, is_reply = _classify_trailer_message(meta)
+            rank = (
+                0 if (rel == "patch" and pi >= 1) else 1 if rel == "patch" else 2 if rel == "cover" else 3,
+                0 if not is_reply else 1,
+                -(pi or 0),
+            )
+            prev = chosen.get(h)
+            if prev is None or rank < prev[0]:
+                chosen[h] = (rank, m, rel, pv, pi, pt)
+
     from webapp.backend.services.commit_facts import git_facts
-    facts = git_facts(list(hashes)[:200])
+    facts = git_facts(list(chosen)[:200])
     out = []
-    for h, m in hashes.items():
-        out.append({"hash": h, "subject": (facts.get(h) or {}).get("subject", ""), "relation": "patch", "match_tier": 0,
-                    "match_tier_name": MATCH_TIER_NAMES[0], "patch_version": 0, "patch_idx": 0, "patch_total": 0,
-                    "message_id": m, "thread_id": tid})
+    for h, (_rank, m, rel, pv, pi, pt) in chosen.items():
+        out.append({
+            "hash": h,
+            "subject": (facts.get(h) or {}).get("subject", ""),
+            "relation": rel,
+            "match_tier": 0,
+            "match_tier_name": MATCH_TIER_NAMES[0],
+            "patch_version": pv,
+            "patch_idx": pi,
+            "patch_total": pt,
+            "message_id": m,
+            "thread_id": eff_tid,
+        })
     return out

@@ -501,7 +501,7 @@ class ApiAuthMiddleware:
                     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
                     "Access-Control-Allow-Headers": (
                         "Authorization, Content-Type, Accept, MCP-Protocol-Version, "
-                        "Mcp-Session-Id, X-API-Key, X-KI-Repo"
+                        "Mcp-Session-Id, X-API-Key, X-KI-Repo, X-KI-Toolset"
                     ),
                     "Access-Control-Max-Age": "86400",
                 },

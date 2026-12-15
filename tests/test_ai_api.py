@@ -1230,11 +1230,32 @@ class TestAiApiEndpoints(unittest.TestCase):
             self.assertEqual(r_mm.json()["body"], "Hello")
 
             self.assertEqual(self.client.get("/api/v1/mail/thread", headers=self.auth).status_code, 400)
-            r_mt = self.client.get("/api/v1/mail/thread?tid=42&include_versions=true", headers=self.auth)
+            r_mt = self.client.get("/api/v1/mail/thread?tid=42&include_versions=true&include_merged=true", headers=self.auth)
             self.assertEqual(r_mt.status_code, 200)
             self.assertEqual(r_mt.json()["repo"], "linux")
             self.assertEqual(r_mt.json()["total"], 1)
             self.assertEqual(r_mt.json()["versions"]["series"][0]["version"], 1)
+            self.assertEqual(r_mt.json()["merged"]["commits"][0]["sha"], self.linux_sha)
+
+            # REST /api/v1/mail/thread accepts strip_quotes and max_total_bytes
+            with patch("webapp.backend.services.mailing_list_service.mailing_list_service.get_messages_batch", return_value={
+                "available": True,
+                "requested": 1,
+                "total": 1,
+                "missing": [],
+                "messages": [{"available": True, "message_id": "msg1@example.com", "is_patch": False, "is_cover": False,
+                              "body": "On Mon, Jan 1, 2024, Bob wrote:\n> quoted\n\n" + ("X" * 400), "diff": None}],
+            }):
+                r_mt_q = self.client.get(
+                    "/api/v1/mail/thread?tid=42&include_body=true&strip_quotes=true&max_total_bytes=256",
+                    headers=self.auth,
+                )
+                self.assertEqual(r_mt_q.status_code, 200)
+                q_body = r_mt_q.json()
+                self.assertTrue(q_body["truncated"])
+                self.assertEqual(q_body["max_total_bytes"], 256)
+                self.assertNotIn("> quoted", q_body["messages"][0]["body"])
+                self.assertEqual(len(q_body["messages"][0]["body"].encode("utf-8")), 256)
 
             self.assertEqual(self.client.get("/api/v1/mail/merged", headers=self.auth).status_code, 400)
             r_mrg = self.client.get("/api/v1/mail/merged?mid=msg1@example.com", headers=self.auth)

@@ -48,6 +48,75 @@ def truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool, int]:
     return cut, True, orig_len
 
 
+def strip_quoted_reply(text: str) -> str:
+    """Strip `>`-prefixed quote blocks and leading reply attribution headers from a non-patch reply."""
+    if not text:
+        return ""
+    lines = text.splitlines()
+    n = len(lines)
+    is_quote = [bool(re.match(r"^\s*>", ln)) for ln in lines]
+
+    def _has_following_quote(start_idx: int) -> bool:
+        for j in range(start_idx, min(n, start_idx + 3)):
+            if is_quote[j]:
+                return True
+            if lines[j].strip():
+                return False
+        return False
+
+    drop = list(is_quote)
+    i = 0
+    while i < n:
+        if drop[i]:
+            i += 1
+            continue
+        stripped = lines[i].strip()
+        if not stripped:
+            i += 1
+            continue
+        # Single-line attribution header: "On <date>, <author> wrote:" / "<author> writes:" / "-----Original Message-----"
+        if re.match(r"^On\b.+\b(?:wrote|writes):\s*$", stripped, re.IGNORECASE):
+            drop[i] = True
+            i += 1
+            continue
+        if re.match(r"^-{3,}\s*Original Message\s*-{3,}$", stripped, re.IGNORECASE) and _has_following_quote(i + 1):
+            drop[i] = True
+            i += 1
+            continue
+        if re.search(r"\b(?:wrote|writes):\s*$", stripped, re.IGNORECASE) and _has_following_quote(i + 1):
+            drop[i] = True
+            i += 1
+            continue
+        # Two-line wrapped attribution header: "On <date>, <author>\n<email> wrote:"
+        if (
+            i + 1 < n
+            and re.match(r"^On\b", stripped, re.IGNORECASE)
+            and re.search(r"\b(?:wrote|writes):\s*$", lines[i + 1].strip(), re.IGNORECASE)
+            and (_has_following_quote(i + 2) or "<" in lines[i + 1] or "@" in lines[i + 1])
+        ):
+            drop[i] = True
+            drop[i + 1] = True
+            i += 2
+            continue
+        i += 1
+
+    kept: list[str] = []
+    prev_blank = True
+    for idx, ln in enumerate(lines):
+        if drop[idx]:
+            continue
+        if not ln.strip():
+            if not prev_blank:
+                kept.append("")
+            prev_blank = True
+        else:
+            kept.append(ln)
+            prev_blank = False
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return "\n".join(kept)
+
+
 def truncate_diff_value(diff_val: Any, max_bytes: int) -> tuple[Any, bool, int]:
     """Cap a diff string or structured diff dict to at most `max_bytes` UTF-8 bytes."""
     if diff_val is None:
@@ -460,9 +529,15 @@ class MailingListService:
         include_body: bool = False,
         include_diff: bool = False,
         max_bytes: int = DEFAULT_MAIL_MAX_BYTES,
+        strip_quotes: bool = False,
+        max_total_bytes: int | None = None,
+        budget_info: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """Attach batched `body` and/or `diff` fields (capped to `max_bytes` per message) to thread rows."""
+        """Attach batched `body` and/or `diff` fields (capped to `max_bytes` per message and optional `max_total_bytes`)."""
         if (not include_body and not include_diff) or not messages:
+            if budget_info is not None:
+                budget_info["truncated"] = False
+                budget_info["total_bytes"] = 0
             return messages
         targets: list[str] = []
         msg_keys: list[str] = []
@@ -472,6 +547,9 @@ class MailingListService:
             if key:
                 targets.append(key)
         if not targets:
+            if budget_info is not None:
+                budget_info["truncated"] = False
+                budget_info["total_bytes"] = 0
             return messages
 
         by_key: dict[str, dict[str, Any]] = {}
@@ -492,6 +570,10 @@ class MailingListService:
 
         enriched: list[dict[str, Any]] = []
         cap = max(256, int(max_bytes or DEFAULT_MAIL_MAX_BYTES))
+        total_cap = int(max_total_bytes) if max_total_bytes is not None and int(max_total_bytes) > 0 else None
+        used_bytes = 0
+        budget_truncated = False
+
         for m, key in zip(messages, msg_keys):
             out_m = dict(m)
             detail = by_key.get(key)
@@ -502,25 +584,87 @@ class MailingListService:
                     out_m["is_pull"] = bool(detail["is_pull"])
                 if detail.get("is_patch") is not None:
                     out_m["is_patch"] = bool(detail["is_patch"]) and not bool(out_m.get("is_pull"))
+                if detail.get("is_cover") is not None:
+                    out_m["is_cover"] = bool(detail["is_cover"])
+                is_non_patch_reply = not bool(out_m.get("is_patch")) and not bool(out_m.get("is_cover"))
+
                 if include_body:
                     raw_body = str(detail.get("body") or "")
-                    body_txt, body_trunc, body_len = truncate_utf8(raw_body, cap)
-                    out_m["body"] = body_txt
-                    if body_trunc:
-                        out_m["body_truncated"] = True
-                        out_m["body_bytes"] = body_len
+                    if strip_quotes and is_non_patch_reply:
+                        raw_body = strip_quoted_reply(raw_body)
+                    if total_cap is not None:
+                        remaining = total_cap - used_bytes
+                        orig_body_len = len(raw_body.encode("utf-8"))
+                        if remaining <= 0:
+                            if orig_body_len > 0:
+                                out_m["body_truncated"] = True
+                                out_m["body_bytes"] = orig_body_len
+                                budget_truncated = True
+                        else:
+                            body_txt, body_trunc, body_len = truncate_utf8(raw_body, min(cap, remaining))
+                            out_m["body"] = body_txt
+                            used_bytes += len(body_txt.encode("utf-8"))
+                            if body_trunc:
+                                out_m["body_truncated"] = True
+                                out_m["body_bytes"] = body_len
+                                if body_len > remaining:
+                                    budget_truncated = True
+                    else:
+                        body_txt, body_trunc, body_len = truncate_utf8(raw_body, cap)
+                        out_m["body"] = body_txt
+                        used_bytes += len(body_txt.encode("utf-8"))
+                        if body_trunc:
+                            out_m["body_truncated"] = True
+                            out_m["body_bytes"] = body_len
                     for extra_k in ("commentary", "diffstat", "trailers", "pull_request"):
                         if detail.get(extra_k):
                             out_m[extra_k] = detail[extra_k]
                 elif detail.get("pull_request"):
                     out_m["pull_request"] = detail["pull_request"]
+
                 if include_diff:
-                    diff_val, diff_trunc, diff_len = truncate_diff_value(detail.get("diff"), cap)
-                    out_m["diff"] = diff_val
-                    if diff_trunc:
-                        out_m["diff_truncated"] = True
-                        out_m["diff_bytes"] = diff_len
+                    raw_diff = detail.get("diff")
+                    if raw_diff is None:
+                        if total_cap is None or (total_cap - used_bytes) > 0:
+                            out_m["diff"] = None
+                    elif total_cap is not None:
+                        remaining = total_cap - used_bytes
+                        _, _, orig_diff_len = truncate_diff_value(raw_diff, 0)
+                        if remaining <= 0:
+                            if orig_diff_len > 0:
+                                out_m["diff_truncated"] = True
+                                out_m["diff_bytes"] = orig_diff_len
+                                budget_truncated = True
+                        else:
+                            diff_val, diff_trunc, diff_len = truncate_diff_value(raw_diff, min(cap, remaining))
+                            written_len = (
+                                len(diff_val.encode("utf-8"))
+                                if isinstance(diff_val, str)
+                                else len(json.dumps(diff_val, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"))
+                            )
+                            if written_len > remaining:
+                                out_m["diff_truncated"] = True
+                                out_m["diff_bytes"] = diff_len
+                                budget_truncated = True
+                            else:
+                                out_m["diff"] = diff_val
+                                used_bytes += written_len
+                                if diff_trunc:
+                                    out_m["diff_truncated"] = True
+                                    out_m["diff_bytes"] = diff_len
+                                    if diff_len > remaining:
+                                        budget_truncated = True
+                    else:
+                        diff_val, diff_trunc, diff_len = truncate_diff_value(raw_diff, cap)
+                        out_m["diff"] = diff_val
+                        if diff_trunc:
+                            out_m["diff_truncated"] = True
+                            out_m["diff_bytes"] = diff_len
             enriched.append(out_m)
+
+        if budget_info is not None:
+            budget_info["truncated"] = budget_truncated
+            budget_info["total_bytes"] = used_bytes
         return enriched
 
     def _live_get(self, cache: OrderedDict, key: Any) -> dict[str, Any] | None:

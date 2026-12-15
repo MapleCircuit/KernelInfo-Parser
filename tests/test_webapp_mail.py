@@ -760,6 +760,53 @@ class TestMergedCommits(unittest.TestCase):
         self.assertTrue(enriched[1].get("diff_truncated"))
         self.assertEqual(len(enriched[1]["diff"].encode("utf-8")), 256)
 
+    def test_strip_quotes_and_max_total_bytes_budget(self) -> None:
+        from webapp.backend.services.mailing_list_service import strip_quoted_reply
+
+        wrapped_reply = (
+            "On Tue, Feb 2, 2024 at 12:00:00PM +0000, Very Long Name\n"
+            "<long.author@example.com> wrote:\n"
+            "> old hunk line 1\n"
+            "> old hunk line 2\n\n"
+            "Please add a null check.\n\n"
+            "Bob <bob@example.com> writes:\n"
+            "> another quote\n\n"
+            "Acked-by: Charlie <c@kernel.org>\n"
+        )
+        self.assertEqual(strip_quoted_reply(wrapped_reply), "Please add a null check.\n\nAcked-by: Charlie <c@kernel.org>")
+
+        svc = MailingListService(max_email_cache=8, max_thread_cache=8, max_search_cache=8)
+        mock_client = MagicMock()
+        mock_client.get_email_details_batch.return_value = {
+            "c@k.org": {"num": 1, "message_id": "c@k.org", "is_patch": False, "is_cover": True,
+                        "body": "On cover:\n> keep this quote on cover\nCover prose.", "diff": None},
+            "r@k.org": {"num": 2, "message_id": "r@k.org", "is_patch": False, "is_cover": False,
+                        "body": wrapped_reply, "diff": None},
+            "p1@k.org": {"num": 3, "message_id": "p1@k.org", "is_patch": True, "is_cover": False,
+                         "body": "Patch msg\n> kept in patch", "diff": "+" * 300},
+        }
+        svc._client = mock_client
+        msgs = [
+            {"num": 1, "message_id": "c@k.org", "subject": "[PATCH 0/1] cover", "is_cover": True},
+            {"num": 2, "message_id": "r@k.org", "subject": "Re: [PATCH 1/1] change", "is_cover": False},
+            {"num": 3, "message_id": "p1@k.org", "subject": "[PATCH 1/1] change", "is_cover": False},
+        ]
+        budget: dict[str, object] = {}
+        out = svc.enrich_thread_messages(
+            msgs,
+            include_body=True,
+            include_diff=True,
+            max_bytes=1024,
+            strip_quotes=True,
+            max_total_bytes=200,
+            budget_info=budget,
+        )
+        self.assertTrue(budget["truncated"])
+        self.assertLessEqual(int(budget["total_bytes"]), 200)
+        self.assertIn("> keep this quote on cover", out[0]["body"])
+        self.assertEqual(out[1]["body"], "Please add a null check.\n\nAcked-by: Charlie <c@kernel.org>")
+        self.assertTrue(out[2].get("diff_truncated") or out[2].get("body_truncated"))
+
     def test_subthread_sid_scoping_on_mega_thread(self) -> None:
         svc = MailingListService(max_email_cache=8, max_thread_cache=8, max_search_cache=8)
         mock_client = MagicMock()
@@ -856,3 +903,82 @@ class TestMergedCommits(unittest.TestCase):
             self.assertEqual(out_tag["source"], "pr_merge_tag")
             self.assertEqual(out_tag["commits"][0]["hash"], merge_sha)
             self.assertEqual(out_tag["commits"][0]["match_tier"], 9)
+
+    def test_per_patch_commit_attribution_across_db_and_trailers(self) -> None:
+        from db_engine import MockDB
+        from tests.db_fixtures import patch_reader
+        from webapp.backend.services import commit_relations
+        from webapp.backend.services import merged_service as ms
+
+        c1_sha = "11" * 20
+        c2_sha = "22" * 20
+        c3_sha = "33" * 20
+        db = MockDB(use_global=False)
+        db.insert_rows(
+            "m_commit",
+            ["commit_id", "network_id", "commit_hash", "author_id", "author_date", "committer_id", "committer_date", "subject", "message"],
+            [
+                (1, 4, bytes.fromhex(c1_sha), 0, 0, 0, 0, "patch one", ""),
+                (2, 4, bytes.fromhex(c2_sha), 0, 0, 0, 0, "patch two", ""),
+                (3, 4, bytes.fromhex(c3_sha), 0, 0, 0, 0, "cover-only commit", ""),
+            ],
+        )
+        # m_commit_email has CoverLetter rows (patch_idx=0) for all 3 commits and Patch row only for commit 1;
+        # m_commit_link has direct Link: trailer for commit 2 -> p2@x and commit 3 -> cover@x.
+        db.insert_rows(
+            "m_commit_email",
+            ["commit_id", "message_id", "thread_id", "relation_type", "match_tier", "patch_version", "patch_idx", "patch_total"],
+            [
+                (1, "cover@x", 50, 2, 1, 2, 0, 3),
+                (1, "p1@x", 50, 1, 1, 2, 1, 3),
+                (2, "cover@x", 50, 2, 1, 2, 0, 3),
+                (3, "cover@x", 50, 2, 1, 2, 0, 3),
+            ],
+        )
+        db.insert_rows(
+            "m_commit_link",
+            ["commit_id", "message_id"],
+            [
+                (2, "cover@x"),
+                (2, "p2@x"),
+                (3, "cover@x"),
+            ],
+        )
+        fake_svc = MailingListService()
+        fake_client = MagicMock()
+        fake_client.resolve_tid.return_value = 50
+        fake_client.get_thread.return_value = {
+            "tid": 50,
+            "total": 4,
+            "messages": [
+                {"num": 1, "tid": 50, "message_id": "cover@x", "subject": "[PATCH v2 0/3] series", "is_cover": True, "is_patch": True, "patch_version": 2, "patch_idx": 0, "patch_total": 3},
+                {"num": 2, "tid": 50, "message_id": "p1@x", "subject": "[PATCH v2 1/3] one", "is_cover": False, "is_patch": True, "patch_version": 2, "patch_idx": 1, "patch_total": 3},
+                {"num": 3, "tid": 50, "message_id": "p2@x", "subject": "[PATCH v2 2/3] two", "is_cover": False, "is_patch": True, "patch_version": 2, "patch_idx": 2, "patch_total": 3},
+                {"num": 4, "tid": 50, "message_id": "p3@x", "subject": "[PATCH v2 3/3] three", "is_cover": False, "is_patch": True, "patch_version": 2, "patch_idx": 3, "patch_total": 3},
+            ],
+        }
+        fake_svc._client = fake_client
+
+        with patch_reader(db), patch.object(ms, "get_active_network_id", return_value=4), \
+                patch.object(commit_relations, "get_active_network_id", return_value=4), \
+                patch.object(commit_relations, "db_ready", return_value=True), \
+                patch("webapp.backend.services.mailing_list_service.mailing_list_service", fake_svc), \
+                patch("webapp.backend.services.commit_facts.release_badges", return_value={}), \
+                patch("webapp.backend.services.commit_facts.git_facts", return_value={
+                    c2_sha: {"subject": "patch two"},
+                    c3_sha: {"subject": "cover-only commit"},
+                }):
+            # 1. Querying by cover@x without tid resolves tid and attributes patches 1 & 2 to relation="patch"
+            out_db = ms.merged_commits(mid="cover@x")
+            by_hash = {c["hash"]: c for c in out_db["commits"]}
+            self.assertEqual((by_hash[c1_sha]["relation"], by_hash[c1_sha]["patch_idx"], by_hash[c1_sha]["message_id"]), ("patch", 1, "p1@x"))
+            self.assertEqual((by_hash[c2_sha]["relation"], by_hash[c2_sha]["patch_idx"], by_hash[c2_sha]["message_id"]), ("patch", 2, "p2@x"))
+            self.assertEqual((by_hash[c3_sha]["relation"], by_hash[c3_sha]["patch_idx"], by_hash[c3_sha]["message_id"]), ("cover", 0, "cover@x"))
+
+            # 2. Pure trailer fallback (without m_commit_email indexes) also maps per-patch Link: trailers to patch_idx=2
+            with patch.object(ms, "indexes_present", return_value=False):
+                out_tr = ms.merged_commits(mid="cover@x")
+            tr_by_hash = {c["hash"]: c for c in out_tr["commits"]}
+            self.assertEqual(out_tr["source"], "trailers")
+            self.assertEqual((tr_by_hash[c2_sha]["relation"], tr_by_hash[c2_sha]["patch_idx"], tr_by_hash[c2_sha]["message_id"]), ("patch", 2, "p2@x"))
+            self.assertEqual((tr_by_hash[c3_sha]["relation"], tr_by_hash[c3_sha]["patch_idx"], tr_by_hash[c3_sha]["message_id"]), ("cover", 0, "cover@x"))

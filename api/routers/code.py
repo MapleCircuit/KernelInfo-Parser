@@ -64,6 +64,8 @@ def get_capabilities(
     from api.mcp import (  # lazy: api.mcp imports v1
         MCP_PATH,
         SUPPORTED_PROTOCOL_VERSIONS,
+        VALID_TOOLSETS,
+        get_active_mcp_toolset,
         visible_tools,
     )
 
@@ -100,8 +102,10 @@ def get_capabilities(
             "transport": "streamable-http",
             "stateless": True,
             "protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
-            "stdio": "python3 api/mcp_stdio.py [-c config.json] [--repo NAME] [--allow-writes]",
+            "stdio": "python3 api/mcp_stdio.py [-c config.json] [--repo NAME] [--toolset {core,nodemap,all}] [--allow-writes]",
             "read_only": read_only,
+            "toolset": get_active_mcp_toolset(),
+            "toolsets": sorted(VALID_TOOLSETS),
             "tools": len(exposed),
             "timeouts": timeouts,
         },

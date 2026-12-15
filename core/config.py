@@ -180,6 +180,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "port": 8001,
         "reload": False,
         "default_version": "v3.0",
+        "mcp_toolset": "core",
         "query_timeout_seconds": 75,
         "client_timeout_seconds": 95,
         "mail_max_bytes": 32768,

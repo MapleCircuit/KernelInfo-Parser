@@ -34,11 +34,14 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from api.config import (
+    DEFAULT_MCP_TOOLSET,
     DEFAULT_QUERY_TIMEOUT_SECONDS,
+    VALID_MCP_TOOLSETS,
     default_man_repo_name,
     get_active_features,
     get_active_repo_name,
     get_api_server_config,
+    get_default_mcp_toolset,
     remaining_request_budget,
     request_deadline_context,
     require_feature,
@@ -63,7 +66,7 @@ SERVER_VERSION = "1.0.0"
 MCP_PATH = "/api/mcp"
 MCP_CORE_PATH = "/api/mcp/core"
 MCP_NODEMAP_PATH = "/api/mcp/nodemap"
-VALID_TOOLSETS: frozenset[str] = frozenset({"all", "core", "nodemap"})
+VALID_TOOLSETS: frozenset[str] = VALID_MCP_TOOLSETS
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
 MAX_BODY_BYTES = 1 << 20
@@ -79,7 +82,7 @@ INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 _ENVELOPE_ERRORS = (PARSE_ERROR, INVALID_REQUEST)
 
-_ACTIVE_MCP_TOOLSET: ContextVar[str] = ContextVar("kip_mcp_toolset", default="all")
+_ACTIVE_MCP_TOOLSET: ContextVar[str | None] = ContextVar("kip_mcp_toolset", default=None)
 _ACTIVE_PROGRESS_EMITTER: ContextVar[Callable[[dict[str, Any]], None] | None] = ContextVar(
     "kip_mcp_progress_emitter", default=None
 )
@@ -323,18 +326,21 @@ _EMPTY_EDGE_UI_KEYS: frozenset[str] = frozenset({
 
 def get_active_mcp_toolset() -> str:
     """Return the active MCP toolset profile (`all`, `core`, or `nodemap`)."""
-    return _ACTIVE_MCP_TOOLSET.get()
+    active = _ACTIVE_MCP_TOOLSET.get()
+    if active is not None:
+        return active
+    return get_default_mcp_toolset()
 
 
-def set_active_mcp_toolset(toolset: str) -> Token[str]:
+def set_active_mcp_toolset(toolset: str | None) -> Token[str | None]:
     """Bind the active MCP toolset profile for the current request/session."""
-    norm = (toolset or "all").strip().lower()
+    norm = get_default_mcp_toolset() if toolset is None else (toolset or DEFAULT_MCP_TOOLSET).strip().lower()
     if norm not in VALID_TOOLSETS:
         raise ValueError(f"Invalid MCP toolset {toolset!r}; expected one of: all, core, nodemap.")
     return _ACTIVE_MCP_TOOLSET.set(norm)
 
 
-def reset_active_mcp_toolset(token: Token[str] | None) -> None:
+def reset_active_mcp_toolset(token: Token[str | None] | None) -> None:
     """Restore the active MCP toolset profile."""
     if token is not None:
         _ACTIVE_MCP_TOOLSET.reset(token)
@@ -1108,6 +1114,40 @@ def _compact_nodemap_struct_items(items: list[Any]) -> list[Any]:
     return out
 
 
+def _same_release_info(top_rel: Any, nested_rel: Any) -> bool:
+    """True when a nested `released` object duplicates the top-level `released` payload."""
+    if top_rel == nested_rel:
+        return True
+    if not isinstance(top_rel, dict) or not isinstance(nested_rel, dict) or not nested_rel:
+        return False
+    return all(top_rel.get(k) == v for k, v in nested_rel.items())
+
+
+def _contributors_match_trailers(trailers: list[Any], contributors: list[Any]) -> bool:
+    """True when `contributors` is an exact person/role rollup of `trailers`."""
+    if not trailers and not contributors:
+        return True
+    derived: dict[tuple[str, str], list[str]] = {}
+    for t in trailers:
+        if not isinstance(t, dict):
+            return False
+        name = str(t.get("name") or "").strip().lower()
+        email = str(t.get("email") or "").strip().lower()
+        role = str(t.get("role_name") or t.get("tag") or "").strip()
+        roles = derived.setdefault((name, email), [])
+        if role and role not in roles:
+            roles.append(role)
+    actual: dict[tuple[str, str], list[str]] = {}
+    for c in contributors:
+        if not isinstance(c, dict):
+            return False
+        name = str(c.get("name") or "").strip().lower()
+        email = str(c.get("email") or "").strip().lower()
+        roles = [str(r).strip() for r in (c.get("roles") or ()) if str(r).strip()]
+        actual[(name, email)] = roles
+    return list(derived.items()) == list(actual.items())
+
+
 def _project_mcp_result(
     name: str,
     result: Any,
@@ -1191,23 +1231,75 @@ def _project_mcp_result(
     if name == "get_mail" and (input_args.get("mode") in (None, "message")):
         def _compact_msg(msg_obj: dict[str, Any]) -> dict[str, Any]:
             c = dict(msg_obj)
-            if not proj_opts.get("include_raw"):
+            include_raw = bool(proj_opts.get("include_raw"))
+            if not include_raw:
                 c.pop("raw", None)
-            if proj_opts.get("include_headers", "essential") != "all" and isinstance(c.get("headers"), dict):
-                c["headers"] = {
-                    k: v for k, v in c["headers"].items() if str(k).lower() in _ESSENTIAL_MAIL_HEADERS
-                }
             if "commit_message" in c and (c["commit_message"] is None or c["commit_message"] == c.get("body")):
                 c.pop("commit_message", None)
             if "review_trailers" in c and "trailers" in c and c["review_trailers"] == c["trailers"]:
                 c.pop("review_trailers", None)
             if c.get("pull_request") is None:
                 c.pop("pull_request", None)
+            if include_raw and c.get("raw") is not None:
+                c.pop("headers", None)
+                c.pop("body", None)
+            elif proj_opts.get("include_headers", "essential") != "all" and isinstance(c.get("headers"), dict):
+                c["headers"] = {
+                    k: v for k, v in c["headers"].items() if str(k).lower() in _ESSENTIAL_MAIL_HEADERS
+                }
             return c
 
         out = _compact_msg(result)
         if isinstance(out.get("messages"), list):
             out["messages"] = [_compact_msg(m) if isinstance(m, dict) else m for m in out["messages"]]
+        return out
+
+    if name == "get_commit":
+        out = dict(result)
+        author_obj = out.get("author")
+        if isinstance(author_obj, dict):
+            if "author_name" in out and (out["author_name"] == author_obj.get("name") or author_obj.get("name") is not None):
+                out.pop("author_name", None)
+            if "author_email" in out and (out["author_email"] == author_obj.get("email") or author_obj.get("email") is not None):
+                out.pop("author_email", None)
+        committer_obj = out.get("committer")
+        if isinstance(committer_obj, dict):
+            if "committer_name" in out and (out["committer_name"] == committer_obj.get("name") or committer_obj.get("name") is not None):
+                out.pop("committer_name", None)
+            if "committer_email" in out and (out["committer_email"] == committer_obj.get("email") or committer_obj.get("email") is not None):
+                out.pop("committer_email", None)
+        if (
+            isinstance(out.get("trailers"), list)
+            and isinstance(out.get("contributors"), list)
+            and _contributors_match_trailers(out["trailers"], out["contributors"])
+        ):
+            out.pop("contributors", None)
+        if isinstance(out.get("relations"), dict):
+            rels = dict(out["relations"])
+            if "released" in out and "released" in rels and _same_release_info(out.get("released"), rels["released"]):
+                rels.pop("released", None)
+            if isinstance(rels.get("index"), dict):
+                rel_idx = dict(rels["index"])
+                if "released" in out and "released" in rel_idx and _same_release_info(out.get("released"), rel_idx["released"]):
+                    rel_idx.pop("released", None)
+                if "index" in out and rel_idx == out["index"]:
+                    rels.pop("index", None)
+                elif not rel_idx and "released" in rels["index"]:
+                    rels.pop("index", None)
+                else:
+                    rels["index"] = rel_idx
+            if "linked_emails" in out and "linked_emails" in rels:
+                if rels["linked_emails"] != out["linked_emails"] and isinstance(out.get("linked_emails"), list) and isinstance(rels.get("linked_emails"), list):
+                    seen_mids = {e.get("message_id") for e in out["linked_emails"] if isinstance(e, dict) and e.get("message_id")}
+                    merged_le = list(out["linked_emails"])
+                    for item in rels["linked_emails"]:
+                        if isinstance(item, dict) and item.get("message_id") not in seen_mids:
+                            if item.get("message_id"):
+                                seen_mids.add(item["message_id"])
+                            merged_le.append(item)
+                    out["linked_emails"] = merged_le
+                rels.pop("linked_emails", None)
+            out["relations"] = rels
         return out
 
     if name == "get_kconfig_symbol" and (input_args.get("mode") in (None, "detail")):
@@ -1741,15 +1833,17 @@ def _summarize_mcp_call(payload: Any) -> str:
 async def _mcp_post_impl(request: Request, *, fixed_toolset: str | None = None) -> Response:
     """Stateless Streamable HTTP handler shared by `/api/mcp`, `/api/mcp/core`, and `/api/mcp/nodemap`."""
     query_toolset = request.query_params.get("toolset")
-    if query_toolset is not None:
-        norm_q = query_toolset.strip().lower()
+    header_toolset = request.headers.get("x-ki-toolset")
+    raw_toolset = query_toolset if query_toolset is not None else header_toolset
+    if raw_toolset is not None:
+        norm_q = raw_toolset.strip().lower()
         if norm_q not in VALID_TOOLSETS:
-            logger.warning("MCP[%s] 400 invalid toolset %r", fixed_toolset or "all", query_toolset[:32])
+            logger.warning("MCP[%s] 400 invalid toolset %r", fixed_toolset or get_default_mcp_toolset(), raw_toolset[:32])
             return JSONResponse(
                 _error(
                     None,
                     INVALID_REQUEST,
-                    f"Invalid toolset {query_toolset[:32]!r}; expected one of: all, core, nodemap.",
+                    f"Invalid toolset {raw_toolset[:32]!r}; expected one of: all, core, nodemap.",
                 ),
                 status_code=400,
             )
@@ -1765,7 +1859,7 @@ async def _mcp_post_impl(request: Request, *, fixed_toolset: str | None = None) 
             )
         active_toolset = norm_q
     else:
-        active_toolset = fixed_toolset or "all"
+        active_toolset = fixed_toolset or get_default_mcp_toolset()
 
     header_version = request.headers.get("mcp-protocol-version")
     if header_version and header_version not in SUPPORTED_PROTOCOL_VERSIONS:
@@ -1863,7 +1957,7 @@ async def _mcp_post_impl(request: Request, *, fixed_toolset: str | None = None) 
 
 @router.post(MCP_PATH, include_in_schema=False)
 async def mcp_post(request: Request) -> Response:
-    """Stateless Streamable HTTP (`?toolset=all|core|nodemap`, default `all`)."""
+    """Stateless Streamable HTTP (`?toolset=all|core|nodemap` or `X-KI-Toolset`, default `core`)."""
     return await _mcp_post_impl(request)
 
 

@@ -34,8 +34,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--toolset",
         type=str,
         choices=("core", "nodemap", "all"),
-        default="all",
-        help="MCP toolset profile to expose (core, nodemap, or all; default: all)",
+        default="core",
+        help="MCP toolset profile to expose (core, nodemap, or all; default: core)",
     )
     parser.add_argument(
         "--allow-writes",
@@ -79,11 +79,12 @@ def serve(
     out: BinaryIO,
     *,
     allow_writes: bool | None = None,
-    toolset: str = "all",
+    toolset: str | None = None,
 ) -> None:
     """Dispatch each non-blank stdin line and write its response (notifications produce no output)."""
     from api.config import (
         get_api_server_config,
+        get_default_mcp_toolset,
         reset_allow_writes_override,
         set_allow_writes_override,
     )
@@ -106,7 +107,8 @@ def serve(
             out.write(encoded)
             out.flush()
 
-    toolset_token = set_active_mcp_toolset(toolset)
+    eff_toolset = toolset if toolset is not None else get_default_mcp_toolset()
+    toolset_token = set_active_mcp_toolset(eff_toolset)
     override_token = set_allow_writes_override(bool(allow_writes)) if allow_writes is not None else None
     prev_cfg_allow: Any = None
     api_sec: dict[str, Any] | None = None
@@ -163,12 +165,16 @@ def main(argv: list[str] | None = None) -> int:
 
     from api.app import shutdown_resources, startup_resources
     from api.config import (
+        get_default_mcp_toolset,
         refresh_default_repo_dir,
         reset_active_repository,
         set_active_repository,
     )
     from api.mcp import MAX_BODY_BYTES
     from core.logging_setup import setup_api_logging
+
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    explicit_toolset = any(a == "--toolset" or a.startswith("--toolset=") for a in raw_argv)
 
     token = None
     try:
@@ -184,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
             read_lines(sys.stdin.buffer, MAX_BODY_BYTES),
             out,
             allow_writes=True if args.allow_writes else None,
-            toolset=args.toolset,
+            toolset=args.toolset if explicit_toolset else get_default_mcp_toolset(),
         )
     except KeyboardInterrupt:
         pass

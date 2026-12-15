@@ -51,14 +51,30 @@ def _v1_readonly_tool_routes() -> list[APIRoute]:
 class _McpFixture(_rest_tests.TestAiApiEndpoints):
     """Reuses the `/api/v1/*` git + MockDB fixture; the inherited REST tests are not collected here."""
 
-    def rpc(self, method: str, params: dict | None = None, *, msg_id=1, headers: dict | None = None):
+    def rpc(
+        self,
+        method: str,
+        params: dict | None = None,
+        *,
+        msg_id=1,
+        headers: dict | None = None,
+        toolset: str | None = None,
+    ):
         body: dict = {"jsonrpc": "2.0", "id": msg_id, "method": method}
         if params is not None:
             body["params"] = params
-        return self.client.post(mcp.MCP_PATH, json=body, headers={**self.auth, **(headers or {})})
+        path = f"{mcp.MCP_PATH}?toolset={toolset}" if toolset else mcp.MCP_PATH
+        return self.client.post(path, json=body, headers={**self.auth, **(headers or {})})
 
-    def call(self, name: str, arguments: dict | None = None, *, headers: dict | None = None) -> dict:
-        r = self.rpc("tools/call", {"name": name, "arguments": arguments or {}}, headers=headers)
+    def call(
+        self,
+        name: str,
+        arguments: dict | None = None,
+        *,
+        headers: dict | None = None,
+        toolset: str | None = None,
+    ) -> dict:
+        r = self.rpc("tools/call", {"name": name, "arguments": arguments or {}}, headers=headers, toolset=toolset)
         self.assertEqual(r.status_code, 200, r.text)
         body = r.json()
         self.assertNotIn("error", body, body)
@@ -299,7 +315,7 @@ class TestMcpTools(_McpFixture):
                 if prop["type"] == "array":
                     self.assertIn(prop["items"].get("type"), ("string", "integer", "object"), f"{tool['name']}.{key}")
 
-        by_name = {t["name"]: t["inputSchema"] for t in tools}
+        by_name = {t["name"]: t["inputSchema"] for t in self.rpc("tools/list", {}, toolset="all").json()["result"]["tools"]}
         fs = by_name["get_file_slice"]
         self.assertNotIn("get_nodemap_source", by_name)
         self.assertEqual(fs["properties"]["path"], {"type": "string", "description": "Repository-relative path."})
@@ -379,7 +395,9 @@ class TestMcpTools(_McpFixture):
         via_mcp = self.assertToolOk(self.call("get_capabilities"))
         self.assertEqual(via_mcp["mcp"]["endpoint"], "/api/mcp")
         self.assertEqual(via_mcp["mcp"]["tools"], len(mcp.visible_tools()))
-        self.assertEqual(via_mcp["mcp"]["toolset"], "all")
+        self.assertEqual(via_mcp["mcp"]["toolset"], "core")
+        self.assertEqual(rest["mcp"]["toolset"], "core")
+        self.assertEqual(rest["mcp"]["toolsets"], ["all", "core", "nodemap"])
         self.assertNotIn("read_only", via_mcp["mcp"])
         self.assertTrue(via_mcp["read_only"])
         self.assertEqual(via_mcp["repo"], "linux")
@@ -554,11 +572,14 @@ class TestMcpTools(_McpFixture):
 
     def test_no_write_tools_exist_even_with_writes_enabled(self) -> None:
         removed = ('create_nodemap_canvas', 'replace_nodemap_canvas', 'delete_nodemap_canvas', 'mutate_nodemap_canvas', 'expand_nodemap_graph', 'layout_nodemap_canvas', 'attach_nested_nodemap', 'group_nodemap_nodes')
-        # 1. Default: removed canvas-write tools are absent; calling one is an unknown-tool protocol error
+        # 1. Default (`core`): removed canvas-write tools and nodemap tools are absent from core; `all` exposes nodemap
         default_names = {t["name"] for t in self.rpc("tools/list", {}).json()["result"]["tools"]}
-        self.assertIn("preview_nodemap_canvas", default_names)
+        self.assertNotIn("preview_nodemap_canvas", default_names)
+        all_names = {t["name"] for t in self.rpc("tools/list", {}, toolset="all").json()["result"]["tools"]}
+        self.assertIn("preview_nodemap_canvas", all_names)
         for name in removed:
             self.assertNotIn(name, default_names)
+            self.assertNotIn(name, all_names)
             self.assertNotIn(name, mcp.TOOLS)
             r = self.rpc("tools/call", {"name": name, "arguments": {}})
             self.assertEqual(r.json()["error"]["code"], mcp.INVALID_PARAMS)
@@ -579,6 +600,7 @@ class TestMcpTools(_McpFixture):
                     ],
                     "export_format": "dot",
                 },
+                toolset="nodemap",
             )
         )
         self.assertEqual(prev["node_count"], 1)
@@ -595,6 +617,7 @@ class TestMcpTools(_McpFixture):
                     "version": "v3.0",
                     "nodes": [{"id": "n1", "type": "struct", "data": {"name": "foo", "hint": "include/linux/foo.h"}}],
                 },
+                toolset="nodemap",
             )
         )
         n0 = prev_c["canvas"]["nodes"][0]
@@ -614,6 +637,7 @@ class TestMcpTools(_McpFixture):
                     "include_canvas": True,
                     "verbose": True,
                 },
+                toolset="nodemap",
             )
         )
         self.assertNotIn("export_content", prev_v)
@@ -630,15 +654,16 @@ class TestMcpTools(_McpFixture):
         }
         client = TestClient(create_app())
 
-        def rpc_with(token: str, method: str, params: dict | None = None):
+        def rpc_with(token: str, method: str, params: dict | None = None, *, toolset: str | None = None):
+            path = f"{mcp.MCP_PATH}?toolset={toolset}" if toolset else mcp.MCP_PATH
             return client.post(
-                mcp.MCP_PATH,
+                path,
                 json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
                 headers={"Authorization": f"Bearer {token}"},
             ).json()
 
-        read_tools = {t["name"]: t for t in rpc_with("mcp-read-token", "tools/list")["result"]["tools"]}
-        write_tools = {t["name"]: t for t in rpc_with("mcp-write-token", "tools/list")["result"]["tools"]}
+        read_tools = {t["name"]: t for t in rpc_with("mcp-read-token", "tools/list", toolset="all")["result"]["tools"]}
+        write_tools = {t["name"]: t for t in rpc_with("mcp-write-token", "tools/list", toolset="all")["result"]["tools"]}
         self.assertEqual(set(read_tools), set(write_tools))
         self.assertEqual(set(read_tools), set(mcp.TOOLS))
         self.assertFalse([n for n, t in mcp.TOOLS.items() if t.required_scope])
@@ -659,7 +684,8 @@ class TestMcpTools(_McpFixture):
         for token in ("mcp-read-token", "mcp-write-token"):
             caps = rpc_with(token, "tools/call", {"name": "get_capabilities", "arguments": {}})["result"]["structuredContent"]
             self.assertTrue(caps["read_only"])
-            self.assertEqual(caps["mcp"]["tools"], len(mcp.TOOLS))
+            self.assertEqual(caps["mcp"]["tools"], len(mcp.visible_tools()))
+            self.assertEqual(caps["mcp"]["toolset"], "core")
 
     def test_nested_nodemap_stateless_tools_readonly_server_canvases_and_projection(self) -> None:
         canvas_dir = Path(self._tmp.name) / "canvases"
@@ -672,7 +698,7 @@ class TestMcpTools(_McpFixture):
 
         def call(name: str, arguments: dict) -> dict:
             r = client.post(
-                mcp.MCP_PATH,
+                mcp.MCP_NODEMAP_PATH,
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
                 headers={"Authorization": "Bearer mcp-write-token"},
             )
@@ -780,8 +806,8 @@ class TestMcpTools(_McpFixture):
         self.assertEqual({f.name: f.read_text() for f in (canvas_dir / "linux").iterdir()}, snapshot)
 
     def test_p1_p2_mcp_tools_readonly_posts_and_p3_exclusion(self) -> None:
-        # 1. Read-only POST MCP tools remain visible in tools/list and callable when allow_writes=False
-        tools = {t["name"]: t for t in self.rpc("tools/list", {}).json()["result"]["tools"]}
+        # 1. Read-only POST MCP tools remain visible in tools/list (`all` for nodemap, `core` for watch) and callable when allow_writes=False
+        tools = {t["name"]: t for t in self.rpc("tools/list", {}, toolset="all").json()["result"]["tools"]}
         for ro_post_tool in ("preview_nodemap_canvas", "inspect_nodemap_hierarchy", "check_watched_changes"):
             self.assertIn(ro_post_tool, tools)
             self.assertTrue(tools[ro_post_tool]["annotations"]["readOnlyHint"])
@@ -868,7 +894,7 @@ class TestMcpTools(_McpFixture):
     def test_preview_nodemap_canvas_strict_validation_errors(self) -> None:
         # Unknown node type ("file" instead of "source") -> actionable isError: true
         err_type = self.assertToolError(
-            self.call("preview_nodemap_canvas", {"nodes": [{"id": "n1", "type": "file", "data": {"path": "kernel/foo.c"}}]}),
+            self.call("preview_nodemap_canvas", {"nodes": [{"id": "n1", "type": "file", "data": {"path": "kernel/foo.c"}}]}, toolset="nodemap"),
             422,
         )
         self.assertEqual(err_type["detail"][0]["loc"], ["nodes", 0, "type"])
@@ -882,7 +908,7 @@ class TestMcpTools(_McpFixture):
             ("name", "foo"),
         ):
             err_mis = self.assertToolError(
-                self.call("preview_nodemap_canvas", {"nodes": [{"id": "n1", "type": "struct", misplaced_key: misplaced_val}]}),
+                self.call("preview_nodemap_canvas", {"nodes": [{"id": "n1", "type": "struct", misplaced_key: misplaced_val}]}, toolset="nodemap"),
                 422,
             )
             self.assertEqual(err_mis["detail"][0]["loc"], ["nodes", 0, misplaced_key])
@@ -890,7 +916,7 @@ class TestMcpTools(_McpFixture):
 
         # Invalid data field for node type (e.g., commit_hash inside commit.data instead of commitHash)
         err_data = self.assertToolError(
-            self.call("preview_nodemap_canvas", {"nodes": [{"id": "n1", "type": "commit", "data": {"commit_hash": "deadbeef"}}]}),
+            self.call("preview_nodemap_canvas", {"nodes": [{"id": "n1", "type": "commit", "data": {"commit_hash": "deadbeef"}}]}, toolset="nodemap"),
             422,
         )
         self.assertEqual(err_data["detail"][0]["loc"], ["nodes", 0, "data", "commit_hash"])
@@ -898,19 +924,19 @@ class TestMcpTools(_McpFixture):
 
         # Invalid groups[] / tours[] fields -> actionable isError: true
         err_grp = self.assertToolError(
-            self.call("preview_nodemap_canvas", {"groups": [{"id": "g1", "title": "Core", "bogus_group": 1}]}),
+            self.call("preview_nodemap_canvas", {"groups": [{"id": "g1", "title": "Core", "bogus_group": 1}]}, toolset="nodemap"),
             422,
         )
         self.assertEqual(err_grp["detail"][0]["loc"], ["groups", 0, "bogus_group"])
 
         err_tour_id = self.assertToolError(
-            self.call("preview_nodemap_canvas", {"tours": [{"title": "Missing ID", "steps": []}]}),
+            self.call("preview_nodemap_canvas", {"tours": [{"title": "Missing ID", "steps": []}]}, toolset="nodemap"),
             422,
         )
         self.assertEqual(err_tour_id["detail"][0]["loc"], ["tours", 0, "id"])
 
         err_tour_step = self.assertToolError(
-            self.call("preview_nodemap_canvas", {"tours": [{"id": "t1", "title": "Walk", "steps": [{"title": "S1", "nodes": ["n1"]}]}]}),
+            self.call("preview_nodemap_canvas", {"tours": [{"id": "t1", "title": "Walk", "steps": [{"title": "S1", "nodes": ["n1"]}]}]}, toolset="nodemap"),
             422,
         )
         self.assertEqual(err_tour_step["detail"][0]["loc"], ["tours", 0, "steps", 0, "nodes"])
@@ -920,6 +946,7 @@ class TestMcpTools(_McpFixture):
             self.call(
                 "preview_nodemap_canvas",
                 {"ops": [{"op": "add_nodes", "nodes": [{"id": "n1", "type": "file", "name": "foo"}]}]},
+                toolset="nodemap",
             ),
             422,
         )
@@ -974,10 +1001,24 @@ class TestMcpTools(_McpFixture):
             self.assertEqual(mcp_mail["trailers"], [{"tag": "Signed-off-by", "value": "Alice"}])
 
             mcp_mail_raw = self.assertToolOk(
-                self.call("get_mail", {"mid": "m1@example.com", "include_raw": True, "include_headers": "all"})
+                self.call("get_mail", {"mid": "m1@example.com", "include_raw": True})
             )
             self.assertIn("raw", mcp_mail_raw)
-            self.assertIn("dkim-signature", mcp_mail_raw["headers"])
+            self.assertNotIn("headers", mcp_mail_raw)
+            self.assertNotIn("body", mcp_mail_raw)
+
+            mcp_mail_hdrs = self.assertToolOk(
+                self.call("get_mail", {"mid": "m1@example.com", "include_headers": "all"})
+            )
+            self.assertNotIn("raw", mcp_mail_hdrs)
+            self.assertIn("dkim-signature", mcp_mail_hdrs["headers"])
+
+            mcp_mail_verbose = self.assertToolOk(
+                self.call("get_mail", {"mid": "m1@example.com", "include_raw": True, "include_headers": "all", "verbose": True})
+            )
+            self.assertIn("raw", mcp_mail_verbose)
+            self.assertIn("dkim-signature", mcp_mail_verbose["headers"])
+            self.assertEqual(mcp_mail_verbose["body"], "Body text")
 
         # 2. get_kconfig_symbol: deduplicates help, prompt/prompts, declarations, and compiled_files
         sample_kc = {
@@ -1029,13 +1070,13 @@ class TestMcpTools(_McpFixture):
         # 3. get_nodemap_struct, get_struct_layout, get_tree: omit null/false/0/empty/internal defaults unless verbose
         rest_nm = self.client.get("/api/v1/nodemap/struct?name=foo&path=include/linux/foo.h", headers=self.auth).json()
         self.assertIn("bits", rest_nm["items"][0])
-        mcp_nm = self.assertToolOk(self.call("get_nodemap_struct", {"name": "foo", "path": "include/linux/foo.h"}))
+        mcp_nm = self.assertToolOk(self.call("get_nodemap_struct", {"name": "foo", "path": "include/linux/foo.h"}, toolset="nodemap"))
         self.assertNotIn("outer_conds", mcp_nm)
         self.assertNotIn("bits", mcp_nm["items"][0])
         self.assertNotIn("array", mcp_nm["items"][0])
         self.assertNotIn("conds", mcp_nm["items"][0])
         mcp_nm_v = self.assertToolOk(
-            self.call("get_nodemap_struct", {"name": "foo", "path": "include/linux/foo.h", "verbose": True})
+            self.call("get_nodemap_struct", {"name": "foo", "path": "include/linux/foo.h", "verbose": True}, toolset="nodemap")
         )
         self.assertIn("bits", mcp_nm_v["items"][0])
 
@@ -1099,7 +1140,7 @@ class TestMcpTools(_McpFixture):
         def size(obj) -> int:
             return len(json.dumps(obj, separators=(",", ":")).encode())
 
-        tools = self.rpc("tools/list", {}).json()["result"]["tools"]
+        tools = self.rpc("tools/list", {}, toolset="all").json()["result"]["tools"]
         by_name = {t["name"]: t for t in tools}
         # Slimmed consolidated catalog stays well under half of the legacy 81 KB surface
         self.assertLess(size({"tools": tools}), 48_000)
@@ -1136,7 +1177,7 @@ class TestMcpTools(_McpFixture):
                     {"id": "m2", "type": "mail", "data": {"tid": 7}},
                 ],
                 "verbose": True,
-            }))
+            }, toolset="nodemap"))
             self.assertIn("fs/ext3/super.c", [c.kwargs.get("from_file") for c in sym.call_args_list])
         nodes = {n["id"]: n for n in out["canvas"]["nodes"]}
         self.assertEqual(nodes["s1"]["data"]["astId"], 22)  # the named definition file wins
@@ -1173,8 +1214,8 @@ class TestMcpTools(_McpFixture):
             {"id": "e3", "from": "m1", "to": "c1", "arrow": "both", "curve": "straight", "fromSide": "left"},
         ]
         args = {"nodes": nodes, "edges": edges, "hydrate": False}
-        full = self.assertToolOk(self.call("preview_nodemap_canvas", {**args, "verbose": True}))["canvas"]
-        compact = self.assertToolOk(self.call("preview_nodemap_canvas", args))["canvas"]
+        full = self.assertToolOk(self.call("preview_nodemap_canvas", {**args, "verbose": True}, toolset="nodemap"))["canvas"]
+        compact = self.assertToolOk(self.call("preview_nodemap_canvas", args, toolset="nodemap"))["canvas"]
         full_b = len(json.dumps(full, separators=(",", ":")))
         compact_b = len(json.dumps(compact, separators=(",", ":")))
         self.assertLess(compact_b, full_b * 0.45)
@@ -1188,10 +1229,10 @@ class TestMcpTools(_McpFixture):
         self.assertEqual(compact["edges"][2]["fromSide"], "left")
 
         # JSON export in the same call: minified and compacted, still the importable document
-        exp = self.assertToolOk(self.call("preview_nodemap_canvas", {**args, "export_format": "json"}))
+        exp = self.assertToolOk(self.call("preview_nodemap_canvas", {**args, "export_format": "json"}, toolset="nodemap"))
         self.assertNotIn("canvas", exp)
         self.assertEqual(json.loads(exp["export"]), compact)
-        both = self.assertToolOk(self.call("preview_nodemap_canvas", {**args, "export_format": "mermaid", "include_canvas": True}))
+        both = self.assertToolOk(self.call("preview_nodemap_canvas", {**args, "export_format": "mermaid", "include_canvas": True}, toolset="nodemap"))
         self.assertIn("canvas", both)
         self.assertTrue(both["export"].startswith(("flowchart", "graph")))
 
@@ -1252,10 +1293,11 @@ class TestMcpTools(_McpFixture):
                     ttl=3600,
                 )
 
-                # No tool requires a write scope: both tokens see the identical read-only tool set
-                def names_for(token: str, msg_id: int) -> set[str]:
+                # No tool requires a write scope: both tokens see the identical read-only tool set (default `core`, `all` includes nodemap)
+                def names_for(token: str, msg_id: int, *, toolset: str | None = None) -> set[str]:
+                    path = f"{mcp.MCP_PATH}?toolset={toolset}" if toolset else mcp.MCP_PATH
                     r = self.client.post(
-                        mcp.MCP_PATH,
+                        path,
                         json={"jsonrpc": "2.0", "id": msg_id, "method": "tools/list"},
                         headers={"Authorization": f"Bearer {token}"},
                     )
@@ -1264,9 +1306,14 @@ class TestMcpTools(_McpFixture):
 
                 ro_names, rw_names = names_for(ro_token, 1), names_for(rw_token, 3)
                 self.assertEqual(ro_names, rw_names)
-                self.assertIn("preview_nodemap_canvas", ro_names)
-                self.assertIn("inspect_nodemap_hierarchy", ro_names)
-                self.assertNotIn("create_nodemap_canvas", rw_names)
+                self.assertIn("get_capabilities", ro_names)
+                self.assertNotIn("preview_nodemap_canvas", ro_names)
+                all_ro = names_for(ro_token, 11, toolset="all")
+                all_rw = names_for(rw_token, 12, toolset="all")
+                self.assertEqual(all_ro, all_rw)
+                self.assertIn("preview_nodemap_canvas", all_ro)
+                self.assertIn("inspect_nodemap_hierarchy", all_ro)
+                self.assertNotIn("create_nodemap_canvas", all_rw)
 
                 # OAuth discovery and bearer token work identically on /api/mcp/core and /api/mcp/nodemap
                 for suffix, expected_in, expected_out in (
@@ -1406,14 +1453,22 @@ class TestMcpTools(_McpFixture):
         self.assertToolError(self.call("get_release_insights", {"kind": "stats", "version": "v3.1", "metric": "invalid"}), 422)
 
     def test_toolset_endpoints_query_param_and_enforcement(self) -> None:
-        all_r = self.client.post(mcp.MCP_PATH, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=self.auth)
+        default_r = self.client.post(mcp.MCP_PATH, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=self.auth)
+        all_r = self.client.post(f"{mcp.MCP_PATH}?toolset=all", json={"jsonrpc": "2.0", "id": 10, "method": "tools/list"}, headers=self.auth)
         core_r = self.client.post(mcp.MCP_CORE_PATH, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=self.auth)
         nm_r = self.client.post(mcp.MCP_NODEMAP_PATH, json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, headers=self.auth)
-        self.assertEqual((all_r.status_code, core_r.status_code, nm_r.status_code), (200, 200, 200))
+        self.assertEqual((default_r.status_code, all_r.status_code, core_r.status_code, nm_r.status_code), (200, 200, 200, 200))
 
+        default_names = {t["name"] for t in default_r.json()["result"]["tools"]}
         all_names = {t["name"] for t in all_r.json()["result"]["tools"]}
         core_names = {t["name"] for t in core_r.json()["result"]["tools"]}
         nm_names = {t["name"] for t in nm_r.json()["result"]["tools"]}
+
+        # Default /api/mcp resolves to `core`
+        self.assertEqual(default_names, core_names)
+        self.assertEqual(len(all_names), 41)
+        self.assertEqual(len(core_names), 36)
+        self.assertEqual(len(nm_names), 5)
 
         # Clean disjoint partition; get_nodemap_source is consolidated into get_file_slice
         self.assertEqual(core_names & nm_names, set())
@@ -1429,10 +1484,11 @@ class TestMcpTools(_McpFixture):
             },
         )
         self.assertNotIn("get_nodemap_source", all_names)
-        self.assertIn("get_capabilities", core_names)
+        for essential in ("get_capabilities", "get_mail", "get_commit", "get_file_slice", "grep_code", "search_mail", "search_symbols"):
+            self.assertIn(essential, core_names)
         self.assertNotIn("preview_nodemap_canvas", core_names)
 
-        # ?toolset= query parameter parity on /api/mcp
+        # ?toolset= query parameter and X-KI-Toolset header parity on /api/mcp
         for ts, expected in (("all", all_names), ("core", core_names), ("nodemap", nm_names)):
             r = self.client.post(
                 f"{mcp.MCP_PATH}?toolset={ts}",
@@ -1441,6 +1497,28 @@ class TestMcpTools(_McpFixture):
             )
             self.assertEqual(r.status_code, 200, ts)
             self.assertEqual({t["name"] for t in r.json()["result"]["tools"]}, expected)
+            rh = self.client.post(
+                mcp.MCP_PATH,
+                json={"jsonrpc": "2.0", "id": 14, "method": "tools/list"},
+                headers={**self.auth, "X-KI-Toolset": ts},
+            )
+            self.assertEqual(rh.status_code, 200, ts)
+            self.assertEqual({t["name"] for t in rh.json()["result"]["tools"]}, expected)
+
+        # Config override `api.mcp_toolset = "all"` changes default when query/header omitted
+        cfg = core_config.get_config()
+        orig_ts = cfg.get("api", {}).get("mcp_toolset")
+        try:
+            cfg.setdefault("api", {})["mcp_toolset"] = "all"
+            r_cfg_all = self.client.post(mcp.MCP_PATH, json={"jsonrpc": "2.0", "id": 15, "method": "tools/list"}, headers=self.auth)
+            self.assertEqual({t["name"] for t in r_cfg_all.json()["result"]["tools"]}, all_names)
+            caps_all = self.assertToolOk(self.call("get_capabilities"))
+            self.assertEqual(caps_all["mcp"]["toolset"], "all")
+        finally:
+            if orig_ts is None:
+                cfg.get("api", {}).pop("mcp_toolset", None)
+            else:
+                cfg["api"]["mcp_toolset"] = orig_ts
 
         # Unknown or conflicting toolset returns HTTP 400
         bad_ts = self.client.post(
@@ -1729,6 +1807,7 @@ class TestMcpTools(_McpFixture):
                     "hydrate": False,
                     "include_canvas": False,
                 },
+                toolset="nodemap",
             )
         )
         draft_id = step1["draft_id"]
@@ -1751,6 +1830,7 @@ class TestMcpTools(_McpFixture):
                     "hydrate": False,
                     "include_canvas": False,
                 },
+                toolset="nodemap",
             )
         )
         self.assertEqual(step2["draft_id"], draft_id)
@@ -1760,13 +1840,13 @@ class TestMcpTools(_McpFixture):
         self.assertEqual([op["op"] for op in step2["nest_ops"]], ["group", "nest"])
 
         # 3. Inspect hierarchy directly from draft_id
-        hier = self.assertToolOk(self.call("inspect_nodemap_hierarchy", {"draft_id": draft_id}))
+        hier = self.assertToolOk(self.call("inspect_nodemap_hierarchy", {"draft_id": draft_id}, toolset="nodemap"))
         self.assertEqual(hier["source"]["kind"], "draft")
         self.assertEqual(hier["source"]["draft_id"], draft_id)
         self.assertEqual(hier["nested_count"], 2)
 
         # 4. Export directly from get_nodemap_canvas(draft_id=...) and preview_nodemap_canvas(draft_id=...)
-        mmd = self.assertToolOk(self.call("get_nodemap_canvas", {"draft_id": draft_id, "format": "mermaid", "direction": "TB"}))
+        mmd = self.assertToolOk(self.call("get_nodemap_canvas", {"draft_id": draft_id, "format": "mermaid", "direction": "TB"}, toolset="nodemap"))
         self.assertEqual(mmd["format"], "mermaid")
         self.assertEqual(mmd["draft_id"], draft_id)
 
@@ -1774,6 +1854,7 @@ class TestMcpTools(_McpFixture):
             self.call(
                 "preview_nodemap_canvas",
                 {"draft_id": draft_id, "export_format": "json", "include_canvas": True, "hydrate": False},
+                toolset="nodemap",
             )
         )
         self.assertEqual(final["draft_id"], draft_id)
@@ -1783,16 +1864,16 @@ class TestMcpTools(_McpFixture):
 
         # 5. Mutually exclusive draft_id + canvas -> 422; unknown/expired draft_id -> structured 404
         self.assertToolError(
-            self.call("preview_nodemap_canvas", {"draft_id": draft_id, "canvas": final["canvas"]}),
+            self.call("preview_nodemap_canvas", {"draft_id": draft_id, "canvas": final["canvas"]}, toolset="nodemap"),
             422,
         )
         self.assertToolError(
-            self.call("inspect_nodemap_hierarchy", {"draft_id": draft_id, "canvas": final["canvas"]}),
+            self.call("inspect_nodemap_hierarchy", {"draft_id": draft_id, "canvas": final["canvas"]}, toolset="nodemap"),
             422,
         )
-        missing_err = self.assertToolError(self.call("preview_nodemap_canvas", {"draft_id": "draft_missing"}), 404)
+        missing_err = self.assertToolError(self.call("preview_nodemap_canvas", {"draft_id": "draft_missing"}, toolset="nodemap"), 404)
         self.assertEqual(missing_err["detail"]["code"], "draft_not_found")
-        missing_hier = self.assertToolError(self.call("inspect_nodemap_hierarchy", {"draft_id": "draft_missing"}), 404)
+        missing_hier = self.assertToolError(self.call("inspect_nodemap_hierarchy", {"draft_id": "draft_missing"}, toolset="nodemap"), 404)
         self.assertEqual(missing_hier["detail"]["code"], "draft_not_found")
 
         # 6. Round-tripped full webapp canvas with UI-state keys (stripped from advertised schema) still validates & hydrates
@@ -1828,6 +1909,7 @@ class TestMcpTools(_McpFixture):
                         {"id": "e1", "from": "s1", "to": "n2", "waypoints": [{"x": 10, "y": 20}], "callSite": {"line": 1}},
                     ],
                 },
+                toolset="nodemap",
             )
         )
         self.assertEqual(webapp_roundtrip["node_count"], 2)
@@ -1921,7 +2003,7 @@ class TestMcpTools(_McpFixture):
             self.assertNotIn(hidden, man_names)
 
         # 2. Lowered MCP-only default limits while REST /api/v1/* defaults stay untouched
-        linux_tools = {t["name"]: t["inputSchema"]["properties"] for t in self.rpc("tools/list", {}).json()["result"]["tools"]}
+        linux_tools = {t["name"]: t["inputSchema"]["properties"] for t in self.rpc("tools/list", {}, toolset="all").json()["result"]["tools"]}
         expected_defaults = {
             "get_file_slice": 100,
             "get_file_outline": 100,
@@ -2239,10 +2321,174 @@ class TestMcpTools(_McpFixture):
             self.assertFalse(gm_pr["is_patch"])
             self.assertEqual(gm_pr["pull_request"]["tag"], "vfs-7.4-rc1.sync_close")
 
-            gm_sub = self.assertToolOk(self.call("get_mail", {"mode": "thread", "mid": "pr@brauner", "subthread": True}))
+            gm_sub = self.assertToolOk(self.call("get_mail", {"mode": "thread", "tid": 1143961, "mid": "pr@brauner", "subthread": True}))
             self.assertTrue(gm_sub["subthread"])
             self.assertEqual(gm_sub["sid"], 6577450)
             self.assertTrue(gt_mock.call_args.kwargs.get("subthread"))
+
+    def test_single_call_mail_thread_and_get_commit_mcp_deduplication(self) -> None:
+        from api.routers import mail as mail_router
+
+        # 1. get_mail(mode="thread") single-call options: include_merged, strip_quotes, max_total_bytes
+        thread_payload = {
+            "available": True,
+            "tid": 99,
+            "total": 4,
+            "messages": [
+                {"num": 1, "message_id": "c@k.org", "subject": "[PATCH 0/2] series", "is_patch": False, "is_cover": True},
+                {"num": 2, "message_id": "p1@k.org", "subject": "[PATCH 1/2] one", "is_patch": True, "is_cover": False},
+                {"num": 3, "message_id": "r1@k.org", "subject": "Re: [PATCH 1/2] one", "is_patch": False, "is_cover": False},
+                {"num": 4, "message_id": "p2@k.org", "subject": "[PATCH 2/2] two", "is_patch": True, "is_cover": False},
+            ],
+        }
+        batch_payload = {
+            "available": True,
+            "requested": 4,
+            "total": 4,
+            "missing": [],
+            "messages": [
+                {"available": True, "num": 1, "message_id": "c@k.org", "is_patch": False, "is_cover": True, "body": "Cover > kept quote line\nCover body.", "diff": None},
+                {"available": True, "num": 2, "message_id": "p1@k.org", "is_patch": True, "is_cover": False, "body": "Patch 1 > keep\nCommit msg 1.", "diff": "+int x = 1;"},
+                {
+                    "available": True,
+                    "num": 3,
+                    "message_id": "r1@k.org",
+                    "is_patch": False,
+                    "is_cover": False,
+                    "body": "On Mon, Jan 1, 2024, Alice <a@k.org> wrote:\n> +int x = 1;\n> quoted line\n\nLooks good!\nReviewed-by: Bob <bob@k.org>",
+                    "diff": None,
+                },
+                {"available": True, "num": 4, "message_id": "p2@k.org", "is_patch": True, "is_cover": False, "body": "B" * 400, "diff": "+" * 300},
+            ],
+        }
+        merged_payload = {
+            "mid": "",
+            "tid": 99,
+            "source": "db",
+            "commits": [
+                {"hash": "aa" * 20, "subject": "one", "relation": "patch", "patch_idx": 1, "patch_total": 2, "message_id": "p1@k.org"},
+                {"hash": "bb" * 20, "subject": "two", "relation": "patch", "patch_idx": 2, "patch_total": 2, "message_id": "p2@k.org"},
+            ],
+            "series": {"total": 2, "merged": 2, "first_release": "v3.1"},
+        }
+        with patch.object(mail_router.mailing_list_service, "get_thread", return_value=thread_payload), patch.object(
+            mail_router.mailing_list_service, "get_messages_batch", return_value=batch_payload
+        ), patch("api.routers.mail.merged_commits", return_value=merged_payload):
+            # All-in-one series call without max_total_bytes truncation
+            full_th = self.assertToolOk(
+                self.call(
+                    "get_mail",
+                    {
+                        "mode": "thread",
+                        "tid": 99,
+                        "include_body": True,
+                        "include_diff": True,
+                        "include_merged": True,
+                        "strip_quotes": True,
+                    },
+                )
+            )
+            self.assertEqual(full_th["merged"]["series"], {"total": 2, "merged": 2, "first_release": "v3.1"})
+            self.assertEqual([c["patch_idx"] for c in full_th["merged"]["commits"]], [1, 2])
+            # Cover letter and patches keep full bodies/diffs (including `>` lines)
+            self.assertIn("> kept quote line", full_th["messages"][0]["body"])
+            self.assertIn("> keep", full_th["messages"][1]["body"])
+            self.assertEqual(full_th["messages"][1]["diff"], "+int x = 1;")
+            # Non-patch reply has attribution and `>` lines stripped while keeping commentary & trailers
+            self.assertEqual(full_th["messages"][2]["body"], "Looks good!\nReviewed-by: Bob <bob@k.org>")
+
+            # Cumulative max_total_bytes budget caps total returned body/diff bytes and sets truncated=True
+            capped_th = self.assertToolOk(
+                self.call(
+                    "get_mail",
+                    {
+                        "mode": "thread",
+                        "tid": 99,
+                        "include_body": True,
+                        "include_diff": True,
+                        "strip_quotes": True,
+                        "max_total_bytes": 256,
+                    },
+                )
+            )
+            self.assertTrue(capped_th["truncated"])
+            self.assertEqual(capped_th["max_total_bytes"], 256)
+            total_payload_bytes = sum(
+                len((m.get("body") or "").encode("utf-8")) + len((m.get("diff") or "").encode("utf-8"))
+                for m in capped_th["messages"]
+            )
+            self.assertLessEqual(total_payload_bytes, 256)
+
+        # 2. get_commit MCP payload deduplication while REST /api/v1/commits/{hash} stays backward-compatible
+        sample_detail = {
+            "commit_id": 1,
+            "commit_hash": "a" * 40,
+            "subject": "mm: fix leak",
+            "message": "Fix leak.\n",
+            "author": {"person_id": 10, "name": "Alice", "email": "alice@k.org"},
+            "author_name": "Alice",
+            "author_email": "alice@k.org",
+            "author_date": 1700000000,
+            "committer": {"person_id": 11, "name": "Bob", "email": "bob@k.org"},
+            "committer_name": "Bob",
+            "committer_email": "bob@k.org",
+            "committer_date": 1700000100,
+            "parents": ["b" * 40],
+            "files": [{"change_type": "M", "file": "mm/page_alloc.c"}],
+            "is_merge": False,
+            "trailers": [{"person_id": 12, "name": "Carol", "email": "carol@k.org", "role_type": 3, "role_name": "Reviewed-by"}],
+            "contributors": [{"name": "Carol", "email": "carol@k.org", "roles": ["Reviewed-by"], "role_types": [3]}],
+            "linked_emails": [{"message_id": "p1@k.org", "thread_id": 99, "relation": "patch", "patch_idx": 1}],
+        }
+        sample_rel = {
+            "commit": "a" * 40,
+            "fixes": [],
+            "index": {"state": "done", "database": True, "released": {"released": True, "first_release": "v3.1"}},
+            "released": {"released": True, "first_tag": "v3.1-rc1", "first_release": "v3.1"},
+            "linked_emails": [{"message_id": "p1@k.org", "thread_id": 99, "relation": "patch", "patch_idx": 1}],
+        }
+        sample_released = {"commit": "a" * 40, "released": True, "first_tag": "v3.1-rc1", "first_release": "v3.1", "indexed": True}
+        with patch.object(v1_router._git_service, "get_commit_detail", return_value=sample_detail), patch.object(
+            v1_router, "_relations_one", return_value=copy.deepcopy(sample_rel)
+        ), patch.object(
+            v1_router._git_service, "get_commit_linked_emails", return_value=list(sample_detail["linked_emails"])
+        ), patch.object(
+            v1_router, "_released_one", return_value=sample_released
+        ):
+            # REST retains all legacy fields
+            rest_cm = self.client.get(f"/api/v1/commits/{'a' * 40}", headers=self.auth).json()
+            self.assertEqual(rest_cm["author_name"], "Alice")
+            self.assertEqual(rest_cm["author_email"], "alice@k.org")
+            self.assertIn("contributors", rest_cm)
+            rest_rel = self.client.get(f"/api/v1/commits/{'a' * 40}/relations", headers=self.auth).json()
+            self.assertIn("released", rest_rel)
+            self.assertIn("linked_emails", rest_rel)
+
+            # MCP deduplicates redundant author_name/email, committer_name/email, contributors, relations.released/index.released, and relations.linked_emails
+            mcp_cm = self.assertToolOk(
+                self.call("get_commit", {"commit_hash": "a" * 40, "include": ["relations", "released"]})
+            )
+            self.assertEqual(mcp_cm["author"], {"person_id": 10, "name": "Alice", "email": "alice@k.org"})
+            self.assertNotIn("author_name", mcp_cm)
+            self.assertNotIn("author_email", mcp_cm)
+            self.assertNotIn("committer_name", mcp_cm)
+            self.assertNotIn("committer_email", mcp_cm)
+            self.assertIn("trailers", mcp_cm)
+            self.assertNotIn("contributors", mcp_cm)
+            self.assertEqual(mcp_cm["released"]["first_release"], "v3.1")
+            self.assertNotIn("released", mcp_cm["relations"])
+            self.assertNotIn("released", mcp_cm["relations"]["index"])
+            self.assertNotIn("linked_emails", mcp_cm["relations"])
+            self.assertEqual(len(mcp_cm["linked_emails"]), 1)
+
+            # verbose=True preserves the full uncompacted response
+            mcp_cm_v = self.assertToolOk(
+                self.call("get_commit", {"commit_hash": "a" * 40, "include": ["relations", "released"], "verbose": True})
+            )
+            self.assertEqual(mcp_cm_v["author_name"], "Alice")
+            self.assertIn("contributors", mcp_cm_v)
+            self.assertIn("released", mcp_cm_v["relations"])
+            self.assertIn("linked_emails", mcp_cm_v["relations"])
 
 
 class TestMcpSecurity(unittest.TestCase):
@@ -2470,7 +2716,7 @@ class TestMcpStdio(unittest.TestCase):
         with patch.dict(os.environ, {"API_ALLOW_WRITES": "0", "KIP_API_ALLOW_WRITES": "0"}):
             self.assertFalse(get_api_server_config()["allow_writes"])
             out = io.BytesIO()
-            mcp_stdio.serve([b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'], out, allow_writes=True)
+            mcp_stdio.serve([b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'], out, allow_writes=True, toolset="all")
             frame = json.loads(out.getvalue().decode("utf-8").strip())
             names = {t["name"] for t in frame["result"]["tools"]}
             # --allow-writes exposes no extra tools: no tool is write-scoped any more
@@ -2481,9 +2727,10 @@ class TestMcpStdio(unittest.TestCase):
             self.assertFalse(get_api_server_config()["allow_writes"])
 
     def test_stdio_toolset_flag_and_subprocess(self) -> None:
-        self.assertEqual(mcp_stdio.parse_args([]).toolset, "all")
+        self.assertEqual(mcp_stdio.parse_args([]).toolset, "core")
         self.assertEqual(mcp_stdio.parse_args(["--toolset", "core"]).toolset, "core")
         self.assertEqual(mcp_stdio.parse_args(["--toolset", "nodemap"]).toolset, "nodemap")
+        self.assertEqual(mcp_stdio.parse_args(["--toolset", "all"]).toolset, "all")
 
         # In-process serve() enforces toolset and restores default on exit
         out_core = io.BytesIO()
@@ -2500,7 +2747,7 @@ class TestMcpStdio(unittest.TestCase):
         self.assertIn("get_capabilities", core_names)
         self.assertNotIn("preview_nodemap_canvas", core_names)
         self.assertEqual(frames_core[1]["error"]["code"], mcp.INVALID_PARAMS)
-        self.assertEqual(mcp.get_active_mcp_toolset(), "all")
+        self.assertEqual(mcp.get_active_mcp_toolset(), "core")
 
         # Subprocess with --toolset nodemap
         with tempfile.TemporaryDirectory() as tmp:
