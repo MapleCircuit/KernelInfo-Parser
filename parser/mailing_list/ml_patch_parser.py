@@ -13,6 +13,24 @@ DIFF_GIT_RE = re.compile(r"^diff --git\s+a/(.+?)\s+b/(.+)$")
 TRIPLE_MINUS_RE = re.compile(r"^---\s+(?:a/(.+)|\S+)")
 TRIPLE_PLUS_RE = re.compile(r"^\+\+\+\s+(?:b/(.+)|\S+)")
 
+GIT_PULL_SUBJECT_RE = re.compile(r"\[(?:[^\]]*\bGIT\s+PULL\b|\s*PULL(?:\s|\]))", re.IGNORECASE)
+PATCH_SUBJECT_RE = re.compile(r"\[[^\]]*\bpatch\b", re.IGNORECASE)
+COVER_LETTER_RE = re.compile(r"\[[^\]]*\b0+/\d+[^\]]*\]")
+
+_PR_BASE_RE = re.compile(r"The following changes since commit\s+([0-9a-fA-F]{12,40})\b", re.IGNORECASE)
+_PR_HEAD_RE = re.compile(r"for you to fetch changes up to\s+([0-9a-fA-F]{12,40})\b", re.IGNORECASE)
+_PR_REPO_HDR_RE = re.compile(r"are available in the Git repository at:\s*\n+", re.IGNORECASE)
+_PR_URL_LINE_RE = re.compile(
+    r"^[ \t]*((?:git|https?|ssh)://\S+|[^@\s]+@[^:\s]+:\S+)(?:[ \t]+(\S+))?",
+    re.MULTILINE,
+)
+_PR_BOT_URL_RE = re.compile(
+    r"(https?://git\.kernel\.org/(?:[^\s/]+/c/([0-9a-fA-F]{12,40})|[^\s]+/commit/\?id=([0-9a-fA-F]{12,40})))\b",
+    re.IGNORECASE,
+)
+_PR_BOT_TREE_RE = re.compile(r"has been merged into\s+([^\s:]+)\s*:", re.IGNORECASE)
+_PR_BOT_REF_RE = re.compile(r"^>\s*\S+\s+(\S+)", re.MULTILINE)
+
 _REVIEW_TRAILER_RE = re.compile(
     r"^[ \t]*(Reviewed-by|Acked-by|Tested-by|Reported-by|Suggested-by|Signed-off-by):\s*(?:([^<\n\r]+?)\s*)??(?:<([^>\n\r]+)>|([^\s<>@]+@[^\s<>@]+))",
     re.IGNORECASE | re.MULTILINE,
@@ -48,30 +66,159 @@ def extract_review_trailers(body: str) -> list[dict[str, str]]:
     return out
 
 
-def parse_patch_from_body(body_text: str) -> dict[str, Any]:
+def classify_mail_subject(subject: str) -> dict[str, bool]:
+    """Classify an LKML subject consistently into is_pull, is_cover, and is_patch."""
+    subj = subject or ""
+    is_pull = bool(GIT_PULL_SUBJECT_RE.search(subj))
+    is_cover = bool(COVER_LETTER_RE.search(subj))
+    is_patch = (not is_pull) and bool(PATCH_SUBJECT_RE.search(subj))
+    return {"is_pull": is_pull, "is_cover": is_cover, "is_patch": is_patch}
+
+
+def extract_pull_request_metadata(body: str) -> dict[str, str] | None:
+    """Extract structured git request-pull metadata (`url`, `tag`/`branch`, `base_commit`, `head_commit`)."""
+    if not body:
+        return None
+    meta: dict[str, str] = {}
+    m_base = _PR_BASE_RE.search(body)
+    if m_base:
+        meta["base_commit"] = m_base.group(1).lower()
+    m_head = _PR_HEAD_RE.search(body)
+    if m_head:
+        meta["head_commit"] = m_head.group(1).lower()
+
+    m_hdr = _PR_REPO_HDR_RE.search(body)
+    if m_hdr:
+        tail = body[m_hdr.end() : m_hdr.end() + 512]
+        m_url = _PR_URL_LINE_RE.search(tail)
+        if m_url:
+            meta["url"] = m_url.group(1).strip()
+            ref = (m_url.group(2) or "").strip()
+            if ref:
+                if ref.startswith("refs/tags/"):
+                    meta["tag"] = ref[len("refs/tags/") :]
+                elif ref.startswith("tags/"):
+                    meta["tag"] = ref[len("tags/") :]
+                elif ref.startswith("refs/heads/"):
+                    meta["branch"] = ref[len("refs/heads/") :]
+                elif ref.startswith("heads/"):
+                    meta["branch"] = ref[len("heads/") :]
+                else:
+                    # Infer tag vs branch from signed-tag prose when explicit prefix omitted.
+                    if re.search(rf"\b(?:signed\s+{re.escape(ref)}\s+tag|tag\s+['\"]?{re.escape(ref)}['\"]?)", body, re.IGNORECASE):
+                        meta["tag"] = ref
+                    else:
+                        meta["branch"] = ref
+
+    if not meta or ("url" not in meta and "head_commit" not in meta):
+        return None
+    return meta
+
+
+def extract_pr_tracker_bot_merge(body: str, author: str = "") -> dict[str, str] | None:
+    """Extract merge commit SHA and metadata from a pr-tracker-bot confirmation reply."""
+    if not body:
+        return None
+    is_bot_author = "pr-tracker-bot@kernel.org" in (author or "").lower()
+    is_bot_body = ("has been merged into" in body.lower()) and (
+        "prtracker.html" in body.lower() or "git.kernel.org/" in body.lower()
+    )
+    if not (is_bot_author or is_bot_body):
+        return None
+    m_url = _PR_BOT_URL_RE.search(body)
+    if not m_url:
+        return None
+    merge_sha = (m_url.group(2) or m_url.group(3) or "").lower()
+    if not merge_sha:
+        return None
+    out: dict[str, str] = {
+        "merge_commit": merge_sha,
+        "merge_url": m_url.group(1),
+    }
+    m_tree = _PR_BOT_TREE_RE.search(body)
+    if m_tree:
+        out["tree"] = m_tree.group(1).strip()
+    m_ref = _PR_BOT_REF_RE.search(body)
+    if m_ref:
+        ref = m_ref.group(1).strip()
+        if ref.startswith("refs/tags/"):
+            out["tag"] = ref[len("refs/tags/") :]
+        elif ref.startswith("tags/"):
+            out["tag"] = ref[len("tags/") :]
+        elif ref.startswith("refs/heads/"):
+            out["branch"] = ref[len("refs/heads/") :]
+        elif ref.startswith("heads/"):
+            out["branch"] = ref[len("heads/") :]
+        else:
+            out["ref"] = ref
+    return out
+
+
+def _is_combined_diff_block(lines: list[str], minus_idx: int) -> bool:
+    """True when `--- a/...` at `minus_idx` belongs to a `diff --cc` / `diff --combined` conflict block."""
+    for back in range(1, 5):
+        j = minus_idx - back
+        if j < 0:
+            break
+        prev = lines[j]
+        if prev.startswith("diff --cc ") or prev.startswith("diff --combined "):
+            return True
+        if not prev.strip() or prev.startswith("diff --git "):
+            break
+    if minus_idx + 2 < len(lines) and lines[minus_idx + 2].startswith("@@@ "):
+        return True
+    return False
+
+
+def parse_patch_from_body(body_text: str, *, is_pull: bool = False) -> dict[str, Any]:
     """Parse email body into text commentary and structured file diffs.
 
-    Returns:
-        dict with keys:
-            is_patch (bool): True if unified diff blocks were found.
-            body (str): The introductory message/commentary before the diff.
-            diff (dict | None): Structured diff matching WebApp's diff spec:
-                files: list of file dicts (path, old_path, status, additions, deletions, hunks)
-                additions: total lines added
-                deletions: total lines deleted
+    Pull requests (`is_pull=True` or `git request-pull` blocks) never split or truncate
+    on inline conflict diffs (`diff --cc`, `diff --combined`, or prose illustrations) and
+    return `is_patch=False`, `is_pull=True`, and optional `pull_request` metadata.
     """
     if not body_text:
-        return {"is_patch": False, "body": "", "diff": None, "review_trailers": []}
+        return {
+            "is_patch": False,
+            "is_pull": bool(is_pull),
+            "body": "",
+            "diff": None,
+            "pull_request": None,
+            "review_trailers": [],
+        }
+
+    pull_request = extract_pull_request_metadata(body_text)
+    pull_detected = bool(
+        is_pull
+        or (pull_request and pull_request.get("url") and (pull_request.get("head_commit") or pull_request.get("base_commit")))
+    )
+    if pull_detected:
+        return {
+            "is_patch": False,
+            "is_pull": True,
+            "body": body_text,
+            "commit_message": body_text,
+            "commentary": "",
+            "diffstat": "",
+            "base_commit": pull_request.get("base_commit") if pull_request else None,
+            "diff": None,
+            "pull_request": pull_request,
+            "review_trailers": extract_review_trailers(body_text),
+        }
 
     lines = body_text.splitlines()
 
-    # Find the start of the first diff section (diff --git or --- a/ ... +++ b/)
+    # Find the start of the first real unified diff section (ignore combined diff --cc conflict illustrations)
     diff_start_idx = -1
     for i, line in enumerate(lines):
-        if line.startswith("diff --git a/") or (
+        if line.startswith("diff --git a/"):
+            diff_start_idx = i
+            break
+        if (
             line.startswith("--- a/")
             and i + 1 < len(lines)
             and lines[i + 1].startswith("+++ b/")
+            and not _is_combined_diff_block(lines, i)
         ):
             diff_start_idx = i
             break
@@ -79,12 +226,14 @@ def parse_patch_from_body(body_text: str) -> dict[str, Any]:
     if diff_start_idx == -1:
         return {
             "is_patch": False,
+            "is_pull": False,
             "body": body_text,
             "commit_message": body_text,
             "commentary": "",
             "diffstat": "",
             "base_commit": None,
             "diff": None,
+            "pull_request": pull_request,
             "review_trailers": extract_review_trailers(body_text),
         }
 
@@ -290,21 +439,29 @@ def parse_patch_from_body(body_text: str) -> dict[str, Any]:
             current_file["hunks"].append(current_hunk)
         files.append(current_file)
 
-    if not files:
+    if not files or all(not f.get("hunks") and not f.get("binary") and f.get("status") == "M" for f in files):
         return {
             "is_patch": False,
+            "is_pull": False,
             "body": body_text,
+            "commit_message": body_text,
+            "commentary": "",
+            "diffstat": "",
+            "base_commit": base_commit,
             "diff": None,
+            "pull_request": pull_request,
             "review_trailers": extract_review_trailers(body_text),
         }
 
     return {
         "is_patch": True,
+        "is_pull": False,
         "body": intro_body,
         "commit_message": commit_message,
         "commentary": commentary,
         "diffstat": diffstat,
         "base_commit": base_commit,
+        "pull_request": pull_request,
         "review_trailers": extract_review_trailers(body_text),
         "diff": {
             "files": files,

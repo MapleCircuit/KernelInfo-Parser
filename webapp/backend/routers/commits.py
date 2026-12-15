@@ -300,6 +300,11 @@ def _relations_one(commit_hash: str) -> Any:
         body["cves"] = for_commit(body["commit"], upstream)
     except Exception:  # noqa: BLE001 - optional
         body["cves"] = {"fixes": [], "introduced": [], "fixes_upstream": []}
+    try:
+        from api.routers.history import _relations_linked_emails
+        body["linked_emails"] = _relations_linked_emails(str(body["commit"]), body.get("links") or [])
+    except Exception:  # noqa: BLE001 - optional
+        pass
     body.pop("state", None)
     return JSONResponse(body, headers=NO_STORE) if body.get("refreshing") else body
 
@@ -367,12 +372,13 @@ def query_commits_unversioned(
     text: Annotated[str, Query(description="Subject or message text")] = "",
     page: Annotated[int, Query(ge=1)] = 1,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    include_body: Annotated[bool, Query(description="Include bounded commit body text")] = False,
 ) -> dict[str, Any]:
     """Structured commit query run with git log defaulting to the latest branch (versionless)."""
     from webapp.backend.services.commit_query import query_commits as run_query
     return run_query("", paths=path, author=author, committer=committer, roles=role, since=since,
                      until=until, range_=range, release=release, merges=merges, section=section, text=text,
-                     page=page, limit=limit)
+                     page=page, limit=limit, include_body=include_body)
 
 
 @router.get("/commits/{version_name}/query", dependencies=[Depends(require_feature("commits"))])
@@ -391,10 +397,11 @@ def query_commits(
     text: Annotated[str, Query(description="Subject or message text")] = "",
     page: Annotated[int, Query(ge=1)] = 1,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    include_body: Annotated[bool, Query(description="Include bounded commit body text")] = False,
 ) -> dict[str, Any]:
     """Structured commit query run with git log (H8): paths, author/committer, trailer roles, dates, a
     range or a release cycle, merge filter, MAINTAINERS section and free text, newest first."""
     from webapp.backend.services.commit_query import query_commits as run_query
     return run_query(version_name, paths=path, author=author, committer=committer, roles=role, since=since,
                      until=until, range_=range, release=release, merges=merges, section=section, text=text,
-                     page=page, limit=limit)
+                     page=page, limit=limit, include_body=include_body)

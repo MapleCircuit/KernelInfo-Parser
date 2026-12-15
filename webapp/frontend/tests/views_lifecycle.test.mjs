@@ -142,6 +142,47 @@ test("MailView dispose, safeHttpUrl lore links, and stale loadSearch guard", asy
   const cardBody = makeBox();
   view2.renderCardContent(cardBody, { available: false, lore_url: "javascript:alert(1)" }, false);
   assert.ok(!cardBody.innerHTML.includes("javascript:"));
+
+  // Pull request metadata card & diff suppression for is_pull
+  const prCardBody = makeBox();
+  view2.renderCardContent(prCardBody, {
+    available: true,
+    is_pull: true,
+    is_patch: false,
+    body: "Please pull",
+    pull_request: {
+      url: "git@gitolite.kernel.org:pub/scm/linux/kernel/git/vfs/vfs",
+      tag: "vfs-7.4-rc1.sync_close",
+      base_commit: "fd73f4a6659897191fa0d40695fe370925dd3780",
+      head_commit: "02de8d0c3512108620cae8db0c71fe227f1da5bd",
+    },
+    diff: { files: [{ path: "fs/coredump.c", hunks: [] }] },
+  }, false);
+  assert.ok(prCardBody.innerHTML.includes("mail-pr-meta"));
+  assert.ok(prCardBody.innerHTML.includes("vfs-7.4-rc1.sync_close"));
+  assert.ok(prCardBody.innerHTML.includes("02de8d0c3512108620cae8db0c71fe227f1da5bd"));
+  assert.ok(!prCardBody.innerHTML.includes("mail-patch-section"));
+
+  // Subthread toggle rendered on multi-sid threads
+  const multiCardsBox = makeBox({
+    children: [],
+    appendChild(el) { this.children.push(el); },
+  });
+  const multiThreadBox = makeBox({
+    querySelector: (s) => (s === "#mail-cards-list" ? multiCardsBox : null),
+  });
+  view2.fetchAndRenderMessageDetail = () => {};
+  view2.loadMergedState = () => {};
+  view2.renderThreadView(multiThreadBox, {
+    tid: 1143961,
+    subject: "mega PR",
+    messages: [
+      { num: 1, sid: 10, message_id: "m1@k", subject: "[GIT PULL 01/19]", is_pull: true },
+      { num: 2, sid: 20, message_id: "m2@k", subject: "[GIT PULL 02/19]", is_pull: true },
+    ],
+  }, "m1@k");
+  assert.ok(multiThreadBox.innerHTML.includes("mail-subthread-toggle"));
+  assert.equal(multiCardsBox.children.length, 2);
 });
 
 test("MaintainersView safeHttpUrl, dispose, and stale async guards", async () => {

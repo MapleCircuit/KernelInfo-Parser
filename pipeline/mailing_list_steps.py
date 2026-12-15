@@ -153,6 +153,7 @@ def resolve_version_mailing_list_commits(
                 commit_message=getattr(c, "message", "") or "",
                 patch_id=patch_id,
                 file_blobs=file_blobs[:10],
+                parents=list(parents),
                 is_merge=len(parents) >= 2,
             )
             features_list.append(features)
@@ -180,6 +181,7 @@ def resolve_version_mailing_list_commits(
             if ctx and ctx.pull_request and ctx.pull_request.mids:
                 pr_mid = ctx.pull_request.mids[0]
                 pr_tid = ctx.pull_request.tid
+                pr_tier = int(ctx.matched_tier or 6)
                 try:
                     rev_res = sp.run(
                         ["git", "-C", repo_dir, "rev-list", f"{m_parents[0]}..{m_hash}"],
@@ -191,7 +193,9 @@ def resolve_version_mailing_list_commits(
                         child_hashes = [h.strip() for h in rev_res.stdout.splitlines() if h.strip() and h.strip() != m_hash]
                         child_ids = [commit_hash_to_id[h] for h in child_hashes if h in commit_hash_to_id]
                         if child_ids:
-                            propagated = client.propagate_pull_request_to_children(m_commit_email, child_ids, pr_mid, pr_tid)
+                            propagated = client.propagate_pull_request_to_children(
+                                m_commit_email, child_ids, pr_mid, pr_tid, match_tier=pr_tier
+                            )
                             total_staged += propagated
                 except Exception as e:
                     logger.debug(f"Pull request propagation error for merge {m_hash[:12]}: {e}")

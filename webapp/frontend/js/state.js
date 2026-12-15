@@ -970,7 +970,7 @@ class GlobalState {
       pane.activeTabId = existing.id;
       // Reopened onto something else (another symbol, message, commit, search...): the positions
       // it was left at belong to what it showed before (§5.28)
-      const NAV_KEYS = ["cursorLine", "symbol", "threadId", "messageId", "query", "listMode", "filter", "commitId",
+      const NAV_KEYS = ["cursorLine", "symbol", "threadId", "messageId", "sid", "subthread", "query", "listMode", "filter", "commitId",
         "queryHelp", "versionA", "versionB", "mode", "statuses", "kconfigQuery", "kconfigStatuses", "renameSearches",
         "manStatuses", "manSection", "manQuery",
         "section", "secId", "person", "role", "sort", "structName", "functionName"];
@@ -1034,6 +1034,14 @@ class GlobalState {
       if (tabData.functionName !== undefined) existing.functionName = tabData.functionName;
       if (tabData.threadId !== undefined) existing.threadId = tabData.threadId;
       if (tabData.messageId !== undefined) existing.messageId = tabData.messageId;
+      if (tabData.sid !== undefined) {
+        if (tabData.sid) existing.sid = tabData.sid;
+        else delete existing.sid;
+      }
+      if (tabData.subthread !== undefined) {
+        if (tabData.subthread) existing.subthread = true;
+        else delete existing.subthread;
+      }
       if (tabData.query !== undefined) existing.query = tabData.query;
       // View state a deep link carries (§5.26): the tab reopened by it comes back on that
       // search, that selection and that mode, not merely on the right kind of tab

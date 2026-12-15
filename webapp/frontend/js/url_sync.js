@@ -192,7 +192,7 @@ class UrlSynchronizer {
     const NAV_PROPS = [
       "title", "path", "cursorLine", "lineEnd", "blame", "blameOpts", "structName", "functionName",
       "query", "filter", "symbol", "arch", "configName", "commitId",
-      "listCollapsed", "queryHelp", "threadId", "messageId", "listMode", "section",
+      "listCollapsed", "queryHelp", "threadId", "messageId", "sid", "subthread", "listMode", "section",
       "secId", "person", "role", "sort", "versionA", "versionB", "mode",
       "statuses", "kconfigQuery", "kconfigStatuses", "renameSearches", "apiKinds", "apiStatuses", "apiQuery", "apiArch",
       "canvasId", "tourId",
@@ -336,6 +336,8 @@ class UrlSynchronizer {
           queryHelp: t.queryHelp,
           threadId: t.threadId,
           messageId: t.messageId,
+          sid: t.sid,
+          subthread: t.subthread,
           listMode: t.listMode,
           section: t.section,
           secId: t.secId,
@@ -466,11 +468,13 @@ class UrlSynchronizer {
           ...(tourId ? { tourId } : { tourId: "" }),
         });
       } else if (tabType === "mail") {
+        const sidVal = parseInt(params.get("sid") || "0", 10) || 0;
         open({
           type: "mail",
           title: "Mailing List",
           threadId: parseInt(params.get("tid") || "0", 10),
           messageId: params.get("mid") || "",
+          ...(sidVal ? { sid: sidVal, subthread: true } : {}),
           query,
           filter: params.get("f") || "all",
           listMode: params.get("mode") === "tree" ? "tree" : "search",
@@ -627,6 +631,7 @@ class UrlSynchronizer {
     } else if (activeTab.type === "mail") {
       if (activeTab.threadId) params.set("tid", activeTab.threadId);
       if (activeTab.messageId) params.set("mid", activeTab.messageId);
+      if (activeTab.sid) params.set("sid", activeTab.sid);
       if (activeTab.query) params.set("q", activeTab.query);
       if (activeTab.filter && activeTab.filter !== "all") params.set("f", activeTab.filter);
       if (activeTab.listMode === "tree") params.set("mode", "tree");

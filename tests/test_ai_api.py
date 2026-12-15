@@ -586,6 +586,77 @@ class TestAiApiEndpoints(unittest.TestCase):
         self.assertEqual(rel["linked_emails"][0]["match_tier"], 3)
         self.assertEqual(rel["linked_emails"][1]["match_tier"], 1)
 
+    def test_pull_request_merge_relations_merged_commits_and_subthread_rest(self) -> None:
+        from api.routers import common as api_common
+
+        merge_sha = "f47d223627f80cb7a1eb14c585fe6cb35de5e984"
+        merge_emails = [
+            {
+                "message_id": "20261016-vfs-7.4-rc1.sync_close-2e203cb16139@brauner",
+                "thread_id": 1143961,
+                "relation_type": 4,
+                "relation": "pull",
+                "match_tier": 7,
+                "match_tier_name": "PR Tracker Bot Match",
+                "lore_url": "https://lore.kernelinfo.org/all/20261016-vfs-7.4-rc1.sync_close-2e203cb16139@brauner/",
+            },
+            {
+                "message_id": "179248035174.pr-tracker-bot@kernel.org",
+                "thread_id": 1143961,
+                "relation_type": 5,
+                "relation": "pr_tracker_bot",
+                "match_tier": 7,
+                "match_tier_name": "PR Tracker Bot Match",
+                "lore_url": "https://lore.kernelinfo.org/all/179248035174.pr-tracker-bot@kernel.org/",
+            },
+        ]
+        with (
+            patch("api.routers.v1._relations_one", return_value={"commit": merge_sha, "links": []}),
+            patch.object(api_common._git_service, "get_commit_linked_emails", return_value=[]),
+            patch.object(api_common._git_service, "resolve_merge_commit_emails", return_value=merge_emails),
+        ):
+            r_rel = self.client.get(f"/api/v1/commits/{merge_sha}/relations", headers=self.auth)
+        self.assertEqual(r_rel.status_code, 200)
+        linked = r_rel.json()["linked_emails"]
+        self.assertEqual([e["relation_type"] for e in linked], [4, 5])
+        self.assertEqual(linked[0]["match_tier"], 7)
+
+        with patch.object(
+            api_common._git_service,
+            "get_merged_commits",
+            return_value={
+                "commit_hash": merge_sha,
+                "is_merge": True,
+                "total": 1,
+                "limit": 50,
+                "offset": 0,
+                "truncated": False,
+                "commits": [{"commit_hash": "1" * 40, "subject": "c1", "is_merge": False, "summary": "s"}],
+            },
+        ):
+            r_mc = self.client.get(f"/api/v1/commits/{merge_sha}/merged_commits", headers=self.auth)
+        self.assertEqual(r_mc.status_code, 200)
+        self.assertTrue(r_mc.json()["is_merge"])
+        self.assertEqual(r_mc.json()["commits"][0]["commit_hash"], "1" * 40)
+
+        with patch(
+            "webapp.backend.services.mailing_list_service.mailing_list_service.get_thread",
+            return_value={
+                "available": True,
+                "tid": 1143961,
+                "sid": 6577450,
+                "subthread": True,
+                "total": 1,
+                "thread_total": 47,
+                "messages": [{"num": 1, "sid": 6577450, "message_id": "pr@brauner"}],
+            },
+        ) as m_th:
+            r_th = self.client.get("/api/v1/mail/thread?mid=pr@brauner&subthread=true", headers=self.auth)
+        self.assertEqual(r_th.status_code, 200)
+        self.assertTrue(r_th.json()["subthread"])
+        self.assertTrue(m_th.call_args.kwargs.get("subthread"))
+        self.assertEqual(self.client.get("/api/v1/mail/thread?tid=1143961&subthread=true", headers=self.auth).status_code, 400)
+
     def test_pagination_offsets_commits_and_man_path_validation(self) -> None:
         # 1. Non-multiple offset in /api/v1/commits and exact-multiple truncated=False
         r_exact_mult = self.client.get("/api/v1/commits?limit=1&offset=0", headers=self.auth)

@@ -27,6 +27,7 @@ from webapp.backend.security.git import (
 )
 
 MAX_TEXT = 100
+MAX_QUERY_TEXT = 256
 MAX_OFFSET = 1_000_000
 QUERY_TIMEOUT = 60.0
 # Default lookback window (days relative to target revision tip) applied when `path` is queried
@@ -65,12 +66,12 @@ def commit_text_match_rank(query: str, subject: str, author_name: str = "") -> i
     return 2
 
 
-def clean_text(value: Any, what: str) -> str:
+def clean_text(value: Any, what: str, *, max_len: int = MAX_TEXT) -> str:
     text = str(value or "").strip()
     if not text:
         return ""
-    if len(text) > MAX_TEXT or any(c in text for c in "\0\r\n"):
-        raise HTTPException(status_code=400, detail=f"Invalid {what}: at most {MAX_TEXT} characters on one line.")
+    if len(text) > max_len or any(c in text for c in "\0\r\n"):
+        raise HTTPException(status_code=400, detail=f"Invalid {what}: at most {max_len} characters on one line.")
     return text
 
 
@@ -167,9 +168,10 @@ def section_pathspecs(version_name: str, section: str) -> list[str]:
 
 def build_log_args(*, start: list[str], paths: list[str], author: str = "", committer: str = "",
                    roles: list[tuple[str, str]] = (), since: str = "", until: str = "", merges: str = "",
-                   text: str = "", skip: int = 0, limit: int = 50) -> list[str]:
+                   text: str = "", skip: int = 0, limit: int = 50, include_body: bool = False) -> list[str]:
     """Arguments of the `git log` running a query (values already validated): pure, unit tested."""
-    args = ["log", "--no-color", "-E", "-i", "--format=%x1e%H%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%P"]
+    fmt = "%x1e%H%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%P%x1f%b" if include_body else "%x1e%H%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%P"
+    args = ["log", "--no-color", "-E", "-i", f"--format={fmt}"]
     if merges == "only":
         args.append("--merges")
     elif merges == "none":
@@ -198,7 +200,8 @@ def build_log_args(*, start: list[str], paths: list[str], author: str = "", comm
 def query_commits(version_name: str, *, paths: list[str] | None = None, author: str = "", committer: str = "",
                   roles: list[str] | None = None, since: str = "", until: str = "", range_: str = "",
                   release: str = "", merges: str = "", section: str = "", text: str = "",
-                  page: int = 1, limit: int = 50, offset: int | None = None) -> dict[str, Any]:
+                  page: int = 1, limit: int = 50, offset: int | None = None,
+                  include_body: bool = False) -> dict[str, Any]:
     """Commits matching a structured query, newest first: the shape of GET /commits/{v}/list plus has_more."""
     limit = max(1, min(int(limit), 200))
     page = max(1, int(page))
@@ -208,7 +211,7 @@ def query_commits(version_name: str, *, paths: list[str] | None = None, author: 
         specs = specs + section_pathspecs(version_name, section)
     author = clean_text(author, "author")
     committer = clean_text(committer, "committer")
-    text = clean_text(text, "text")
+    text = clean_text(text, "text", max_len=MAX_QUERY_TEXT)
     role_list = parse_roles(roles)
     since = clean_date(since, "since")
     until = clean_date(until, "until")
@@ -259,7 +262,7 @@ def query_commits(version_name: str, *, paths: list[str] | None = None, author: 
 
     args = build_log_args(start=start, paths=specs, author=author, committer=committer, roles=role_list,
                           since=effective_since, until=until, merges="" if merges == "all" else merges, text=text,
-                          skip=skip_rows, limit=limit)
+                          skip=skip_rows, limit=limit, include_body=include_body)
     eff_timeout = remaining_request_budget(QUERY_TIMEOUT, reserve=1.0, minimum=1.0)
     try:
         proc = subprocess.run(["git", "-C", str(get_repo_dir()), *args], check=False, capture_output=True, text=True,
@@ -270,16 +273,25 @@ def query_commits(version_name: str, *, paths: list[str] | None = None, author: 
         raise HTTPException(status_code=500, detail=f"git unavailable: {exc}") from exc
     if proc.returncode != 0:
         raise HTTPException(status_code=400, detail=(proc.stderr.strip().splitlines() or ["git log failed"])[-1][:300])
+    from webapp.backend.services.git_service import format_commit_body
     rows = []
     for rec in proc.stdout.split("\x1e"):
         parts = rec.strip("\n").split("\x1f")
         if len(parts) < 6 or not _FULL_SHA.match(parts[0]):
             continue
-        rows.append({
+        item: dict[str, Any] = {
             "commit_hash": parts[0], "author_name": parts[1], "author_email": parts[2],
             "author_date": int(parts[3]) if parts[3].isdigit() else 0, "subject": parts[4],
             "is_merge": len(parts[5].split()) > 1,
-        })
+        }
+        if include_body:
+            raw_b = parts[6] if len(parts) > 6 else ""
+            b_txt, b_trunc, b_len = format_commit_body(raw_b, subject=parts[4])
+            item["body"] = b_txt
+            if b_trunc:
+                item["body_truncated"] = True
+                item["body_bytes"] = b_len
+        rows.append(item)
     if text and rows:
         rows.sort(key=lambda r: commit_text_match_rank(text, r.get("subject", ""), r.get("author_name", "")))
     has_more = len(rows) > limit

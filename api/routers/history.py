@@ -53,6 +53,7 @@ def query_commits(
     section: Annotated[str, Query(max_length=128)] = "",
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
+    include_body: Annotated[bool, Query(description="Include bounded commit body text (<=2 KiB per commit).")] = False,
     backports: Annotated[
         str,
         Query(
@@ -62,6 +63,9 @@ def query_commits(
     ] = "collapse",
 ) -> dict[str, Any]:
     """Commit search and structured git log query."""
+    if "\0" in q:
+        raise HTTPException(status_code=400, detail="Invalid q: NUL byte not allowed.")
+    q = re.sub(r"[\r\n]+", " ", q)
     ver = resolve_version(version) if version else ""
     structured = any((path, author, committer, role, since, until, range, release, merges, section))
     if structured:
@@ -70,41 +74,45 @@ def query_commits(
         rel_off = offset - (page_num - 1) * limit
         run_fn = _v1().run_commit_query
         try:
-            res = run_fn(
-                ver,
-                paths=path,
-                author=author,
-                committer=committer,
-                roles=role,
-                since=since,
-                until=until,
-                range_=range,
-                release=release,
-                merges=merges,
-                section=section,
-                text=q,
-                page=page_num,
-                limit=limit,
-                offset=offset,
-            )
+            run_kw: dict[str, Any] = {
+                "paths": path,
+                "author": author,
+                "committer": committer,
+                "roles": role,
+                "since": since,
+                "until": until,
+                "range_": range,
+                "release": release,
+                "merges": merges,
+                "section": section,
+                "text": q,
+                "page": page_num,
+                "limit": limit,
+                "offset": offset,
+            }
+            if include_body:
+                run_kw["include_body"] = True
+            res = run_fn(ver, **run_kw)
             used_exact_offset = True
         except TypeError:
-            res = run_fn(
-                ver,
-                paths=path,
-                author=author,
-                committer=committer,
-                roles=role,
-                since=since,
-                until=until,
-                range_=range,
-                release=release,
-                merges=merges,
-                section=section,
-                text=q,
-                page=page_num,
-                limit=limit,
-            )
+            run_kw_legacy: dict[str, Any] = {
+                "paths": path,
+                "author": author,
+                "committer": committer,
+                "roles": role,
+                "since": since,
+                "until": until,
+                "range_": range,
+                "release": release,
+                "merges": merges,
+                "section": section,
+                "text": q,
+                "page": page_num,
+                "limit": limit,
+            }
+            if include_body:
+                run_kw_legacy["include_body"] = True
+            res = run_fn(ver, **run_kw_legacy)
             used_exact_offset = False
         commits = list(res.get("commits") or [])
         has_more = bool(res.get("has_more"))
@@ -160,10 +168,11 @@ def query_commits(
             out["range"] = res["range"]
         return out
 
+    extra_kw: dict[str, Any] = {"include_body": True} if include_body else {}
     q_clean = q.strip()
     if backports == "collapse" and q_clean and not _HEX_QUERY.fullmatch(q_clean.lower()):
         # The fold runs in SQL over ingest-time metadata (m_commit.subject_key / backport): exact at any offset
-        res = _git_service.get_commits(ver, limit=limit + 1, query=q, offset=offset, collapse_backports=True)
+        res = _git_service.get_commits(ver, limit=limit + 1, query=q, offset=offset, collapse_backports=True, **extra_kw)
         commits = list(res.get("commits") or [])
         page = commits[:limit]
         truncated = len(commits) > limit
@@ -178,7 +187,7 @@ def query_commits(
         }
 
     if offset + limit + 1 <= _COMMIT_WINDOW:
-        res = _git_service.get_commits(ver, page=1, limit=offset + limit + 1, query=q)
+        res = _git_service.get_commits(ver, page=1, limit=offset + limit + 1, query=q, **extra_kw)
         commits = res.get("commits") or []
         page, total, truncated = paginate_items(commits, limit, offset)
         return {
@@ -195,10 +204,10 @@ def query_commits(
     page_num = (offset // step) + 1
     base = (page_num - 1) * step
     rel_off = offset - base
-    res = _git_service.get_commits(ver, page=page_num, limit=step, query=q)
+    res = _git_service.get_commits(ver, page=page_num, limit=step, query=q, **extra_kw)
     c1 = list(res.get("commits") or [])
     if rel_off + limit + 1 > step and len(c1) >= step:
-        res2 = _git_service.get_commits(ver, page=page_num + 1, limit=step, query=q)
+        res2 = _git_service.get_commits(ver, page=page_num + 1, limit=step, query=q, **extra_kw)
         c2 = list(res2.get("commits") or [])
         combined = c1 + c2
     else:
@@ -270,11 +279,22 @@ def get_commit_relations(commit_hash: str) -> Any:
 
 
 def _relations_linked_emails(sha: str, links: list[Any]) -> list[dict[str, Any]]:
-    """`get_commit`'s `linked_emails` (every match tier); the `Link:` / `Message-Id:` trailers when none is stored."""
+    """`get_commit`'s `linked_emails` (every match tier); live PR/bot resolution for merges; `Link:`/`Message-Id:` trailers when none stored."""
     try:
         linked = _git_service.get_commit_linked_emails(sha)
     except Exception:  # noqa: BLE001 - optional mailing-list metadata
         linked = []
+    has_pull_link = any(e.get("relation_type") in (4, 5) for e in linked)
+    if not has_pull_link and hasattr(_git_service, "resolve_merge_commit_emails"):
+        try:
+            merge_emails = _git_service.resolve_merge_commit_emails(sha)
+        except Exception:  # noqa: BLE001 - optional mailing-list metadata
+            merge_emails = []
+        known_mids = {e.get("message_id") for e in linked}
+        for me in merge_emails:
+            if me.get("message_id") and me["message_id"] not in known_mids:
+                known_mids.add(me["message_id"])
+                linked.append(me)
     known = {e.get("message_id") for e in linked}
     for raw in links:
         mid = str(raw or "").strip().strip("<>")
@@ -295,6 +315,17 @@ def get_commit_released(commit_hash: str) -> Any:
     """First tag, mainline release, and stable release containing a commit."""
     safe_rev(commit_hash, "commit")
     return _with_repo(_v1()._released_one(commit_hash))
+
+
+@router.get("/commits/{commit_hash}/merged_commits", dependencies=[Depends(require_feature("commits"))])
+def get_commit_merged_commits(
+    commit_hash: str,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict[str, Any]:
+    """Bounded list of commits introduced by a merge commit (`^parent1 parent2...`); empty for non-merges."""
+    safe_rev(commit_hash, "commit")
+    return {"repo": get_active_repo_name(), **_git_service.get_merged_commits(commit_hash, limit=limit, offset=offset)}
 
 
 @router.get("/blame", dependencies=[Depends(require_feature("commits"))])

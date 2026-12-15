@@ -346,4 +346,14 @@ test("CommitsView dispose increments tokens, cancels search, and guards stale in
   };
   await view3.inspectCommit("0123456789abcdef");
   assert.match(els3["#commit-detail-container"].innerHTML, /href="https:\/\/lore\.kernel\.org\/all\/123\/"[^>]*rel="noopener noreferrer"/);
+
+  // Linked emails badge renders Pull Request (4) and PR Tracker Bot (5)
+  const linkedHtml = view3.renderLinkedEmailsHtml({
+    linked_emails: [
+      { message_id: "pr@brauner", thread_id: 1143961, relation_type: 4, match_tier_name: "PR Tracker Bot Match" },
+      { message_id: "bot@kernel.org", thread_id: 1143961, relation_type: 5, match_tier_name: "PR Tracker Bot Match" },
+    ],
+  });
+  assert.match(linkedHtml, /class="mail-badge pull">Pull Request</);
+  assert.match(linkedHtml, /class="mail-badge bot">PR Tracker Bot</);
 });

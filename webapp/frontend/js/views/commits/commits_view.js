@@ -764,7 +764,7 @@ export class CommitsView {
   }
 
   /** Release badge (H3) and Relations card (H1/H2) of the inspected commit; `token` drops stale answers. */
-  loadCommitHistoryFacts(detailEl, hash, token) {
+  loadCommitHistoryFacts(detailEl, hash, token, commitObj = null) {
     this.factsAbort?.abort();
     const controller = new AbortController();
     this.factsAbort = controller;
@@ -791,6 +791,16 @@ export class CommitsView {
       const html = relationsHtml(rel, { showCve: hasFeature(repo, "cve"), showMail: hasFeature(repo, "mail") });
       body.innerHTML = html || '<span class="rel-none">No Fixes:, revert or backport relation, and no Cc: stable.</span>';
       if (countEl) countEl.textContent = relationsCount(rel) ? `(${relationsCount(rel)})` : "";
+      if (Array.isArray(rel?.linked_emails) && rel.linked_emails.length && commitObj && !(commitObj.linked_emails?.length)) {
+        commitObj.linked_emails = rel.linked_emails;
+        const mailBodyEl = detailEl.querySelector("#commit-linked-emails-body");
+        if (mailBodyEl) {
+          mailBodyEl.innerHTML = this.renderLinkedEmailsHtml(commitObj);
+          this.wireLinkedEmailsEvents(detailEl, commitObj);
+        }
+        const mailCountEl = detailEl.querySelector("#commit-mail-card .m-card-title span");
+        if (mailCountEl) mailCountEl.textContent = `✉ Mailing List Discussions & Patches (${rel.linked_emails.length})`;
+      }
     }).catch((err) => {
       if (err?.name === "AbortError" || !live() || !body) return;
       body.innerHTML = `<span class="rel-none">Relations unavailable: ${escapeHtml(err.message)}</span>`;
@@ -1011,7 +1021,7 @@ export class CommitsView {
       }
 
       // First release containing it (H3) and its relations (H1, H2), filled when they arrive
-      if (c.commit_hash) this.loadCommitHistoryFacts(detailEl, c.commit_hash, token);
+      if (c.commit_hash) this.loadCommitHistoryFacts(detailEl, c.commit_hash, token, c);
 
       const exploreCommitBtn = detailEl.querySelector("#btn-explore-commit");
       if (exploreCommitBtn && c.commit_hash) {
@@ -1144,6 +1154,9 @@ export class CommitsView {
       } else if (item.relation_type === 4) {
         badgeClass = "pull";
         badgeText = "Pull Request";
+      } else if (item.relation_type === 5) {
+        badgeClass = "bot";
+        badgeText = "PR Tracker Bot";
       } else if (item.patch_version || item.patch_idx) {
         const v = item.patch_version > 1 ? ` v${item.patch_version}` : "";
         const idx = item.patch_idx ? (item.patch_total && item.patch_total >= item.patch_idx ? ` ${item.patch_idx}/${item.patch_total}` : ` ${item.patch_idx}`) : "";

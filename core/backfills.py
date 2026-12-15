@@ -672,7 +672,7 @@ def backfill_mailing_list(
     """Execute public-inbox mailing list resolution across commit_range and stage into m_commit_email."""
     from parser.git_ast import GitCommitParser
     from parser.mailing_list.ml_client import MailingListClient
-    from parser.mailing_list.ml_types import CommitFeatures, MLRelationType
+    from parser.mailing_list.ml_types import CommitFeatures, MLMatchTier, MLRelationType
 
     def run() -> dict[str, Any]:
         rng = commit_range or "HEAD~100..HEAD"
@@ -725,6 +725,7 @@ def backfill_mailing_list(
                     author_date=int(getattr(c, "author_date", 0) or 0),
                     commit_ts=int(getattr(c, "committer_date", 0) or getattr(c, "author_date", 0) or 0),
                     commit_message=getattr(c, "message", "") or "",
+                    parents=list(parents),
                     is_merge=len(parents) >= 2,
                 )
                 features_list.append(features)
@@ -750,6 +751,11 @@ def backfill_mailing_list(
                     if mid:
                         rows.append((cid, mid[:255], ctx.pull_request.tid, int(MLRelationType.PullRequest),
                                      int(ctx.matched_tier), 1, 0, 0))
+                if getattr(ctx, "bot_reply", None) and ctx.bot_reply.mids:
+                    mid = ctx.bot_reply.mids[0].strip("<> ")
+                    if mid:
+                        rows.append((cid, mid[:255], ctx.bot_reply.tid, int(MLRelationType.PRTrackerBot),
+                                     int(MLMatchTier.PRTrackerBot), 1, 0, 0))
 
             with db.transaction():
                 sent += insert_ignore(db, "m_commit_email", columns, rows)

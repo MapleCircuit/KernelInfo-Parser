@@ -140,7 +140,7 @@ _DIRECT_TOOL_DESCS: dict[str, str] = {
     "get_symbol_references": "Symbol cross-references, local scope, and `CPPro_include` lookup.",
     "get_implementations": "Ops-table / function-pointer implementations by `struct` or `function`.",
     "grep_code": "Bounded `git grep` over a revision tree.",
-    "query_commits": "Commit search and structured `git log` query.",
+    "query_commits": "Commit search and structured `git log` query (optional bounded `include_body`).",
     "get_file_blame": "Bounded `git blame` line slice.",
     "search_kconfig": "Search Kconfig symbols by name or prompt.",
     "lookup_kconfig_defconfigs": "List/read arch defconfigs or ARCH presets.",
@@ -1201,6 +1201,8 @@ def _project_mcp_result(
                 c.pop("commit_message", None)
             if "review_trailers" in c and "trailers" in c and c["review_trailers"] == c["trailers"]:
                 c.pop("review_trailers", None)
+            if c.get("pull_request") is None:
+                c.pop("pull_request", None)
             return c
 
         out = _compact_msg(result)

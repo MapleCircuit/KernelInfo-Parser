@@ -1423,11 +1423,13 @@ class ApiClient {
     );
   }
 
-  async getMailThread(tid, mid = "", { networkFirst = true } = {}) {
+  async getMailThread(tid, mid = "", { networkFirst = true, sid = 0, subthread = false } = {}) {
     const params = new URLSearchParams();
     if (tid) params.set("tid", tid);
     if (mid) params.set("mid", mid);
-    const key = `thread_${tid || 0}_${mid || ""}`;
+    if (sid) params.set("sid", sid);
+    if (subthread) params.set("subthread", "1");
+    const key = `thread_${tid || 0}_${mid || ""}${sid ? `_s${sid}` : ""}${subthread ? "_sub" : ""}`;
     return this.request(
       `/webapi/mail/thread?${params.toString()}`,
       { networkFirst },

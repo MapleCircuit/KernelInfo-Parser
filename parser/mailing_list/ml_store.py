@@ -75,6 +75,12 @@ def subject_match_tier(query: str, subject: str) -> int:
     return 2 if set(q_words) <= set(s_words) else 3
 
 
+def _is_empty_xapian_query(q: Any) -> bool:
+    """True when a Xapian Query reports itself empty (mock queries without `.empty()` count as non-empty)."""
+    empty_fn = getattr(q, "empty", None)
+    return bool(empty_fn()) if callable(empty_fn) else False
+
+
 class PublicInboxLocalStore:
     """Direct read-only interface to public-inbox SQLite, Xapian shards, and all.git."""
 
@@ -379,36 +385,93 @@ class PublicInboxLocalStore:
             pass
         return None
 
-    def count_thread_messages(self, tid: int) -> int:
-        """Number of non-ghost messages in a thread (indexed count, no row unpacking)."""
+    def count_thread_messages(self, tid: int, *, sid: int = 0) -> int:
+        """Number of non-ghost messages in a thread or subthread (`sid > 0`)."""
         if tid <= 0:
             return 0
         try:
-            return int(self.over_db.count_rows("over", {"tid": tid, "num": gt(0)}))
+            where: dict[str, Any] = {"tid": tid, "num": gt(0)}
+            if sid > 0:
+                where["sid"] = int(sid)
+            return int(self.over_db.count_rows("over", where))
         except Exception as exc:
-            logger.debug("Thread count failed for tid %d: %s", tid, exc)
+            logger.debug("Thread count failed for tid %d (sid=%d): %s", tid, sid, exc)
             return 0
 
     def get_thread_by_tid(
-        self, tid: int, limit: int = MAX_THREAD_MESSAGES, offset: int = 0
+        self, tid: int, limit: int = MAX_THREAD_MESSAGES, offset: int = 0, *, sid: int = 0
     ) -> list[SmsgRecord]:
-        """Fetch non-ghost messages in a thread, chronologically and bounded.
-
-        A thread is unbounded in principle (this archive's largest holds over 12,000
-        messages), and every row carries a compressed overview blob, so the fetch is
-        capped. Series reconstruction only needs the cover letter and the patch's
-        siblings, which sit at the start of the thread.
-        """
+        """Fetch non-ghost messages in a thread (or subthread when `sid > 0`), chronologically and bounded."""
         if tid <= 0:
             return []
         capped = max(1, min(int(limit), MAX_THREAD_MESSAGES))
+        where: dict[str, Any] = {"tid": tid, "num": gt(0)}
+        if sid > 0:
+            where["sid"] = int(sid)
         rows = self.over_db.select_rows(
-            "over", _OVER_COLS, {"tid": tid, "num": gt(0)}, order_by=["ds", "num"],
+            "over", _OVER_COLS, where, order_by=["ds", "num"],
             limit=capped, offset=max(0, int(offset)),
         )
         if len(rows) >= capped:
-            logger.debug("Thread %d truncated at %d messages", tid, capped)
+            logger.debug("Thread %d (sid=%d) truncated at %d messages", tid, sid, capped)
         return [self._unpack_row(r) for r in rows]
+
+    def find_pr_tracker_bot_for_commit(self, merge_sha: str, limit: int = 5) -> list[SmsgRecord]:
+        """Find `pr-tracker-bot@kernel.org` confirmation emails mentioning `merge_sha`."""
+        sha = (merge_sha or "").strip().lower()
+        if not sha:
+            return []
+        if HAS_XAPIAN and self.xap_db is not None and self.qp is not None and xapian is not None:
+            try:
+                flags = xapian.QueryParser.FLAG_BOOLEAN | xapian.QueryParser.FLAG_PHRASE
+                q = self.parse_query_safe(f'f:"pr-tracker-bot@kernel.org" "{sha}"', flags)
+                if q is not None and not _is_empty_xapian_query(q):
+                    return self.execute_xapian(q, limit=limit)
+            except Exception as exc:
+                logger.debug("pr-tracker-bot Xapian search error for %s: %s", sha[:12], exc)
+            return []
+
+        cursor = self.over_db.iter_rows(
+            "over", _OVER_COLS, {"num": gt(0)}, order_by=["-ds"],
+            limit=max(200, min(int(limit) * 100, MAX_SEARCH_SCAN)),
+        )
+        matches: list[SmsgRecord] = []
+        for r in cursor:
+            rec = self._unpack_row(r)
+            if "pr-tracker-bot@kernel.org" in (rec.author or "").lower():
+                matches.append(rec)
+                if len(matches) >= limit:
+                    break
+        return matches
+
+    def find_pull_requests_by_token(self, token: str, limit: int = 10) -> list[SmsgRecord]:
+        """Find `[GIT PULL]` candidate emails referencing `token` (e.g. head SHA or tag)."""
+        clean_tok = (token or "").replace('"', " ").strip()
+        if not clean_tok:
+            return []
+        if HAS_XAPIAN and self.xap_db is not None and self.qp is not None and xapian is not None:
+            try:
+                flags = xapian.QueryParser.FLAG_BOOLEAN | xapian.QueryParser.FLAG_PHRASE
+                q = self.parse_query_safe(f's:PULL "{clean_tok}"', flags)
+                if q is not None and not _is_empty_xapian_query(q):
+                    return self.execute_xapian(q, limit=limit)
+            except Exception as exc:
+                logger.debug("PULL token Xapian search error for %r: %s", clean_tok, exc)
+            return []
+
+        from parser.mailing_list.ml_patch_parser import GIT_PULL_SUBJECT_RE
+        cursor = self.over_db.iter_rows(
+            "over", _OVER_COLS, {"num": gt(0)}, order_by=["-ds"],
+            limit=max(200, min(int(limit) * 100, MAX_SEARCH_SCAN)),
+        )
+        matches: list[SmsgRecord] = []
+        for r in cursor:
+            rec = self._unpack_row(r)
+            if GIT_PULL_SUBJECT_RE.search(rec.subject):
+                matches.append(rec)
+                if len(matches) >= limit:
+                    break
+        return matches
 
     def search_over_subjects(
         self, pattern: str, limit: int = 20, scan_limit: int = 500, offset: int = 0
@@ -452,6 +515,37 @@ class PublicInboxLocalStore:
             if flags is None:
                 return self.qp.parse_query(query_string)
             return self.qp.parse_query(query_string, flags)
+
+    def parse_query_safe(self, query_string: str, flags: int | None = None) -> Any:
+        """Parse a user query into a Xapian query, falling back to literal token matching on syntax errors."""
+        if self.qp is None or not HAS_XAPIAN or xapian is None:
+            return None
+        q_str = (query_string or "").strip()
+        if not q_str:
+            return xapian.Query()
+        qp_err = getattr(xapian, "QueryParserError", None)
+        try:
+            return self.parse_query(q_str, flags)
+        except Exception as exc:  # noqa: BLE001 - catch only QueryParserError syntax errors; propagate shard/DB errors
+            if qp_err is None or not isinstance(exc, qp_err):
+                raise
+            logger.debug("Falling back to literal Xapian query for %r: %s", q_str, exc)
+        # Re-parse with flags=0 (disables boolean/phrase/wildcard operators) after dropping quotes
+        cleaned = q_str.replace('"', " ").strip()
+        if cleaned:
+            try:
+                with self._qp_lock:
+                    q_lit = self.qp.parse_query(cleaned, 0)
+                if q_lit is not None and not _is_empty_xapian_query(q_lit):
+                    return q_lit
+            except Exception as exc:  # noqa: BLE001
+                if qp_err is None or not isinstance(exc, qp_err):
+                    raise
+                logger.debug("Literal Xapian parse failed for %r: %s", cleaned, exc)
+        words = [w.lower() for w in _WORD_RE.findall(q_str) if w]
+        if words:
+            return xapian.Query(xapian.Query.OP_AND, words)
+        return xapian.Query()
 
     def execute_xapian(self, query: Any, limit: int = 50) -> list[SmsgRecord]:
         """Execute a Xapian query with automatic reopen() on concurrent writer updates.
@@ -539,7 +633,7 @@ class PublicInboxLocalStore:
         words = _WORD_RE.findall(text)
         if not words:
             return None
-        return self.parse_query(" ".join(f"s:{w}" for w in words))
+        return self.parse_query_safe(" ".join(f"s:{w}" for w in words))
 
     def _mset_mids(
         self, query: Any, ranked: bool, start: int, size: int
@@ -579,13 +673,15 @@ class PublicInboxLocalStore:
     @staticmethod
     def _filter_accepts(filter_type: str, subject: str) -> bool:
         """True when a subject passes the `filter_type` (all / patch / cover / pull)."""
-        low = subject.lower()
+        from parser.mailing_list.ml_patch_parser import classify_mail_subject
+
+        flags = classify_mail_subject(subject)
         if filter_type == "patch":
-            return bool(re.search(r"\[[^\]]*\bpatch\b", low))
+            return flags["is_patch"]
         if filter_type == "cover":
-            return bool(re.search(r"\[[^\]]*\b0+/\d+[^\]]*\]", low))
+            return flags["is_cover"]
         if filter_type == "pull":
-            return bool(re.search(r"\[[^\]]*\bgit pull\b", low))
+            return flags["is_pull"]
         return True
 
     def search_xapian_unique(
@@ -625,10 +721,26 @@ class PublicInboxLocalStore:
         estimate, stable across pages), `tiered` and `scan_capped`.
         """
         out: dict[str, Any] = {"records": [], "has_more": False, "estimated": 0, "tiered": False, "scan_capped": False}
-        full = self.parse_query(query_string)
+        full = self.parse_query_safe(query_string)
         if full is None or xapian is None:
             return out
+        # If the user searches a bare Message-ID (e.g. `20261016-...@brauner`), also match `Q<mid>` directly.
+        q_stripped = (query_string or "").strip().strip("<>")
+        if (
+            q_stripped
+            and "@" in q_stripped
+            and not any(c.isspace() for c in q_stripped)
+            and not any(q_stripped.startswith(f"{p}:") for p in (*self.BOOLEAN_PREFIXES, *self.PROB_PREFIXES))
+        ):
+            rec_mid = self.get_by_mid(q_stripped)
+            if rec_mid and rec_mid.mids:
+                mid_q = xapian.Query(f"Q{rec_mid.mids[0]}")
+                full = mid_q if _is_empty_xapian_query(full) else xapian.Query(xapian.Query.OP_OR, [mid_q, full])
+        if _is_empty_xapian_query(full):
+            return out
         subject_q = self.subject_tier_query(query_string)
+        if subject_q is not None and _is_empty_xapian_query(subject_q):
+            subject_q = None
         if subject_q is None:
             tiers: list[tuple[Any, bool]] = [(full, False)]
         else:
@@ -818,17 +930,23 @@ class PublicInboxLocalStore:
                 self._cat_proc = None
                 return ""
 
-    def resolve_tid(self, mid_or_num: str | int) -> int:
-        """Resolve a Message-ID or article number to its thread ID via indexed SQLite lookup (no blob read)."""
+    def resolve_tid_sid(self, mid_or_num: str | int) -> tuple[int, int]:
+        """Resolve a Message-ID or article number to `(tid, sid)` via indexed SQLite lookup (no blob read)."""
         raw_str = str(mid_or_num).strip("<> \t\r\n")
         clean_target = urllib.parse.unquote(raw_str).strip("<> \t\r\n")
         if not clean_target:
-            return 0
+            return 0, 0
         if isinstance(mid_or_num, int) or clean_target.isdigit():
             rec = self.get_by_num(int(clean_target))
         else:
             rec = self.get_by_mid(clean_target)
-        return int(rec.tid) if rec and rec.tid else 0
+        if not rec:
+            return 0, 0
+        return int(rec.tid or 0), int(rec.sid or 0)
+
+    def resolve_tid(self, mid_or_num: str | int) -> int:
+        """Resolve a Message-ID or article number to its thread ID via indexed SQLite lookup (no blob read)."""
+        return self.resolve_tid_sid(mid_or_num)[0]
 
     def get_email_details_batch(self, targets: list[str | int], *, max_batch: int = 50) -> dict[str, dict[str, Any] | None]:
         """Fetch multiple email details in one batched call reusing the persistent git cat-file process."""
@@ -854,7 +972,7 @@ class PublicInboxLocalStore:
             return None
 
         from datetime import datetime, timezone
-        from parser.mailing_list.ml_patch_parser import parse_patch_from_body
+        from parser.mailing_list.ml_patch_parser import classify_mail_subject, parse_patch_from_body
         from parser.mailing_list.ml_resolver import extract_patch_metadata
         import email
         from email import policy
@@ -901,7 +1019,10 @@ class PublicInboxLocalStore:
             parts = raw_content.split("\n\n", 1)
             body = parts[1] if len(parts) > 1 else raw_content
 
-        patch_info = parse_patch_from_body(body)
+        subj_flags = classify_mail_subject(rec.subject)
+        patch_info = parse_patch_from_body(body, is_pull=subj_flags["is_pull"])
+        is_pull = bool(subj_flags["is_pull"] or patch_info.get("is_pull"))
+        is_patch = (not is_pull) and bool(patch_info.get("is_patch", False))
 
         dt_iso = ""
         if rec.ds or rec.ts:
@@ -913,7 +1034,7 @@ class PublicInboxLocalStore:
         patch_v, patch_idx, patch_total = extract_patch_metadata(rec.subject)
 
         primary_mid = rec.mids[0] if rec.mids else ""
-        return {
+        detail_out: dict[str, Any] = {
             "num": rec.num,
             "tid": rec.tid,
             "sid": rec.sid,
@@ -930,7 +1051,9 @@ class PublicInboxLocalStore:
             "headers": headers,
             "raw": raw_content,
             "body": patch_info.get("body", body),
-            "is_patch": patch_info.get("is_patch", False),
+            "is_patch": is_patch,
+            "is_cover": subj_flags["is_cover"],
+            "is_pull": is_pull,
             "diff": patch_info.get("diff"),
             "commit_message": patch_info.get("commit_message"),
             "commentary": patch_info.get("commentary"),
@@ -942,24 +1065,32 @@ class PublicInboxLocalStore:
             "patch_idx": patch_idx,
             "patch_total": patch_total,
         }
+        if patch_info.get("pull_request") is not None:
+            detail_out["pull_request"] = patch_info["pull_request"]
+        return detail_out
 
     def get_thread_messages(
-        self, tid: int, limit: int = MAX_THREAD_MESSAGES, offset: int = 0
+        self, tid: int, limit: int = MAX_THREAD_MESSAGES, offset: int = 0, *, sid: int = 0
     ) -> dict[str, Any]:
-        """Fetch one page of a thread's messages with summary metadata.
+        """Fetch one page of a thread's (or `sid` subthread's) messages with summary metadata.
 
         `total` is the thread's real message count (an indexed count), while `messages`
         is bounded, so a 12,000-message thread cannot be unpacked into the response.
         """
-        records = self.get_thread_by_tid(tid, limit=limit, offset=offset)
+        records = self.get_thread_by_tid(tid, limit=limit, offset=offset, sid=sid)
         if not records:
-            return {
+            out_empty: dict[str, Any] = {
                 "tid": tid, "subject": "", "total": 0, "participants": [],
                 "messages": [], "limit": limit, "offset": offset, "truncated": False,
             }
-        total = self.count_thread_messages(tid) or len(records)
+            if sid > 0:
+                out_empty["sid"] = int(sid)
+                out_empty["subthread"] = True
+            return out_empty
+        total = self.count_thread_messages(tid, sid=sid) or len(records)
 
         from datetime import datetime, timezone
+        from parser.mailing_list.ml_patch_parser import classify_mail_subject
         from parser.mailing_list.ml_resolver import extract_patch_metadata
 
         messages: list[dict[str, Any]] = []
@@ -977,9 +1108,10 @@ class PublicInboxLocalStore:
                     pass
 
             patch_v, patch_idx, patch_total = extract_patch_metadata(r.subject)
-            is_patch = bool(re.search(r"\[[^\]]*\bPATCH\b", r.subject, re.IGNORECASE))
-            is_cover = bool(re.search(r"\[[^\]]*\b0+/\d+[^\]]*\]", r.subject))
-            is_pull = bool(re.search(r"\[[^\]]*\bGIT PULL\b", r.subject, re.IGNORECASE))
+            subj_flags = classify_mail_subject(r.subject)
+            is_patch = subj_flags["is_patch"]
+            is_cover = subj_flags["is_cover"]
+            is_pull = subj_flags["is_pull"]
 
             mid = r.mids[0] if r.mids else ""
             messages.append({
@@ -1004,7 +1136,7 @@ class PublicInboxLocalStore:
                 "patch_total": patch_total,
             })
 
-        return {
+        out_thread: dict[str, Any] = {
             "tid": tid,
             "subject": root_subject,
             "total": total,
@@ -1014,6 +1146,10 @@ class PublicInboxLocalStore:
             "offset": offset,
             "truncated": (offset + len(messages)) < total,
         }
+        if sid > 0:
+            out_thread["sid"] = int(sid)
+            out_thread["subthread"] = True
+        return out_thread
 
     def search_emails(
         self,
@@ -1024,6 +1160,7 @@ class PublicInboxLocalStore:
     ) -> dict[str, Any]:
         """Search mailing list messages with filter support and pagination."""
         from datetime import datetime, timezone
+        from parser.mailing_list.ml_patch_parser import classify_mail_subject
         from parser.mailing_list.ml_resolver import extract_patch_metadata
 
         clean_q = (query or "").strip()
@@ -1063,6 +1200,10 @@ class PublicInboxLocalStore:
                 matched_records = self.search_over_subjects(
                     clean_q, limit=fetch, scan_limit=MAX_SEARCH_SCAN, offset=offset
                 )
+                if "@" in clean_q and not any(c.isspace() for c in clean_q) and offset == 0:
+                    rec_mid = self.get_by_mid(clean_q.strip("<>"))
+                    if rec_mid and all(r.num != rec_mid.num for r in matched_records):
+                        matched_records = [rec_mid, *matched_records]
                 if xapian_error and not matched_records:
                     raise RuntimeError(f"Primary Xapian search failed: {xapian_error}")
             else:
@@ -1095,9 +1236,10 @@ class PublicInboxLocalStore:
                     pass
 
             patch_v, patch_idx, patch_total = extract_patch_metadata(r.subject)
-            is_patch = bool(re.search(r"\[[^\]]*\bPATCH\b", r.subject, re.IGNORECASE))
-            is_cover = bool(re.search(r"\[[^\]]*\b0+/\d+[^\]]*\]", r.subject))
-            is_pull = bool(re.search(r"\[[^\]]*\bGIT PULL\b", r.subject, re.IGNORECASE))
+            subj_flags = classify_mail_subject(r.subject)
+            is_patch = subj_flags["is_patch"]
+            is_cover = subj_flags["is_cover"]
+            is_pull = subj_flags["is_pull"]
 
             results.append({
                 "num": r.num,

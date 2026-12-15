@@ -841,6 +841,14 @@
 .mail-merged-row a:hover { text-decoration: underline; }
 .mail-merged-rel { color: var(--accent-green); font-family: var(--font-mono, monospace); font-size: var(--fs-11, 11px); }
 .mail-merged-as { font-size: var(--fs-11, 11px); color: var(--accent-green); margin-right: 8px; text-decoration: none; font-family: var(--font-mono, monospace); }
+.mail-merged-tier { font-size: var(--fs-10, 10px); color: var(--text-muted); background: rgba(255, 255, 255, 0.05); padding: 1px 6px; border-radius: 3px; }
+.mail-badge.bot { background: rgba(86, 182, 194, 0.14); color: var(--accent-cyan); border: 1px solid rgba(86, 182, 194, 0.35); }
+.mail-pr-meta { margin: 8px 0 12px; padding: 10px 12px; background: var(--bg-secondary); border: 1px solid var(--border-color); border-left: 3px solid var(--accent-blue); border-radius: 4px; font-size: var(--fs-12, 12px); display: flex; flex-direction: column; gap: 4px; }
+.mail-pr-meta-title { font-weight: 600; color: var(--text-primary); margin-bottom: 2px; font-size: var(--fs-11, 11px); text-transform: uppercase; letter-spacing: 0.04em; }
+.mail-pr-meta code { font-family: var(--font-mono, monospace); font-size: var(--fs-11, 11px); overflow-wrap: anywhere; }
+.mail-pr-commit { color: var(--accent-blue); text-decoration: none; }
+.mail-pr-commit:hover { text-decoration: underline; }
+.mail-subthread-toggle { font-size: var(--fs-11, 11px); }
 
 /* Try a patch on a revision (P1, §5.22) */
 .ptry-patch { margin-bottom: 12px; }

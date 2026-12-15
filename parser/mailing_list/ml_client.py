@@ -32,7 +32,7 @@ from parser.mailing_list.ml_types import (
 logger = logging.getLogger(__name__)
 
 
-DAEMON_VERSION = "1.4.10"
+DAEMON_VERSION = "1.4.11"
 
 # Total seconds to wait for a freshly launched remote daemon to report healthy
 DAEMON_START_TIMEOUT = 30.0
@@ -712,23 +712,28 @@ class MailingListClient:
             raise ConnectionError(f"Failed to query mailing list daemon at {url}: {exc}") from exc
         return None
 
-    def get_thread(self, tid: int, limit: int = 0, offset: int = 0) -> dict[str, Any]:
-        """Fetch a page of a thread's messages by thread ID.
+    def get_thread(self, tid: int, limit: int = 0, offset: int = 0, sid: int = 0) -> dict[str, Any]:
+        """Fetch a page of a thread's (or `sid` subthread's) messages by thread ID.
 
         The daemon bounds how many messages it unpacks (a thread can hold thousands),
         reporting the real count as `total` and whether more remain as `truncated`.
         """
         if self._in_process_resolver is not None:
             store = self._in_process_resolver.store
+            kw: dict[str, Any] = {"offset": offset}
             if limit > 0:
-                return store.get_thread_messages(tid, limit=limit, offset=offset)
-            return store.get_thread_messages(tid, offset=offset)
+                kw["limit"] = limit
+            if sid > 0:
+                kw["sid"] = sid
+            return store.get_thread_messages(tid, **kw)
 
         url = f"http://127.0.0.1:{self._effective_port}/thread?tid={tid}"
         if limit > 0:
             url += f"&limit={limit}"
         if offset > 0:
             url += f"&offset={offset}"
+        if sid > 0:
+            url += f"&sid={sid}"
         req = urllib.request.Request(url, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=self._interactive_timeout()) as resp:
@@ -917,6 +922,7 @@ class MailingListClient:
         # 3. Pull Request email (for merge commits)
         if ctx.pull_request and ctx.pull_request.mids:
             pr_mid = ctx.pull_request.mids[0].strip("<> ")
+            pr_tier = int(ctx.matched_tier or MLMatchTier.PullRequest)
             if pr_mid:
                 cls._stage_row(
                     m_commit_email_table,
@@ -925,7 +931,7 @@ class MailingListClient:
                         pr_mid,
                         int(ctx.pull_request.tid or 0),
                         int(MLRelationType.PullRequest),
-                        int(MLMatchTier.PullRequest),
+                        pr_tier,
                         1,
                         0,
                         0,
@@ -938,6 +944,30 @@ class MailingListClient:
                     int(MLRelationType.PullRequest),
                 ))
 
+        # 4. pr-tracker-bot confirmation reply
+        if getattr(ctx, "bot_reply", None) and ctx.bot_reply.mids:
+            bot_mid = ctx.bot_reply.mids[0].strip("<> ")
+            if bot_mid:
+                cls._stage_row(
+                    m_commit_email_table,
+                    (
+                        commit_id,
+                        bot_mid,
+                        int(ctx.bot_reply.tid or 0),
+                        int(MLRelationType.PRTrackerBot),
+                        int(MLMatchTier.PRTrackerBot),
+                        1,
+                        0,
+                        0,
+                    ),
+                )
+                staged_rows.append((
+                    commit_id,
+                    bot_mid,
+                    int(ctx.bot_reply.tid or 0),
+                    int(MLRelationType.PRTrackerBot),
+                ))
+
         return staged_rows
 
     @classmethod
@@ -947,6 +977,7 @@ class MailingListClient:
         child_commit_ids: list[int],
         pr_mid: str,
         pr_tid: int,
+        match_tier: int = int(MLMatchTier.PullRequest),
     ) -> int:
         """Materialize Pull Request linkage across all child commits introduced by a merge."""
         clean_mid = pr_mid.strip("<> ")
@@ -962,7 +993,7 @@ class MailingListClient:
                     clean_mid,
                     pr_tid,
                     int(MLRelationType.PullRequest),
-                    int(MLMatchTier.PullRequest),
+                    int(match_tier),
                     1,
                     0,
                     0,

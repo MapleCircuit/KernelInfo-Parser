@@ -36,7 +36,7 @@ logging.basicConfig(
 logger = logging.getLogger("ml_server")
 
 
-DAEMON_VERSION = "1.4.10"
+DAEMON_VERSION = "1.4.11"
 
 # Seconds to keep retrying the listen bind while a killed predecessor releases the port.
 # Kept short so a daemon that loses the race exits instead of lingering and later
@@ -361,8 +361,8 @@ class MLServerRequestHandler(BaseHTTPRequestHandler):
                 if not target:
                     self._send_json(400, {"error": "Missing 'mid' or 'num' query parameter"})
                     return
-                tid_val = store.resolve_tid(target)
-                self._send_json(200, {"tid": tid_val})
+                tid_val, sid_val = store.resolve_tid_sid(target)
+                self._send_json(200, {"tid": tid_val, "sid": sid_val})
             elif path == "/thread":
                 if not store:
                     self._send_json(503, {"error": "Store not initialized"})
@@ -375,10 +375,13 @@ class MLServerRequestHandler(BaseHTTPRequestHandler):
                     return
                 t_limit = int(qs.get("limit", [0])[0] or 0)
                 t_offset = int(qs.get("offset", [0])[0] or 0)
-                thread_data = (
-                    store.get_thread_messages(tid, limit=t_limit, offset=t_offset)
-                    if t_limit > 0 else store.get_thread_messages(tid, offset=t_offset)
-                )
+                t_sid = int(qs.get("sid", [0])[0] or 0)
+                thread_kw: dict[str, Any] = {"offset": t_offset}
+                if t_limit > 0:
+                    thread_kw["limit"] = t_limit
+                if t_sid > 0:
+                    thread_kw["sid"] = t_sid
+                thread_data = store.get_thread_messages(tid, **thread_kw)
                 self._send_json(200, thread_data)
             elif path == "/search":
                 if not store:
@@ -514,8 +517,8 @@ class MLServerRequestHandler(BaseHTTPRequestHandler):
                 if not target:
                     self._send_json(400, {"error": "Missing 'mid' or 'num' in payload"})
                     return
-                tid_val = store.resolve_tid(target)
-                self._send_json(200, {"tid": tid_val})
+                tid_val, sid_val = store.resolve_tid_sid(target)
+                self._send_json(200, {"tid": tid_val, "sid": sid_val})
             elif self.path == "/messages":
                 if not store:
                     self._send_json(503, {"error": "Store not initialized"})
@@ -533,10 +536,13 @@ class MLServerRequestHandler(BaseHTTPRequestHandler):
                 tid = int(req_data.get("tid", 0))
                 t_limit = int(req_data.get("limit", 0) or 0)
                 t_offset = int(req_data.get("offset", 0) or 0)
-                thread_data = (
-                    store.get_thread_messages(tid, limit=t_limit, offset=t_offset)
-                    if t_limit > 0 else store.get_thread_messages(tid, offset=t_offset)
-                )
+                t_sid = int(req_data.get("sid", 0) or 0)
+                thread_kw: dict[str, Any] = {"offset": t_offset}
+                if t_limit > 0:
+                    thread_kw["limit"] = t_limit
+                if t_sid > 0:
+                    thread_kw["sid"] = t_sid
+                thread_data = store.get_thread_messages(tid, **thread_kw)
                 self._send_json(200, thread_data)
             elif self.path == "/search":
                 if not store:

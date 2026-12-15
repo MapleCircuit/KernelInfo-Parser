@@ -12,17 +12,32 @@ Each commit gets its first release (section 2.17).
 from __future__ import annotations
 
 import logging
+import subprocess
 from typing import Any
 
 from fastapi import HTTPException
 
-from db_engine.spec import Join
+from db_engine.spec import Join, ge, hash_prefix as hash_prefix_cond, like
+from webapp.backend.config import get_repo_dir
 from webapp.backend.database.helpers import get_active_network_id, safe_decode
 from webapp.backend.database.pool import get_reader
 
 logger = logging.getLogger(__name__)
 
-RELATIONS = {1: "patch", 2: "cover", 3: "sibling", 4: "pull"}
+RELATIONS = {1: "patch", 2: "cover", 3: "sibling", 4: "pull", 5: "pr_tracker_bot"}
+MATCH_TIER_NAMES = {
+    0: "Link / Message-ID Trailer",
+    1: "Authoritative Link / Message-ID",
+    2: "Exact Patch-ID",
+    3: "Blob Hash Match",
+    4: "Maintainer / Bot Reference",
+    5: "Metadata Match",
+    6: "Pull Request Match",
+    7: "PR Tracker Bot Match",
+    8: "PR Head SHA Match",
+    9: "PR Merge Tag Match",
+}
+_RELATION_RANK = {"patch": 0, "sibling": 1, "cover": 2, "pull": 3, "pr_tracker_bot": 4}
 MAX_THREAD_MIDS = 300
 
 
@@ -48,7 +63,15 @@ def summarize(commits: list[dict[str, Any]]) -> dict[str, Any]:
     """Series aggregation: {total, merged, first_release} from the commits found."""
     patches = [c for c in commits if c.get("relation") in ("patch", "sibling")]
     total = max([c.get("patch_total") or 0 for c in commits] + [0])
-    merged = len({c.get("patch_idx") for c in patches if c.get("patch_idx")}) or len({c["hash"] for c in patches})
+    if patches:
+        merged = len({c.get("patch_idx") for c in patches if c.get("patch_idx")}) or len({c["hash"] for c in patches})
+    else:
+        pulls = [c for c in commits if c.get("relation") == "pull"]
+        if pulls:
+            merged = len({c["hash"] for c in pulls})
+            total = merged
+        else:
+            merged = len({c["hash"] for c in commits})
     releases = [c["released"] for c in commits if c.get("released") and c["released"].get("released")]
     from webapp.backend.services.release_service import release_key
     first = min((r.get("first_release") or r.get("first_tag") for r in releases if r.get("first_release") or r.get("first_tag")),
@@ -58,9 +81,354 @@ def summarize(commits: list[dict[str, Any]]) -> dict[str, Any]:
     return {"total": total, "merged": merged, "first_release": first}
 
 
+def _resolve_mid_tid(mid: str) -> int:
+    """Resolve a Message-ID to its thread ID via the mailing list archive (best-effort)."""
+    if not mid:
+        return 0
+    try:
+        from webapp.backend.services.mailing_list_service import mailing_list_service
+        return int(mailing_list_service.resolve_tid(mid) or 0)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("resolve_tid(%s) failed: %s", mid, exc)
+        return 0
+
+
+def _merge_commit_ids(reader: Any, commit_ids: list[int]) -> set[int]:
+    """Subset of `commit_ids` that are merge commits (`parent_idx >= 1` in `m_commit_parent`)."""
+    if not commit_ids:
+        return set()
+    try:
+        rows = reader.select_values(
+            "m_commit_parent",
+            "commit_id",
+            {"commit_id": commit_ids, "parent_idx": 1},
+            distinct=True,
+        )
+        return {int(cid) for cid in rows}
+    except Exception:  # noqa: BLE001 - mock DBs without m_commit_parent
+        return set()
+
+
+def _resolve_sha_in_db_or_git(sha: str) -> tuple[str, str] | None:
+    """Return `(full_sha, subject)` if `sha` (12..40 hex) resolves in `m_commit` or Git."""
+    clean = (sha or "").strip().lower()
+    if len(clean) < 12 or any(c not in "0123456789abcdef" for c in clean):
+        return None
+    try:
+        with get_reader() as reader:
+            net_id = get_active_network_id(reader)
+            if net_id is not None:
+                where: dict[str, Any] = {"network_id": net_id}
+                if len(clean) == 40:
+                    where["commit_hash"] = bytes.fromhex(clean)
+                else:
+                    where["commit_hash"] = hash_prefix_cond(clean)
+                row = reader.select_one("m_commit", ["commit_hash", "subject"], where, as_dict=True)
+                if row:
+                    return _hex(row["commit_hash"]), safe_decode(row["subject"])
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(get_repo_dir()), "log", "-1", "--format=%H%x00%s", clean],
+            check=False,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            full_sha, _, subj = out.stdout.strip().partition("\x00")
+            if len(full_sha) == 40:
+                return full_sha.lower(), subj
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _find_merges_by_head_sha(head_sha: str) -> list[tuple[str, str]]:
+    """Find mainline merge commits having `head_sha` as merged parent (parent 2+)."""
+    clean = (head_sha or "").strip().lower()
+    if len(clean) < 12 or any(c not in "0123456789abcdef" for c in clean):
+        return []
+    hits: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    try:
+        with get_reader() as reader:
+            net_id = get_active_network_id(reader)
+            if net_id is not None:
+                h_where: dict[str, Any] = {"network_id": net_id}
+                h_where["commit_hash"] = bytes.fromhex(clean) if len(clean) == 40 else hash_prefix_cond(clean)
+                head_cids = reader.select_values("m_commit", "commit_id", h_where)
+                if head_cids:
+                    rows = reader.select_rows(
+                        ("m_commit_parent", "mp"),
+                        ["c.commit_hash", "c.subject"],
+                        {"mp.parent_commit_id": [int(x) for x in head_cids], "mp.parent_idx": ge(1), "c.network_id": net_id},
+                        joins=[Join(("m_commit", "c"), {"c.commit_id": "mp.commit_id"})],
+                        order_by=["-c.commit_id"],
+                        limit=20,
+                        as_dict=True,
+                    )
+                    for r in rows:
+                        m_sha = _hex(r["commit_hash"])
+                        if m_sha and m_sha not in seen:
+                            seen.add(m_sha)
+                            hits.append((m_sha, safe_decode(r["subject"])))
+    except Exception:  # noqa: BLE001
+        pass
+    if hits:
+        return hits
+
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(get_repo_dir()), "rev-list", "--merges", "--ancestry-path", "--parents", "-n", "20", f"{clean}..HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+        )
+        if proc.returncode == 0:
+            candidate_shas: list[str] = []
+            for line in proc.stdout.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 3 and any(p.startswith(clean) for p in parts[2:]):
+                    candidate_shas.append(parts[0].lower())
+            if candidate_shas:
+                s_proc = subprocess.run(
+                    ["git", "-C", str(get_repo_dir()), "log", "--no-walk=unsorted", "--format=%H%x00%s", *candidate_shas[:10]],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=5,
+                )
+                if s_proc.returncode == 0:
+                    for line in s_proc.stdout.splitlines():
+                        m_sha, _, subj = line.partition("\x00")
+                        m_sha = m_sha.strip().lower()
+                        if len(m_sha) == 40 and m_sha not in seen:
+                            seen.add(m_sha)
+                            hits.append((m_sha, subj))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return hits
+
+
+def _find_merges_by_tag(tag: str) -> list[tuple[str, str]]:
+    """Find merge commits matching `Merge tag '<tag>' ...`, returning matches only when unambiguous."""
+    clean_tag = (tag or "").strip()
+    if not clean_tag:
+        return []
+    prefix = f"Merge tag '{clean_tag}'"
+    hits: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    try:
+        with get_reader() as reader:
+            net_id = get_active_network_id(reader)
+            if net_id is not None:
+                rows = reader.select_rows(
+                    ("m_commit", "c"),
+                    ["c.commit_id", "c.commit_hash", "c.subject"],
+                    {"c.network_id": net_id, "c.subject": like(prefix, "prefix")},
+                    limit=10,
+                    as_dict=True,
+                )
+                cids = [int(r["commit_id"]) for r in rows]
+                merge_cids = _merge_commit_ids(reader, cids)
+                for r in rows:
+                    subj = safe_decode(r["subject"])
+                    if not (subj == prefix or subj.startswith(prefix + " ")):
+                        continue
+                    if merge_cids and int(r["commit_id"]) not in merge_cids:
+                        continue
+                    m_sha = _hex(r["commit_hash"])
+                    if m_sha and m_sha not in seen:
+                        seen.add(m_sha)
+                        hits.append((m_sha, subj))
+    except Exception:  # noqa: BLE001
+        pass
+    if hits:
+        return hits if len(hits) == 1 else []
+
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(get_repo_dir()), "log", "--merges", "--fixed-strings", f"--grep={prefix}", "--format=%H%x00%P%x00%s", "-n", "10"],
+            check=False,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                parts = line.split("\x00", 2)
+                if len(parts) < 3:
+                    continue
+                m_sha, parents_str, subj = parts[0].strip().lower(), parts[1], parts[2]
+                if len(parents_str.split()) < 2:
+                    continue
+                if not (subj == prefix or subj.startswith(prefix + " ")):
+                    continue
+                if len(m_sha) == 40 and m_sha not in seen:
+                    seen.add(m_sha)
+                    hits.append((m_sha, subj))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return hits if len(hits) == 1 else []
+
+
+def _from_pull_request(mid: str, tid: int) -> list[dict[str, Any]]:
+    """Deterministic PR-to-merge resolution tiers: pr-tracker-bot, PR head_commit, unambiguous merge tag."""
+    if not mid and not tid:
+        return []
+    try:
+        from parser.mailing_list.ml_patch_parser import (
+            classify_mail_subject,
+            extract_pr_tracker_bot_merge,
+            extract_pull_request_metadata,
+        )
+        from webapp.backend.services.mailing_list_service import mailing_list_service
+    except Exception:  # noqa: BLE001
+        return []
+
+    msg: dict[str, Any] | None = None
+    target_mid = mid
+    if target_mid:
+        try:
+            cand = mailing_list_service.get_message(target_mid)
+            if cand.get("available"):
+                msg = cand
+                if not tid and cand.get("tid"):
+                    tid = int(cand["tid"])
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("get_message(%s) failed in PR merge fallback: %s", target_mid, exc)
+
+    # Fetch subthread when targeting a PR message, else full thread if only tid given.
+    thread_msgs: list[dict[str, Any]] = []
+    if tid > 0 or target_mid:
+        try:
+            th = mailing_list_service.get_thread(tid, mid_hint=target_mid, subthread=bool(target_mid))
+            if th.get("available"):
+                thread_msgs = list(th.get("messages") or [])
+                if not tid and th.get("tid"):
+                    tid = int(th["tid"])
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("get_thread(%s, %s) failed in PR merge fallback: %s", tid, target_mid, exc)
+
+    # If caller passed only `tid` for a single-PR thread, resolve the root [GIT PULL] message.
+    if msg is None and thread_msgs:
+        sids = {int(m.get("sid") or 0) for m in thread_msgs if int(m.get("sid") or 0) > 0}
+        if len(sids) <= 1:
+            for m in thread_msgs:
+                if m.get("is_pull") or classify_mail_subject(str(m.get("subject") or ""))["is_pull"]:
+                    target_mid = clean_mid(str(m.get("message_id") or ""))
+                    if target_mid:
+                        cand = mailing_list_service.get_message(target_mid)
+                        if cand.get("available"):
+                            msg = cand
+                    break
+
+    # Tier 1: pr-tracker-bot confirmation reply in this subthread
+    bot_cands = [
+        m for m in thread_msgs
+        if "pr-tracker-bot" in str(m.get("author") or "").lower()
+        or "pr-tracker-bot" in str(m.get("message_id") or "").lower()
+    ]
+    for bm in bot_cands:
+        b_mid = clean_mid(str(bm.get("message_id") or ""))
+        if not b_mid:
+            continue
+        try:
+            b_detail = mailing_list_service.get_message(b_mid)
+        except Exception:  # noqa: BLE001
+            continue
+        if not b_detail.get("available"):
+            continue
+        parsed_bot = extract_pr_tracker_bot_merge(
+            str(b_detail.get("body") or b_detail.get("raw") or ""),
+            str(b_detail.get("author") or ""),
+        )
+        if not parsed_bot:
+            continue
+        resolved = _resolve_sha_in_db_or_git(parsed_bot["merge_commit"])
+        if resolved:
+            m_sha, m_subj = resolved
+            pr_mid = target_mid
+            if not pr_mid:
+                for tm in thread_msgs:
+                    if tm.get("is_pull") and not str(tm.get("subject") or "").lower().startswith("re:"):
+                        pr_mid = clean_mid(str(tm.get("message_id") or ""))
+                        break
+            return [{
+                "hash": m_sha,
+                "subject": m_subj,
+                "relation": "pull",
+                "match_tier": 7,
+                "match_tier_name": MATCH_TIER_NAMES[7],
+                "match_source": "pr_tracker_bot",
+                "patch_version": 1,
+                "patch_idx": 0,
+                "patch_total": 0,
+                "message_id": pr_mid or b_mid,
+                "bot_message_id": b_mid,
+                "thread_id": tid,
+            }]
+
+    if not msg:
+        return []
+    is_pull = bool(msg.get("is_pull") or classify_mail_subject(str(msg.get("subject") or ""))["is_pull"])
+    pr_meta = msg.get("pull_request") or extract_pull_request_metadata(str(msg.get("body") or ""))
+    if not is_pull and not pr_meta:
+        return []
+
+    pr_mid = clean_mid(str(msg.get("message_id") or target_mid))
+    # Tier 2: Exact PR head_commit SHA matching parent 2+ of an indexed/mainline merge commit
+    head_sha = (pr_meta or {}).get("head_commit", "")
+    if head_sha:
+        head_hits = _find_merges_by_head_sha(head_sha)
+        if head_hits:
+            return [{
+                "hash": m_sha,
+                "subject": m_subj,
+                "relation": "pull",
+                "match_tier": 8,
+                "match_tier_name": MATCH_TIER_NAMES[8],
+                "match_source": "pr_head_commit",
+                "patch_version": 1,
+                "patch_idx": 0,
+                "patch_total": 0,
+                "message_id": pr_mid,
+                "thread_id": tid,
+            } for m_sha, m_subj in head_hits]
+
+    # Tier 3: Unambiguous merge tag fallback (`Merge tag '<tag>' ...`)
+    pr_tag = (pr_meta or {}).get("tag", "")
+    if pr_tag:
+        tag_hits = _find_merges_by_tag(pr_tag)
+        if len(tag_hits) == 1:
+            m_sha, m_subj = tag_hits[0]
+            return [{
+                "hash": m_sha,
+                "subject": m_subj,
+                "relation": "pull",
+                "match_tier": 9,
+                "match_tier_name": MATCH_TIER_NAMES[9],
+                "match_source": "pr_merge_tag",
+                "patch_version": 1,
+                "patch_idx": 0,
+                "patch_total": 0,
+                "message_id": pr_mid,
+                "thread_id": tid,
+            }]
+    return []
+
+
 def merged_commits(mid: str = "", tid: int = 0) -> dict[str, Any]:
     mid = clean_mid(mid)
-    tid = int(tid or 0)
+    explicit_tid = int(tid or 0)
+    tid = explicit_tid
     if not mid and not tid:
         raise HTTPException(status_code=400, detail="mid or tid is required.")
     commits: list[dict[str, Any]] = []
@@ -77,27 +445,60 @@ def merged_commits(mid: str = "", tid: int = 0) -> dict[str, Any]:
                 probes.append({"e.thread_id": tid})
             if mid:
                 probes.append({"e.message_id": mid})
+            raw_db_rows: list[dict[str, Any]] = []
             for probe in probes:
                 for r in reader.select_rows(
                     ("m_commit_email", "e"),
                     [
-                        "e.message_id", "e.thread_id", "e.relation_type", "e.match_tier", "e.patch_version", "e.patch_idx",
-                        "e.patch_total", "c.commit_hash", "c.subject",
+                        "c.commit_id", "e.message_id", "e.thread_id", "e.relation_type", "e.match_tier",
+                        "e.patch_version", "e.patch_idx", "e.patch_total", "c.commit_hash", "c.subject",
                     ],
-                    {"c.network_id": network_id, "e.relation_type": [1, 2, 3], **probe},
+                    {"c.network_id": network_id, "e.relation_type": [1, 2, 3, 4, 5], **probe},
                     joins=[Join(("m_commit", "c"), {"c.commit_id": "e.commit_id"})],
                     limit=1000,
                 ):
-                    commits.append({
+                    rt = int(r["relation_type"])
+                    tier = int(r["match_tier"])
+                    rel_name = RELATIONS.get(rt, "patch")
+                    raw_db_rows.append({
+                        "_cid": int(r["commit_id"]),
                         "hash": _hex(r["commit_hash"]), "subject": safe_decode(r["subject"]),
-                        "relation": RELATIONS.get(int(r["relation_type"]), "patch"), "match_tier": int(r["match_tier"]),
+                        "relation": rel_name, "match_tier": tier,
+                        "match_tier_name": MATCH_TIER_NAMES.get(tier, "Matched"),
                         "patch_version": int(r["patch_version"]), "patch_idx": int(r["patch_idx"]),
                         "patch_total": int(r["patch_total"]), "message_id": safe_decode(r["message_id"]),
                         "thread_id": int(r["thread_id"]),
                     })
+            if raw_db_rows:
+                # When PR rows (relation 4) exist for a mid query, identify merge commits so we prefer the merge
+                # commit over propagated child commits; preserve all patch/cover/sibling rows for series views.
+                pull_cids = list({r["_cid"] for r in raw_db_rows if r["relation"] == "pull"})
+                merge_cids = _merge_commit_ids(reader, pull_cids) if pull_cids else set()
+                has_non_pull = any(r["relation"] in ("patch", "cover", "sibling") for r in raw_db_rows)
+                if merge_cids and mid and not has_non_pull:
+                    filtered = [r for r in raw_db_rows if r["relation"] != "pull" or r["_cid"] in merge_cids]
+                    if filtered:
+                        raw_db_rows = filtered
+                for r in raw_db_rows:
+                    r.pop("_cid", None)
+                commits = raw_db_rows
+                if tid == 0:
+                    tid = next((int(c["thread_id"]) for c in commits if c.get("thread_id")), 0)
+
     if not commits:
         source = "trailers"
         commits = _from_trailers(mid, tid)
+
+    if not commits:
+        if tid == 0 and mid:
+            tid = _resolve_mid_tid(mid)
+        pr_commits = _from_pull_request(mid, tid)
+        if pr_commits:
+            commits = pr_commits
+            source = str(pr_commits[0].get("match_source") or "pull_request")
+            if tid == 0:
+                tid = next((int(c["thread_id"]) for c in commits if c.get("thread_id")), 0)
+
     if not commits:
         # Short-circuit immediately when no commit link exists (skip sorting and release_badges lookups).
         return {
@@ -107,9 +508,9 @@ def merged_commits(mid: str = "", tid: int = 0) -> dict[str, Any]:
             "commits": [],
             "series": {"total": 0, "merged": 0, "first_release": None},
         }
-    # One entry per commit (a commit linked as patch and sibling counts once)
+    # One entry per commit (Patch/Sibling/Cover take precedence over PullRequest/PRTrackerBot for the same SHA)
     seen: dict[str, dict[str, Any]] = {}
-    for c in commits:
+    for c in sorted(commits, key=lambda x: _RELATION_RANK.get(str(x.get("relation")), 9)):
         seen.setdefault(c["hash"], c)
     commits = sorted(seen.values(), key=lambda c: (c.get("patch_idx") or 0, c["hash"]))
     from webapp.backend.services.commit_facts import release_badges
@@ -155,5 +556,6 @@ def _from_trailers(mid: str, tid: int) -> list[dict[str, Any]]:
     out = []
     for h, m in hashes.items():
         out.append({"hash": h, "subject": (facts.get(h) or {}).get("subject", ""), "relation": "patch", "match_tier": 0,
-                    "patch_version": 0, "patch_idx": 0, "patch_total": 0, "message_id": m, "thread_id": tid})
+                    "match_tier_name": MATCH_TIER_NAMES[0], "patch_version": 0, "patch_idx": 0, "patch_total": 0,
+                    "message_id": m, "thread_id": tid})
     return out

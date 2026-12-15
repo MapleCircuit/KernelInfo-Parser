@@ -176,6 +176,10 @@ class MailingListService:
         self._search_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
         self._version_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
 
+    def is_enabled(self) -> bool:
+        """True when the mailing list subsystem is enabled in configuration."""
+        return bool(get_mailing_list_config().get("enabled", True))
+
     def _get_client(self) -> MailingListClient | None:
         """Lazily initialize client connection to in-process store or daemon."""
         with self._lock:
@@ -494,6 +498,10 @@ class MailingListService:
             if detail is None and m.get("num") is not None:
                 detail = by_key.get(str(m["num"]))
             if detail is not None:
+                if detail.get("is_pull") is not None:
+                    out_m["is_pull"] = bool(detail["is_pull"])
+                if detail.get("is_patch") is not None:
+                    out_m["is_patch"] = bool(detail["is_patch"]) and not bool(out_m.get("is_pull"))
                 if include_body:
                     raw_body = str(detail.get("body") or "")
                     body_txt, body_trunc, body_len = truncate_utf8(raw_body, cap)
@@ -501,9 +509,11 @@ class MailingListService:
                     if body_trunc:
                         out_m["body_truncated"] = True
                         out_m["body_bytes"] = body_len
-                    for extra_k in ("commentary", "diffstat", "trailers"):
+                    for extra_k in ("commentary", "diffstat", "trailers", "pull_request"):
                         if detail.get(extra_k):
                             out_m[extra_k] = detail[extra_k]
+                elif detail.get("pull_request"):
+                    out_m["pull_request"] = detail["pull_request"]
                 if include_diff:
                     diff_val, diff_trunc, diff_len = truncate_diff_value(detail.get("diff"), cap)
                     out_m["diff"] = diff_val
@@ -581,8 +591,61 @@ class MailingListService:
             tid = int(msg["tid"])
         return tid, clean_mid
 
-    def get_thread(self, tid: int, mid_hint: str = "") -> dict[str, Any]:
-        """Fetch all messages in a thread by thread ID or starting Message-ID."""
+    def resolve_tid(self, mid: str) -> int:
+        """Public helper resolving a Message-ID or article number to its thread ID."""
+        clean_mid = urllib.parse.unquote(str(mid or "")).strip("<> ")
+        if not clean_mid:
+            return 0
+        resolved, _ = self._resolve_tid(0, clean_mid)
+        return int(resolved or 0)
+
+    @staticmethod
+    def _filter_subthread_messages(
+        messages: list[dict[str, Any]],
+        *,
+        target_sid: int,
+        clean_mid: str,
+    ) -> list[dict[str, Any]]:
+        """Isolate a single `sid` subthread (and direct `Re:` replies to `clean_mid` when not a cover letter)."""
+        mid_low = clean_mid.lower()
+        target_msg = next(
+            (
+                m for m in messages
+                if mid_low and (
+                    str(m.get("message_id") or "").strip("<> ").lower() == mid_low
+                    or any(str(x).strip("<> ").lower() == mid_low for x in (m.get("mids") or ()))
+                    or str(m.get("num") or "") == clean_mid
+                )
+            ),
+            None,
+        )
+        is_cover = bool(target_msg and target_msg.get("is_cover"))
+        kept: list[dict[str, Any]] = []
+        for m in messages:
+            m_sid = int(m.get("sid") or 0)
+            if target_sid > 0 and m_sid == target_sid:
+                kept.append(m)
+                continue
+            if mid_low:
+                m_mid = str(m.get("message_id") or "").strip("<> ").lower()
+                if m_mid == mid_low or str(m.get("num") or "") == clean_mid:
+                    kept.append(m)
+                    continue
+                if not is_cover and _REPLY_PREFIX_RE.match(str(m.get("subject") or "")):
+                    refs = [str(r).strip("<> ").lower() for r in (m.get("references") or ())]
+                    if mid_low in refs:
+                        kept.append(m)
+        return kept
+
+    def get_thread(
+        self,
+        tid: int,
+        mid_hint: str = "",
+        *,
+        sid: int = 0,
+        subthread: bool = False,
+    ) -> dict[str, Any]:
+        """Fetch messages in a thread (or `sid` subthread) by thread ID or starting Message-ID."""
         clean_mid = urllib.parse.unquote(mid_hint).strip("<> ")
         tid, clean_mid = self._resolve_tid(tid, clean_mid)
 
@@ -644,7 +707,54 @@ class MailingListService:
                     "messages": [],
                 }
 
-        return {**cached_res, "total": len(cached_res.get("messages", []))}
+        full_msgs = list(cached_res.get("messages") or [])
+        full_total = int(cached_res.get("total") or len(full_msgs))
+
+        target_sid = int(sid or 0)
+        if not subthread and target_sid <= 0:
+            return {**cached_res, "total": len(full_msgs)}
+
+        if target_sid <= 0 and clean_mid:
+            mid_low = clean_mid.lower()
+            for m in full_msgs:
+                m_mid = str(m.get("message_id") or "").strip("<> ").lower()
+                if m_mid == mid_low or any(str(x).strip("<> ").lower() == mid_low for x in (m.get("mids") or ())) or str(m.get("num") or "") == clean_mid:
+                    target_sid = int(m.get("sid") or 0)
+                    break
+            if target_sid <= 0:
+                msg_detail = self.get_message(clean_mid)
+                if msg_detail.get("available") and msg_detail.get("sid"):
+                    target_sid = int(msg_detail["sid"])
+
+        scoped_msgs = self._filter_subthread_messages(full_msgs, target_sid=target_sid, clean_mid=clean_mid)
+
+        # If the thread was truncated or yielded no rows for target_sid, query the store directly by sid.
+        if target_sid > 0 and (cached_res.get("truncated") or not scoped_msgs):
+            client = self._get_client()
+            if client is not None:
+                try:
+                    sub_data = client.get_thread(tid, sid=target_sid)
+                    sub_list = list(sub_data.get("messages") or [])
+                    if sub_list:
+                        scoped_msgs = sub_list
+                except TypeError:
+                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Direct subthread fetch failed for tid=%d sid=%d: %s", tid, target_sid, exc)
+
+        participants = sorted({str(m["author"]) for m in scoped_msgs if m.get("author")})
+        sub_subject = scoped_msgs[0].get("subject", "") if scoped_msgs else cached_res.get("subject", "")
+        return {
+            **cached_res,
+            "subject": sub_subject,
+            "participants": participants,
+            "messages": scoped_msgs,
+            "total": len(scoped_msgs),
+            "thread_total": full_total,
+            "sid": target_sid,
+            "subthread": True,
+            "truncated": False,
+        }
 
     @staticmethod
     def _absorb_version_thread(

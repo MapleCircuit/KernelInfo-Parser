@@ -31,18 +31,18 @@ agents.
   - 7.2. SSH Tunnel Manager (`SSHTunnelManager`) [L1312-L1381]
   - 7.3. Interactive Terminal User Interface (TUI) Configuration Subsystem (`core/tui/`) [L1382-L1432]
   - 7.4. Cross-Chunk Deduplication & Multiprocessing Fork Safety [L1433-L1547]
-- 8. Mailing List Commit Resolver Subsystem (`parser/mailing_list/`) [L1548-L1825]
+- 8. Mailing List Commit Resolver Subsystem (`parser/mailing_list/`) [L1548-L1829]
   - 8.1. High-Level Architecture [L1550-L1593]
-  - 8.2. Relational Schema Mapping (Table 43: `m_commit_email`) [L1594-L1620]
-  - 8.3. Public-Inbox Storage & Micro-Daemon (`ml_store.py` & `ml_server.py`) [L1621-L1825]
-- 9. CVE List Ingestion (`parser/cve/`) [L1826-L1886]
-- 10. Release Statistics (`parser/git_ast/release_stats.py`, `parser/git_ast/release_metrics.py`) [L1887-L1963]
-- 11. Distributed Multi-Computer Parsing (`core/distributed.py`) [L1964-L2113]
-  - 11.1. Operational Modes, DB Queue & Singleton Security [L1972-L2003]
-  - 11.2. Concurrency Guarantees & ID Block Leasing [L2004-L2048]
-  - 11.3. Surgical Range-Isolated Crash Recovery [L2049-L2096]
-  - 11.4. Independent Steps as Auxiliary Tasks (`pipeline/step_tasks.py`) [L2097-L2113]
-- 12. Backfills of Derived Tables (`core/backfills.py`) [L2114-L2161]
+  - 8.2. Relational Schema Mapping (Table 43: `m_commit_email`) [L1594-L1624]
+  - 8.3. Public-Inbox Storage & Micro-Daemon (`ml_store.py` & `ml_server.py`) [L1625-L1829]
+- 9. CVE List Ingestion (`parser/cve/`) [L1830-L1890]
+- 10. Release Statistics (`parser/git_ast/release_stats.py`, `parser/git_ast/release_metrics.py`) [L1891-L1967]
+- 11. Distributed Multi-Computer Parsing (`core/distributed.py`) [L1968-L2117]
+  - 11.1. Operational Modes, DB Queue & Singleton Security [L1976-L2007]
+  - 11.2. Concurrency Guarantees & ID Block Leasing [L2008-L2052]
+  - 11.3. Surgical Range-Isolated Crash Recovery [L2053-L2100]
+  - 11.4. Independent Steps as Auxiliary Tasks (`pipeline/step_tasks.py`) [L2101-L2117]
+- 12. Backfills of Derived Tables (`core/backfills.py`) [L2118-L2165]
 <!-- toc:end -->
 
 ---
@@ -1601,13 +1601,17 @@ Merge commit PR links propagated across all child commits (m_parents[0]..m_hash)
   - `2`: `CoverLetter` — Series cover letter (`[PATCH 0/N]`).
   - `3`: `SiblingPatch` — Other patches in the same patch series thread.
   - `4`: `PullRequest` — Subsystem maintainer pull request thread (`[GIT PULL]`).
+  - `5`: `PRTrackerBot` — Automated `pr-tracker-bot@kernel.org` merge confirmation reply.
 - **Match Tiers (`MLMatchTier`)**:
   - `1`: `Trailer` — Authoritative `Link:` or `Message-Id:` commit trailer.
   - `2`: `PatchID` — Cryptographic `git patch-id --stable` hash match.
   - `3`: `BlobHash` — Post-image or pre-image blob SHA-1 match.
   - `4`: `BotReply` — Maintainer/bot reply referencing applied commit SHA.
   - `5`: `MetadataFallback` — Constrained author, timestamp, and subject fallback.
-  - `6`: `PullRequest` — Matched pull request announcement for merge commits and children.
+  - `6`: `PullRequest` — Branch/author pull request fallback for merge commits and children.
+  - `7`: `PRTrackerBot` — `pr-tracker-bot@kernel.org` reply referencing the merge commit SHA.
+  - `8`: `PRHeadCommit` — Exact PR `head_commit` SHA matching a merge commit's merged parent (`parent 2+`).
+  - `9`: `PRMergeTag` — Unambiguous `[GIT PULL]` tag matching a `Merge tag '<tag>'` commit subject.
 
 - **Secondary indexes**: `commit_email_mid_idx (message_id)` and `commit_email_tid_idx (thread_id)` (the
   primary key starts with `commit_id`, so mail → commit lookups would scan the table). They are declared on

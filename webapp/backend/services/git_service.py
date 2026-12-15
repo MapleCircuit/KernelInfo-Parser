@@ -25,7 +25,7 @@ from webapp.backend.database.helpers import (
 from webapp.backend.database.pool import get_reader
 from webapp.backend.security.git import is_safe_rev, safe_rev
 from webapp.backend.security.jail import is_safe_rel_path, resolve_and_verify_repo_path
-from webapp.backend.services.mailing_list_service import LORE_BASE_URL
+from webapp.backend.services.mailing_list_service import LORE_BASE_URL, truncate_utf8
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,8 @@ _LAST_WRITER_CACHE: dict[tuple[str, int], Any] = RepoScopedCache(maxsize=4096)
 _FINISHED_CACHE: dict[int, bool] = RepoScopedCache(maxsize=4096)
 # sha -> first-parent modified file count for non-merge commits (0 for merges)
 _GIT_FILES_COUNT_CACHE: dict[str, int] = RepoScopedCache(maxsize=8192)
+# merge sha -> resolved [GIT PULL] / pr-tracker-bot email links
+_MERGE_EMAIL_CACHE: dict[str, list[dict[str, Any]]] = RepoScopedCache(maxsize=512)
 
 
 def clear_cache() -> None:
@@ -44,6 +46,7 @@ def clear_cache() -> None:
     _LAST_WRITER_CACHE.clear()
     _FINISHED_CACHE.clear()
     _GIT_FILES_COUNT_CACHE.clear()
+    _MERGE_EMAIL_CACHE.clear()
     _cached_git_file_history.cache_clear()
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -56,6 +59,53 @@ MAX_COMMIT_DIFF_LINES = DEFAULT_COMMIT_DIFF_MAX_LINES
 MAX_DIFF_LINE_CHARS = 400
 # Cap on a commit file list resolved live from Git (a merge of a long branch touches thousands)
 MAX_COMMIT_FILE_ROWS = 5000
+COMMIT_BODY_MAX_BYTES = 2048
+_TRAILER_LINE_RE = re.compile(
+    r"^(?:Signed-off-by|Reviewed-by|Acked-by|Tested-by|Reported-by|Suggested-by|"
+    r"Co-developed-by|Cc|Fixes|Link|Message-Id|Closes|Lore|Change-Id):",
+    re.IGNORECASE,
+)
+
+
+def format_commit_body(
+    raw_body: str,
+    subject: str = "",
+    max_bytes: int = COMMIT_BODY_MAX_BYTES,
+) -> tuple[str, bool, int]:
+    """Normalize and UTF-8-bound a commit body (stripping redundant leading subject line when present)."""
+    text = (raw_body or "").replace("\r\n", "\n")
+    subj = (subject or "").strip()
+    if subj:
+        lines = text.lstrip("\n").splitlines()
+        if lines and lines[0].strip() == subj:
+            text = "\n".join(lines[1:])
+    text = text.strip()
+    if not text:
+        return "", False, 0
+    return truncate_utf8(text, max_bytes)
+
+
+def _compact_commit_summary(raw_body: str, subject: str = "", max_bytes: int = 280) -> str:
+    """First non-trailer prose paragraph of a commit message, bounded for merged_commits listings."""
+    body_txt, _, _ = format_commit_body(raw_body, subject=subject, max_bytes=4096)
+    if not body_txt:
+        return ""
+    para: list[str] = []
+    for line in body_txt.splitlines():
+        s = line.strip()
+        if not s:
+            if para:
+                break
+            continue
+        if s == "---" or _TRAILER_LINE_RE.match(s):
+            if para:
+                break
+            continue
+        para.append(s)
+    if not para:
+        return ""
+    summary, trunc, _ = truncate_utf8(" ".join(para), max_bytes)
+    return summary + ("…" if trunc else "")
 
 
 def _strip_diff_prefix(path: str, prefix: str) -> str:
@@ -204,13 +254,14 @@ def _cached_git_file_history(
     return last_changed, commits
 
 
-def _commit_entry(r: dict[str, Any]) -> dict[str, Any]:
+def _commit_entry(r: dict[str, Any], *, include_body: bool = False) -> dict[str, Any]:
     """Response entry of a commit row (`list_network_commits` reads)."""
-    return {
+    subj = safe_decode(r["subject"])
+    entry: dict[str, Any] = {
         "commit_id": r["commit_id"],
         "commit_hash": format_commit_hash(r["commit_hash"]),
         "author_date": r["author_date"],
-        "subject": safe_decode(r["subject"]),
+        "subject": subj,
         "author": {
             "person_id": r["author_id"],
             "name": safe_decode(r["author_name"]),
@@ -221,6 +272,14 @@ def _commit_entry(r: dict[str, Any]) -> dict[str, Any]:
         "files_count": int(r.get("files_count", 0)),
         **{k: r[k] for k in ("backport_count", "backport_hashes") if k in r},
     }
+    if include_body:
+        raw_msg = safe_decode(r.get("message") or "")
+        body_txt, body_trunc, body_len = format_commit_body(raw_msg, subject=subj)
+        entry["body"] = body_txt
+        if body_trunc:
+            entry["body_truncated"] = True
+            entry["body_bytes"] = body_len
+    return entry
 
 
 def _is_finished_version(reader: Any, commit_id: int) -> bool:
@@ -296,6 +355,17 @@ _EMAIL_TIER_NAMES = {
     4: "Maintainer / Bot Reference",
     5: "Metadata Match",
     6: "Pull Request Match",
+    7: "PR Tracker Bot Match",
+    8: "PR Head SHA Match",
+    9: "PR Merge Tag Match",
+}
+
+_RELATION_TYPE_NAMES = {
+    1: "patch",
+    2: "cover",
+    3: "sibling",
+    4: "pull",
+    5: "pr_tracker_bot",
 }
 
 
@@ -310,12 +380,14 @@ def commit_linked_emails(reader: Any, cid: int) -> list[dict[str, Any]]:
             order_by=["relation_type", "patch_idx"],
             as_dict=True,
         ):
-            tier = erow["match_tier"]
+            tier = int(erow["match_tier"])
+            rt = int(erow["relation_type"])
             mid = safe_decode(erow["message_id"]).strip("<> ")
             linked_emails.append({
                 "message_id": mid,
                 "thread_id": erow["thread_id"],
-                "relation_type": erow["relation_type"],
+                "relation_type": rt,
+                "relation": _RELATION_TYPE_NAMES.get(rt, "patch"),
                 "match_tier": tier,
                 "match_tier_name": _EMAIL_TIER_NAMES.get(tier, "Matched"),
                 "patch_version": erow["patch_version"],
@@ -638,6 +710,7 @@ class GitService:
         *,
         offset: int | None = None,
         collapse_backports: bool = False,
+        include_body: bool = False,
     ) -> dict[str, Any]:
         """Search the indexed commits of the request's repository (its Git network), newest first.
 
@@ -673,9 +746,12 @@ class GitService:
 
             # Case 1: Query is a commit hash or prefix (4-40 hex characters) -> indexed binary lookup
             if q_clean and _HEX_REF.fullmatch(q_clean.lower()):
+                list_kw: dict[str, Any] = {"hash_prefix": q_clean.lower(), "limit": limit, "offset": off}
+                if include_body:
+                    list_kw["include_body"] = True
                 commits = [
-                    _commit_entry(r)
-                    for r in reader.list_network_commits(network_id, hash_prefix=q_clean.lower(), limit=limit, offset=off)
+                    _commit_entry(r, include_body=include_body)
+                    for r in reader.list_network_commits(network_id, **list_kw)
                 ]
 
                 # If query is specified and we haven't reached the limit, search Git CLI for unparsed commits
@@ -686,12 +762,14 @@ class GitService:
                         if rc == 0 and out.strip():
                             full_sha = out.strip()
                             if full_sha not in known_hashes:
-                                g_out, _, g_rc = self.run_git(["log", "-1", "--format=%H%x00%an%x00%ae%x00%at%x00%s", full_sha], timeout=5)
+                                fmt = "%H%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%b" if include_body else "%H%x00%an%x00%ae%x00%at%x00%s"
+                                sep = "\x1f" if include_body else "\x00"
+                                g_out, _, g_rc = self.run_git(["log", "-1", f"--format={fmt}", full_sha], timeout=5)
                                 if g_rc == 0 and g_out.strip():
-                                    parts = g_out.strip().split("\x00")
+                                    parts = g_out.strip().split(sep)
                                     if len(parts) >= 5:
                                         adate = int(parts[3]) if parts[3].isdigit() else 0
-                                        commits.append({
+                                        c_item: dict[str, Any] = {
                                             "commit_id": parts[0],
                                             "commit_hash": parts[0],
                                             "author_date": adate,
@@ -700,23 +778,34 @@ class GitService:
                                             "author_name": parts[1],
                                             "author_email": parts[2],
                                             "files_count": 0,
-                                        })
+                                        }
+                                        if include_body:
+                                            b_txt, b_trunc, b_len = format_commit_body(parts[5] if len(parts) > 5 else "", subject=parts[4])
+                                            c_item["body"] = b_txt
+                                            if b_trunc:
+                                                c_item["body_truncated"] = True
+                                                c_item["body_bytes"] = b_len
+                                        commits.append(c_item)
                     except Exception as exc:  # noqa: BLE001 - best-effort git fallback
                         logger.debug("Git search fallback for hash %s failed: %s", q_clean, exc)
 
             elif q_clean:
                 # Case 2: Text search by commit subject or author name
+                list_kw = {"text": q_clean, "limit": limit, "offset": off, "collapse_backports": collapse_backports}
+                if include_body:
+                    list_kw["include_body"] = True
                 commits = [
-                    _commit_entry(r)
-                    for r in reader.list_network_commits(
-                        network_id, text=q_clean, limit=limit, offset=off, collapse_backports=collapse_backports
-                    )
+                    _commit_entry(r, include_body=include_body)
+                    for r in reader.list_network_commits(network_id, **list_kw)
                 ]
             else:
                 # Case 3: Empty query -> latest indexed commits (primary key walk, excluding future commits)
+                list_kw = {"authored_before": now_ts + 1, "limit": limit, "offset": off}
+                if include_body:
+                    list_kw["include_body"] = True
                 commits = [
-                    _commit_entry(r)
-                    for r in reader.list_network_commits(network_id, authored_before=now_ts + 1, limit=limit, offset=off)
+                    _commit_entry(r, include_body=include_body)
+                    for r in reader.list_network_commits(network_id, **list_kw)
                 ]
 
         self.fill_missing_files_counts(commits)
@@ -1032,6 +1121,205 @@ class GitService:
             detail["files"] = files
             detail["files_source"] = "git"
 
+    def resolve_merge_commit_emails(self, commit_hash: str) -> list[dict[str, Any]]:
+        """Read-only deterministic lookup linking a merge commit SHA to `[GIT PULL]` / `pr-tracker-bot` emails."""
+        sha = (commit_hash or "").strip().lower()
+        if not _FULL_SHA_RE.fullmatch(sha):
+            return []
+        cached = _MERGE_EMAIL_CACHE.get(sha)
+        if cached is not None:
+            return [dict(item) for item in cached]
+
+        parents: list[str] = []
+        subject = ""
+        try:
+            with get_reader() as reader:
+                net_id = get_active_network_id(reader)
+                if net_id is not None:
+                    row = reader.select_one(
+                        "m_commit",
+                        ["commit_id", "subject"],
+                        {"network_id": net_id, "commit_hash": bytes.fromhex(sha)},
+                        as_dict=True,
+                    )
+                    if row:
+                        subject = safe_decode(row.get("subject"))
+                        prows = reader.select_rows(
+                            ("m_commit_parent", "mp"),
+                            ["p.commit_hash"],
+                            {"mp.commit_id": int(row["commit_id"])},
+                            joins=[Join(("m_commit", "p"), {"p.commit_id": "mp.parent_commit_id"})],
+                            order_by=["mp.parent_idx"],
+                            as_dict=True,
+                        )
+                        parents = [format_commit_hash(pr["commit_hash"]) for pr in prows if pr.get("commit_hash")]
+        except Exception:  # noqa: BLE001
+            pass
+
+        if len(parents) < 2 or not subject:
+            try:
+                out, _, rc = self.run_git(["log", "-1", "--format=%P%x00%s", sha], timeout=5)
+                if rc == 0 and out.strip():
+                    p_str, _, subj_git = out.strip().partition("\x00")
+                    if len(parents) < 2:
+                        parents = [p.strip().lower() for p in p_str.split() if p.strip()]
+                    if not subject:
+                        subject = subj_git
+            except Exception:  # noqa: BLE001
+                pass
+
+        if len(parents) < 2:
+            _MERGE_EMAIL_CACHE[sha] = []
+            return []
+
+        try:
+            from parser.mailing_list.ml_patch_parser import (
+                classify_mail_subject,
+                extract_pr_tracker_bot_merge,
+                extract_pull_request_metadata,
+            )
+            from webapp.backend.services.mailing_list_service import mailing_list_service
+            if not mailing_list_service.is_enabled():
+                return []
+        except Exception:  # noqa: BLE001
+            return []
+
+        def _entry(msg: dict[str, Any], *, relation_type: int, tier: int) -> dict[str, Any]:
+            mid = str(msg.get("message_id") or "").strip("<> ")
+            return {
+                "message_id": mid,
+                "thread_id": int(msg.get("tid") or 0),
+                "relation_type": relation_type,
+                "relation": _RELATION_TYPE_NAMES.get(relation_type, "pull"),
+                "match_tier": tier,
+                "match_tier_name": _EMAIL_TIER_NAMES.get(tier, "Pull Request Match"),
+                "patch_version": 1,
+                "patch_idx": 0,
+                "patch_total": 0,
+                "lore_url": f"{LORE_BASE_URL}{mid}/",
+            }
+
+        def _is_pr_root_msg(m: dict[str, Any] | None) -> bool:
+            if not m or not m.get("available"):
+                return False
+            subj = str(m.get("subject") or "")
+            if re.match(r"^\s*(?:re|aw|fwd?)\s*:", subj, re.IGNORECASE):
+                return False
+            return bool(m.get("is_pull") or classify_mail_subject(subj)["is_pull"])
+
+        found: list[dict[str, Any]] = []
+        archive_ok = True
+
+        # Tier 1: pr-tracker-bot reply referencing this merge SHA
+        try:
+            s_res = mailing_list_service.search(query=f'f:"pr-tracker-bot@kernel.org" "{sha}"', limit=5)
+            if s_res.get("available") is False:
+                archive_ok = False
+            for hit in (s_res.get("results") or []) if s_res.get("available") else []:
+                b_mid = str(hit.get("message_id") or "").strip("<> ")
+                if not b_mid:
+                    continue
+                b_detail = mailing_list_service.get_message(b_mid)
+                if not b_detail.get("available"):
+                    continue
+                parsed_bot = extract_pr_tracker_bot_merge(
+                    str(b_detail.get("body") or b_detail.get("raw") or ""),
+                    str(b_detail.get("author") or ""),
+                )
+                if not parsed_bot:
+                    continue
+                m_sha = parsed_bot["merge_commit"].lower()
+                if not (m_sha == sha or sha.startswith(m_sha) or m_sha.startswith(sha)):
+                    continue
+                pr_detail: dict[str, Any] | None = None
+                headers = b_detail.get("headers") or {}
+                cand_mids: list[str] = []
+                irt = str(headers.get("in-reply-to") or "").strip("<> \t\r\n")
+                if irt:
+                    cand_mids.append(irt)
+                for rm in reversed(b_detail.get("references") or []):
+                    cm = str(rm or "").strip("<> \t\r\n")
+                    if cm and cm not in cand_mids:
+                        cand_mids.append(cm)
+                for cm in cand_mids:
+                    cand = mailing_list_service.get_message(cm)
+                    if _is_pr_root_msg(cand):
+                        pr_detail = cand
+                        break
+                if pr_detail is None and b_detail.get("tid"):
+                    th = mailing_list_service.get_thread(int(b_detail["tid"]), mid_hint=b_mid, subthread=True)
+                    for tm in (th.get("messages") or []):
+                        if tm.get("is_pull") and not re.match(r"^\s*(?:re|aw|fwd?)\s*:", str(tm.get("subject") or ""), re.IGNORECASE):
+                            cand = mailing_list_service.get_message(str(tm.get("message_id") or ""))
+                            if _is_pr_root_msg(cand):
+                                pr_detail = cand
+                                break
+                if pr_detail:
+                    found.append(_entry(pr_detail, relation_type=4, tier=7))
+                found.append(_entry(b_detail, relation_type=5, tier=7))
+                break
+        except Exception as exc:  # noqa: BLE001
+            archive_ok = False
+            logger.debug("Merge PR tracker bot lookup failed for %s: %s", sha[:12], exc)
+
+        # Tier 2: Exact PR head_commit SHA matching parent 2+
+        if not found and archive_ok:
+            try:
+                for p2 in parents[1:]:
+                    s_res = mailing_list_service.search(query=f's:PULL "{p2}"', limit=10)
+                    if s_res.get("available") is False:
+                        archive_ok = False
+                        break
+                    for hit in (s_res.get("results") or []):
+                        h_mid = str(hit.get("message_id") or "").strip("<> ")
+                        if not h_mid:
+                            continue
+                        detail = mailing_list_service.get_message(h_mid)
+                        if not _is_pr_root_msg(detail):
+                            continue
+                        pr_meta = detail.get("pull_request") or extract_pull_request_metadata(str(detail.get("body") or ""))
+                        head = ((pr_meta or {}).get("head_commit") or "").lower()
+                        if head and (head == p2 or p2.startswith(head) or head.startswith(p2)):
+                            found.append(_entry(detail, relation_type=4, tier=8))
+                            break
+                    if found:
+                        break
+            except Exception as exc:  # noqa: BLE001
+                archive_ok = False
+                logger.debug("Merge PR head SHA lookup failed for %s: %s", sha[:12], exc)
+
+        # Tier 3: Unambiguous merge tag fallback (`Merge tag '<tag>' ...`)
+        if not found and archive_ok:
+            m_tag = re.search(r"Merge\s+tag\s+'([^']+)'", subject or "", re.IGNORECASE)
+            if m_tag:
+                tag = m_tag.group(1).strip()
+                try:
+                    s_res = mailing_list_service.search(query=f's:PULL "{tag}"', limit=15)
+                    if s_res.get("available") is False:
+                        archive_ok = False
+                    else:
+                        tag_matches: dict[str, dict[str, Any]] = {}
+                        for hit in (s_res.get("results") or []):
+                            h_mid = str(hit.get("message_id") or "").strip("<> ")
+                            if not h_mid or h_mid.lower() in tag_matches:
+                                continue
+                            detail = mailing_list_service.get_message(h_mid)
+                            if not _is_pr_root_msg(detail):
+                                continue
+                            pr_meta = detail.get("pull_request") or extract_pull_request_metadata(str(detail.get("body") or ""))
+                            pr_tag = ((pr_meta or {}).get("tag") or "").strip()
+                            if pr_tag and pr_tag.lower() == tag.lower():
+                                tag_matches[h_mid.lower()] = detail
+                        if len(tag_matches) == 1:
+                            found.append(_entry(next(iter(tag_matches.values())), relation_type=4, tier=9))
+                except Exception as exc:  # noqa: BLE001
+                    archive_ok = False
+                    logger.debug("Merge PR tag lookup failed for %s: %s", sha[:12], exc)
+
+        if found or archive_ok:
+            _MERGE_EMAIL_CACHE[sha] = [dict(item) for item in found]
+        return found
+
     def resolve_commit_mail(self, commit_id_or_hash: str) -> dict[str, Any]:
         """On-demand resolution of a commit against the mailing list archive."""
         detail = self.get_commit_detail(commit_id_or_hash)
@@ -1112,6 +1400,8 @@ class GitService:
             commit_message=detail.get("message", ""),
             patch_id=patch_id,
             blob_hashes=blob_hashes[:10],
+            parents=list(detail.get("parents") or []),
+            is_merge=bool(detail.get("is_merge")),
         )
 
         try:
@@ -1150,21 +1440,145 @@ class GitService:
                 })
             if ctx.pull_request and ctx.pull_request.mids:
                 pr_mid = ctx.pull_request.mids[0].strip("<> ")
+                pr_tier = int(ctx.matched_tier or MLMatchTier.PullRequest)
                 linked.append({
                     "message_id": pr_mid,
                     "thread_id": ctx.pull_request.tid,
                     "relation_type": int(MLRelationType.PullRequest),
-                    "match_tier": int(MLMatchTier.PullRequest),
-                    "match_tier_name": "Pull Request",
+                    "relation": _RELATION_TYPE_NAMES[int(MLRelationType.PullRequest)],
+                    "match_tier": pr_tier,
+                    "match_tier_name": _EMAIL_TIER_NAMES.get(pr_tier, "Pull Request Match"),
                     "patch_version": 1,
                     "patch_idx": 0,
                     "patch_total": 0,
                     "lore_url": f"{LORE_BASE_URL}{pr_mid}/",
                 })
+            if getattr(ctx, "bot_reply", None) and ctx.bot_reply.mids:
+                bot_mid = ctx.bot_reply.mids[0].strip("<> ")
+                linked.append({
+                    "message_id": bot_mid,
+                    "thread_id": ctx.bot_reply.tid,
+                    "relation_type": int(MLRelationType.PRTrackerBot),
+                    "relation": _RELATION_TYPE_NAMES[int(MLRelationType.PRTrackerBot)],
+                    "match_tier": int(MLMatchTier.PRTrackerBot),
+                    "match_tier_name": _EMAIL_TIER_NAMES[int(MLMatchTier.PRTrackerBot)],
+                    "patch_version": 1,
+                    "patch_idx": 0,
+                    "patch_total": 0,
+                    "lore_url": f"{LORE_BASE_URL}{bot_mid}/",
+                })
             return {"resolved": bool(linked), "linked_emails": linked, "cached": False}
         except Exception as exc:  # noqa: BLE001 - live resolve returns error dict
             logger.warning("Live resolve error for commit %s: %s", c_hash, exc)
             return {"resolved": False, "linked_emails": [], "error": str(exc)}
+
+    def get_merged_commits(
+        self,
+        commit: str,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Return commits introduced by a merge commit (`^parent1 parent2...`), or an empty list for non-merges."""
+        ref = (commit or "").strip()
+        if not is_safe_rev(ref) and not _HEX_REF.fullmatch(ref.lower()):
+            raise HTTPException(status_code=400, detail="Invalid commit reference.")
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, int(offset))
+
+        sha = ref.lower() if _FULL_SHA_RE.fullmatch(ref.lower()) else ""
+        parents: list[str] = []
+        if sha:
+            try:
+                with get_reader() as reader:
+                    net_id = get_active_network_id(reader)
+                    if net_id is not None:
+                        cid = reader.select_value(
+                            "m_commit",
+                            "commit_id",
+                            {"network_id": net_id, "commit_hash": bytes.fromhex(sha)},
+                        )
+                        if cid:
+                            prows = reader.select_rows(
+                                ("m_commit_parent", "mp"),
+                                ["p.commit_hash"],
+                                {"mp.commit_id": int(cid)},
+                                joins=[Join(("m_commit", "p"), {"p.commit_id": "mp.parent_commit_id"})],
+                                order_by=["mp.parent_idx"],
+                                as_dict=True,
+                            )
+                            parents = [format_commit_hash(pr["commit_hash"]) for pr in prows if pr.get("commit_hash")]
+            except Exception:  # noqa: BLE001
+                pass
+
+        if not sha or len(parents) < 2:
+            out, _, rc = self.run_git(["rev-list", "--parents", "-n1", ref], timeout=10)
+            if rc != 0 or not out.strip():
+                raise HTTPException(status_code=404, detail=f"Commit '{commit}' not found.")
+            toks = [t.strip().lower() for t in out.split() if t.strip()]
+            sha = toks[0]
+            parents = toks[1:]
+
+        if len(parents) < 2:
+            return {
+                "commit_hash": sha,
+                "is_merge": False,
+                "total": 0,
+                "limit": limit,
+                "offset": offset,
+                "truncated": False,
+                "commits": [],
+            }
+
+        range_args = [*parents[1:], f"^{parents[0]}"]
+        out, err, rc = self.run_git(
+            [
+                "log",
+                "--no-color",
+                "--format=%x1e%H%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%P%x1f%b",
+                f"--skip={offset}",
+                f"-n{limit + 1}",
+                *range_args,
+            ],
+            timeout=15,
+        )
+        if rc != 0:
+            raise HTTPException(status_code=400, detail=(err.strip().splitlines() or ["git log failed"])[-1][:300])
+
+        items: list[dict[str, Any]] = []
+        for rec in out.split("\x1e"):
+            parts = rec.strip("\n").split("\x1f")
+            if len(parts) < 6 or not _FULL_SHA_RE.fullmatch(parts[0]):
+                continue
+            raw_b = parts[6] if len(parts) > 6 else ""
+            items.append({
+                "commit_hash": parts[0],
+                "subject": parts[4],
+                "author_name": parts[1],
+                "author_email": parts[2],
+                "author_date": int(parts[3]) if parts[3].isdigit() else 0,
+                "is_merge": len(parts[5].split()) > 1,
+                "summary": _compact_commit_summary(raw_b, subject=parts[4]),
+            })
+
+        truncated = len(items) > limit
+        items = items[:limit]
+        total = offset + len(items) + (1 if truncated else 0)
+        c_out, _, c_rc = self.run_git(["rev-list", "--count", *range_args], timeout=10)
+        if c_rc == 0 and c_out.strip().isdigit():
+            total = int(c_out.strip())
+
+        return {
+            "commit_hash": sha,
+            "is_merge": True,
+            "base_parent": parents[0],
+            "merged_parents": parents[1:],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "truncated": truncated,
+            "commits": items,
+        }
 
     def get_commit_diff(self, commit: str, context: int = 3, path: str | None = None) -> dict[str, Any]:
         """Structured unified diff of one commit against its first parent (root commits diff against the empty tree).

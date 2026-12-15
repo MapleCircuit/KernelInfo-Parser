@@ -8,6 +8,13 @@ import subprocess
 import time
 from typing import Any
 
+from parser.mailing_list.ml_patch_parser import (
+    COVER_LETTER_RE as _PARSER_COVER_LETTER_RE,
+    GIT_PULL_SUBJECT_RE as _PARSER_GIT_PULL_SUBJECT_RE,
+    PATCH_SUBJECT_RE as _PARSER_PATCH_SUBJECT_RE,
+    extract_pr_tracker_bot_merge,
+    extract_pull_request_metadata,
+)
 from parser.mailing_list.ml_store import HAS_XAPIAN, PublicInboxLocalStore, xapian
 from parser.mailing_list.ml_types import (
     CommitFeatures,
@@ -43,12 +50,17 @@ class KernelCommitEmailResolver:
         r"^Message-I[dD]:\s*<?([^>\s]+)>?",
         re.IGNORECASE | re.MULTILINE,
     )
-    COVER_LETTER_RE = re.compile(r"\[[^\]]*\b0+/\d+[^\]]*\]")
+    COVER_LETTER_RE = _PARSER_COVER_LETTER_RE
     PATCH_NUM_RE = re.compile(r"\[[^\]]*\b(\d+)/(\d+)[^\]]*\]")
-    PATCH_VERSION_RE = re.compile(r"\[[^\]]*\bv(\d+)\b[^\]]*\]", re.IGNORECASE)
-    GIT_PULL_SUBJECT_RE = re.compile(r"\[(?:GIT\s+)?PULL(?:\]|\s+)", re.IGNORECASE)
+    PATCH_VERSION_RE = re.compile(r"(?<![A-Za-z0-9_])v(\d+)(?![A-Za-z0-9_.-])", re.IGNORECASE)
+    _BRACKET_BLOCK_RE = re.compile(r"\[([^\]]+)\]")
+    _RELEASE_TAG_IN_BRACKET_RE = re.compile(
+        r"\b(?:(?:for|in|on|since|until|linux|kernel)\s+v?\d+(?:\.\d+)*(?:-rc\d+)?|v\d+(?:\.\d+)+(?:-rc\d+)?|v\d+-rc\d+)\b",
+        re.IGNORECASE,
+    )
+    GIT_PULL_SUBJECT_RE = _PARSER_GIT_PULL_SUBJECT_RE
     REPLY_SUBJECT_RE = re.compile(r"^\s*(?:re|aw|fwd?)\s*:", re.IGNORECASE)
-    PATCH_SUBJECT_RE = re.compile(r"\[[^\]]*\bpatch\b", re.IGNORECASE)
+    PATCH_SUBJECT_RE = _PARSER_PATCH_SUBJECT_RE
 
     PULL_FROM_RE = re.compile(
         r"Pull\s+(?:.*?\s+)?from\s+([^:\n<]+?)\s*(?:<([^>\n\r]+)>)?\s*:",
@@ -66,12 +78,17 @@ class KernelCommitEmailResolver:
     @staticmethod
     def extract_patch_metadata(subject: str) -> tuple[int, int, int]:
         """Extract (version, index, total) from patch subject line."""
-        # Version: default 1 unless v2, v3, etc. explicitly present
-        v_match = KernelCommitEmailResolver.PATCH_VERSION_RE.search(subject)
-        version = int(v_match.group(1)) if v_match else 1
+        # Version: default 1 unless reroll tag v2, v3, etc. explicitly present (ignoring release tags like "for v7.4")
+        version = 1
+        for bracket_text in KernelCommitEmailResolver._BRACKET_BLOCK_RE.findall(subject or ""):
+            cleaned = KernelCommitEmailResolver._RELEASE_TAG_IN_BRACKET_RE.sub(" ", bracket_text)
+            v_match = KernelCommitEmailResolver.PATCH_VERSION_RE.search(cleaned)
+            if v_match:
+                version = int(v_match.group(1))
+                break
 
         # Index / Total: e.g. [PATCH 2/5] -> (2, 5). Single patch -> (1, 1). Cover letter [0/5] -> (0, 5).
-        n_match = KernelCommitEmailResolver.PATCH_NUM_RE.search(subject)
+        n_match = KernelCommitEmailResolver.PATCH_NUM_RE.search(subject or "")
         if n_match:
             idx = int(n_match.group(1))
             total = int(n_match.group(2))
@@ -144,18 +161,108 @@ class KernelCommitEmailResolver:
             return max(valid, key=lambda c: c.ds)
         return max(candidates, key=lambda c: c.ds)
 
-    def resolve_pull_request(self, feat: CommitFeatures) -> SmsgRecord | None:
-        """Locate [GIT PULL] announcement email for a merge commit."""
-        # Check explicit Link: trailers first
+    @staticmethod
+    def _clean_mid_ref(mid: str) -> str:
+        return str(mid or "").strip("<> \t\r\n")
+
+    def _is_pull_root(self, rec: SmsgRecord | None) -> bool:
+        return bool(
+            rec is not None
+            and self.GIT_PULL_SUBJECT_RE.search(rec.subject)
+            and not self.REPLY_SUBJECT_RE.match(rec.subject)
+        )
+
+    def _detail_of(self, rec: SmsgRecord) -> dict[str, Any]:
+        if hasattr(self.store, "get_email_detail"):
+            try:
+                d = self.store.get_email_detail(rec.num)
+                if isinstance(d, dict):
+                    return d
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("get_email_detail(%s) failed: %s", rec.num, exc)
+        return {}
+
+    def _resolve_pr_root_from_reply(
+        self, bot_rec: SmsgRecord, headers: dict[str, Any]
+    ) -> SmsgRecord | None:
+        in_reply_to = self._clean_mid_ref(headers.get("in-reply-to", ""))
+        if in_reply_to:
+            cand = self.store.get_by_mid(in_reply_to)
+            if self._is_pull_root(cand):
+                return cand
+        for ref_mid in reversed(bot_rec.references or []):
+            cand = self.store.get_by_mid(self._clean_mid_ref(ref_mid))
+            if self._is_pull_root(cand):
+                return cand
+        if bot_rec.tid > 0 and bot_rec.sid > 0 and hasattr(self.store, "get_thread_by_tid"):
+            try:
+                sub_msgs = self.store.get_thread_by_tid(bot_rec.tid, sid=bot_rec.sid)
+            except TypeError:
+                sub_msgs = self.store.get_thread_by_tid(bot_rec.tid)
+            for msg in sub_msgs:
+                if msg.num != bot_rec.num and self._is_pull_root(msg) and int(msg.sid or 0) == int(bot_rec.sid or 0):
+                    return msg
+        return None
+
+    def resolve_pull_request_detailed(
+        self, feat: CommitFeatures
+    ) -> tuple[SmsgRecord | None, int, SmsgRecord | None]:
+        """Locate `[GIT PULL]` (and optional `pr-tracker-bot` reply) for a merge commit."""
+        # 0. Explicit Link: / Message-Id: trailers
         for mid in feat.trailer_mids:
             rec = self.store.get_by_mid(mid)
             if rec and self.GIT_PULL_SUBJECT_RE.search(rec.subject):
-                return rec
+                return rec, int(MLMatchTier.Trailer), None
 
-        # Probabilistic / text search if Xapian is available
+        # 1. pr-tracker-bot@kernel.org confirmation reply referencing this merge commit SHA
+        sha_low = (feat.sha or "").strip().lower()
+        if sha_low and hasattr(self.store, "find_pr_tracker_bot_for_commit"):
+            for bot_rec in self.store.find_pr_tracker_bot_for_commit(sha_low, limit=5):
+                detail = self._detail_of(bot_rec)
+                bot_body = str(detail.get("body") or detail.get("raw") or "")
+                parsed_bot = extract_pr_tracker_bot_merge(bot_body, bot_rec.author)
+                if not parsed_bot:
+                    continue
+                m_sha = parsed_bot["merge_commit"].lower()
+                if m_sha == sha_low or sha_low.startswith(m_sha) or m_sha.startswith(sha_low):
+                    pr_root = self._resolve_pr_root_from_reply(bot_rec, detail.get("headers") or {})
+                    return pr_root, int(MLMatchTier.PRTrackerBot), bot_rec
+
+        # 2. Exact PR head_commit SHA matched against merge parent 2+
+        merged_parents = [p.strip().lower() for p in (feat.parents[1:] if len(feat.parents) >= 2 else []) if p and p.strip()]
+        if merged_parents and hasattr(self.store, "find_pull_requests_by_token"):
+            for p2 in merged_parents:
+                cands = [c for c in self.store.find_pull_requests_by_token(p2, limit=10) if self._is_pull_root(c)]
+                verified: list[SmsgRecord] = []
+                for c in cands:
+                    detail = self._detail_of(c)
+                    pr_meta = detail.get("pull_request") or extract_pull_request_metadata(str(detail.get("body") or ""))
+                    head = (pr_meta or {}).get("head_commit", "").lower()
+                    if head and (head == p2 or p2.startswith(head) or head.startswith(p2)):
+                        verified.append(c)
+                if verified:
+                    best = self._pick_best_candidate(verified, feat.commit_ts) or verified[0]
+                    return best, int(MLMatchTier.PRHeadCommit), None
+
+        # 3. Unambiguous merge-tag fallback (`Merge tag '<tag>' ...`)
+        tag = (feat.merge_tag or "").strip()
+        if tag and hasattr(self.store, "find_pull_requests_by_token"):
+            cands = [c for c in self.store.find_pull_requests_by_token(tag, limit=15) if self._is_pull_root(c)]
+            if feat.commit_ts > 0:
+                cands = [c for c in cands if (feat.commit_ts - 180 * 86400) <= c.ds <= (feat.commit_ts + 2 * 86400)]
+            matched_by_mid: dict[str, SmsgRecord] = {}
+            for c in cands:
+                detail = self._detail_of(c)
+                pr_meta = detail.get("pull_request") or extract_pull_request_metadata(str(detail.get("body") or ""))
+                pr_tag = ((pr_meta or {}).get("tag") or "").strip()
+                if pr_tag and pr_tag.lower() == tag.lower():
+                    key = (c.mids[0] if c.mids else str(c.num)).lower()
+                    matched_by_mid.setdefault(key, c)
+            if len(matched_by_mid) == 1:
+                return next(iter(matched_by_mid.values())), int(MLMatchTier.PRMergeTag), None
+
+        # 4. Legacy probabilistic branch + author fallback
         if HAS_XAPIAN and self.store.xap_db is not None and self.store.qp is not None and xapian is not None:
-            # Quotes in a branch or author name would break out of the phrase and
-            # change the query's shape, so they are stripped rather than interpolated.
             branch = (feat.merge_branch or "").replace('"', " ").strip()
             author = (feat.pull_from_name or "").replace('"', " ").strip()
             terms: list[str] = ["s:PULL"]
@@ -167,23 +274,22 @@ class KernelCommitEmailResolver:
             q_str = " AND ".join(terms)
             try:
                 flags = xapian.QueryParser.FLAG_BOOLEAN | xapian.QueryParser.FLAG_PHRASE
-                query = self.store.parse_query(q_str, flags)
+                parse_fn = getattr(self.store, "parse_query_safe", self.store.parse_query)
+                query = parse_fn(q_str, flags)
                 cands = self.store.execute_xapian(query, limit=10)
-                best = self._pick_best_candidate(cands, feat.commit_ts)
+                roots = [c for c in cands if self._is_pull_root(c)]
+                best = self._pick_best_candidate(roots or cands, feat.commit_ts)
                 if best:
-                    return best
+                    return best, int(MLMatchTier.PullRequest), None
             except Exception as exc:
                 logger.debug("Pull request Xapian search error: %s", exc)
 
-        # Check store search_pull_request if available
         if hasattr(self.store, "search_pull_request") and feat.merge_branch:
             cands = self.store.search_pull_request(feat.merge_branch)
             best = self._pick_best_candidate(cands, feat.commit_ts)
             if best:
-                return best
+                return best, int(MLMatchTier.PullRequest), None
 
-        # Fallback to subject scans in over.sqlite3 (only without Xapian: the scan covers
-        # just the newest overview rows and costs hundreds of decompressions per commit)
         if feat.merge_branch and not (HAS_XAPIAN and self.store.xap_db is not None):
             patterns = [feat.merge_branch]
             parts = re.split(r"[_\-/\s]+", feat.merge_branch)
@@ -196,23 +302,28 @@ class KernelCommitEmailResolver:
                         matched_recs.append(rec)
                 best = self._pick_best_candidate(matched_recs, feat.commit_ts)
                 if best:
-                    return best
-        return None
+                    return best, int(MLMatchTier.PullRequest), None
+        return None, 0, None
+
+    def resolve_pull_request(self, feat: CommitFeatures) -> SmsgRecord | None:
+        """Locate [GIT PULL] announcement email for a merge commit."""
+        pr_rec, _tier, _bot = self.resolve_pull_request_detailed(feat)
+        return pr_rec
 
     def resolve(self, feat: CommitFeatures) -> ResolvedCommitContext | None:
         """Execute 5-tier waterfall and thread reconstruction for a single commit."""
         matched: SmsgRecord | None = None
         matched_tier = 0
-        pull_request_record: SmsgRecord | None = None
 
         # Special handling for Merge Commits
         if feat.is_merge:
-            pull_request_record = self.resolve_pull_request(feat)
-            if pull_request_record:
+            pull_request_record, pr_tier, bot_reply_record = self.resolve_pull_request_detailed(feat)
+            if pull_request_record or bot_reply_record:
                 return ResolvedCommitContext(
                     commit_sha=feat.sha,
-                    matched_tier=int(MLMatchTier.PullRequest),
+                    matched_tier=pr_tier or int(MLMatchTier.PullRequest),
                     pull_request=pull_request_record,
+                    bot_reply=bot_reply_record,
                 )
             return None
 
@@ -278,9 +389,10 @@ class KernelCommitEmailResolver:
                 primary_file = (feat.file_blobs[0][2] or "").strip().replace('"', " ").strip()
                 if not primary_file:
                     raise ValueError("no file path available for the bot-reply lookup")
-                q_str = f'nq:{feat.sha[:12]} AND dfn:"{primary_file}"' 
+                q_str = f'nq:{feat.sha[:12]} AND dfn:"{primary_file}"'
                 flags = xapian.QueryParser.FLAG_BOOLEAN | xapian.QueryParser.FLAG_PHRASE
-                cands = self.store.execute_xapian(self.store.parse_query(q_str, flags))
+                parse_fn = getattr(self.store, "parse_query_safe", self.store.parse_query)
+                cands = self.store.execute_xapian(parse_fn(q_str, flags))
                 for reply in cands:
                     for ref_mid in reversed(reply.references):
                         parent = self.store.get_by_mid(ref_mid)
@@ -340,7 +452,8 @@ class KernelCommitEmailResolver:
             if phrase:
                 try:
                     flags = xapian.QueryParser.FLAG_PHRASE | xapian.QueryParser.FLAG_BOOLEAN
-                    query = self.store.parse_query(f's:"{phrase}"', flags)
+                    parse_fn = getattr(self.store, "parse_query_safe", self.store.parse_query)
+                    query = parse_fn(f's:"{phrase}"', flags)
                     return self.store.execute_xapian(query, limit=max(limit, 10))
                 except Exception as exc:
                     logger.debug("Tier 5 Xapian subject search error: %s", exc)

@@ -228,5 +228,105 @@ class TestBackportFoldSQL(unittest.TestCase):
         self.assertEqual((len(body["commits"]), body["truncated"], body["offset"]), (20, True, 740))
 
 
+class TestPunctuatedSearchAndIncludeBody(unittest.TestCase):
+    """Punctuated commit search queries, include_body=True, and merge commit merged_commits."""
+
+    def test_punctuated_queries_and_include_body_in_db(self) -> None:
+        from core.DBLayout import (
+            m_commit,
+            m_commit_file,
+            m_commit_parent,
+            m_git_network,
+            m_maintainer_person,
+            m_repository,
+        )
+        from tests.db_fixtures import make_db, patch_reader
+        from webapp.backend.services.git_service import GitService
+
+        long_body = "Merge tag 'vfs-7.4-rc1.sync_close' of git://git.kernel.org/pub/scm/linux/kernel/git/vfs/vfs\n\n" + ("Detail line.\n" * 300)
+        for kind in ("mock", "sqlite"):
+            with self.subTest(kind=kind):
+                db = make_db(kind, tables=[m_commit, m_commit_file, m_commit_parent, m_maintainer_person, m_git_network, m_repository])
+                db.insert_rows("m_git_network", ["network_id", "project_id", "name", "root_commit_hash"], [(1, 1, "linux", b"\x01" * 20)])
+                db.insert_rows("m_repository", ["repo_id", "network_id", "name", "git_url", "default_branch"], [(1, 1, "linux", "", "master")])
+                db.insert_rows("m_maintainer_person", ["person_id", "name", "email"], [(1, "Linus Torvalds", "torvalds@linux-foundation.org")])
+                db.insert_rows(
+                    "m_commit",
+                    ["commit_id", "network_id", "commit_hash", "author_id", "author_date", "committer_id", "committer_date", "subject", "message", "subject_key", "backport"],
+                    [(1, 1, b"\xaa" * 20, 1, 1700000000, 1, 1700000000, "Merge tag 'vfs-7.4-rc1.sync_close' of git://...", long_body, b"\x00" * 8, 0)],
+                )
+                svc = GitService()
+                with patch_reader(db):
+                    for q in ("vfs-7.4-rc1.sync_close", "foo\"bar", "a:b/c", "OR AND NOT", "a*b^c", "(unbalanced", "%_\\", "-dash"):
+                        res = svc.get_commits(query=q, collapse_backports=True)
+                        self.assertIn("commits", res)
+                    hit = svc.get_commits(query="vfs-7.4-rc1.sync_close", include_body=True)
+                    self.assertEqual(len(hit["commits"]), 1)
+                    c = hit["commits"][0]
+                    self.assertTrue(c.get("body_truncated"))
+                    self.assertLessEqual(len(c["body"].encode("utf-8")), 2048)
+                    self.assertNotIn("body", svc.get_commits(query="vfs-7.4-rc1.sync_close")["commits"][0])
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_structured_include_body_and_merged_commits(self) -> None:
+        from webapp.backend.services.git_service import GitService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            env = {
+                **os.environ,
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_SYSTEM": "/dev/null",
+                "GIT_AUTHOR_NAME": "Dev",
+                "GIT_AUTHOR_EMAIL": "dev@kernel.org",
+                "GIT_COMMITTER_NAME": "Dev",
+                "GIT_COMMITTER_EMAIL": "dev@kernel.org",
+            }
+            def git(*args: str, date: str = "2024-01-01T00:00:00Z") -> str:
+                r = subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    env={**env, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date},
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return r.stdout.strip()
+
+            git("init", "-b", "main")
+            (repo / "a.c").write_text("int a = 1;\n")
+            git("add", "a.c")
+            git("commit", "-m", "base commit\n\nBase body.")
+            git("checkout", "-b", "feat")
+            (repo / "b.c").write_text("int b = 2;\n")
+            git("add", "b.c")
+            git("commit", "-m", "feat: add b\n\nFirst paragraph rationale.\n\nSigned-off-by: Dev <dev@kernel.org>", date="2024-01-02T00:00:00Z")
+            feat_sha = git("rev-parse", "HEAD")
+            git("checkout", "main")
+            (repo / "c.c").write_text("int c = 3;\n")
+            git("add", "c.c")
+            git("commit", "-m", "main: advance", date="2024-01-03T00:00:00Z")
+            git("merge", "--no-ff", "feat", "-m", "Merge tag 'vfs-7.4-rc1.sync_close' of git://example.org/vfs\n\nMerge rationale.", date="2024-01-04T00:00:00Z")
+            merge_sha = git("rev-parse", "HEAD")
+
+            svc = GitService()
+            with patch("webapp.backend.services.commit_query.get_repo_dir", return_value=repo), \
+                 patch("webapp.backend.services.git_service.get_repo_dir", return_value=repo), \
+                 patch("webapp.backend.services.commit_facts.commit_ids", return_value={}):
+                q_res = cq.query_commits("main", text="vfs-7.4-rc1.sync_close", include_body=True)
+                self.assertEqual(len(q_res["commits"]), 1)
+                self.assertIn("Merge rationale.", q_res["commits"][0]["body"])
+
+                mc = svc.get_merged_commits(merge_sha)
+                self.assertTrue(mc["is_merge"])
+                self.assertEqual(mc["total"], 1)
+                self.assertEqual(mc["commits"][0]["commit_hash"], feat_sha)
+                self.assertEqual(mc["commits"][0]["summary"], "First paragraph rationale.")
+                self.assertFalse(mc["commits"][0]["is_merge"])
+
+                non_merge = svc.get_merged_commits(feat_sha)
+                self.assertFalse(non_merge["is_merge"])
+                self.assertEqual(non_merge["commits"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -403,3 +403,14 @@ test("CommitsView and CveView keep versionless tabs independent of state.current
   assert.doesNotMatch(cveEls[".sv-detail"].innerHTML, /data-version="v3\.0"/);
   cveView.dispose();
 });
+
+test("Mail deep link preserves sid subthread scoping across hash and state", () => {
+  urlSync.applyHash("tab=mail&tid=1143961&mid=pr19@brauner&sid=6577450");
+  const active = state.getActiveTab();
+  assert.equal(active.type, "mail");
+  assert.equal(active.threadId, 1143961);
+  assert.equal(active.messageId, "pr19@brauner");
+  assert.equal(active.sid, 6577450);
+  assert.equal(active.subthread, true);
+  assert.equal(lastParams().get("sid"), "6577450");
+});

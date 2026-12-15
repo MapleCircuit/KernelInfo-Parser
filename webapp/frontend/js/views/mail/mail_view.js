@@ -76,6 +76,8 @@ export class MailView {
 
     this.activeThreadId = 0;
     this.activeMessageId = "";
+    this.activeSid = 0;
+    this.subthreadOnly = false;
     this.activeThreadData = null;
     this.loadedMessageDetails = new Map(); // mid -> message detail object
     this.rawModeMap = new Map(); // mid -> boolean (true if in raw view)
@@ -115,6 +117,8 @@ export class MailView {
     if (tabData.filter) this.currentFilter = tabData.filter;
     if (tabData.threadId) this.activeThreadId = parseInt(tabData.threadId, 10);
     if (tabData.messageId) this.activeMessageId = String(tabData.messageId).trim();
+    this.activeSid = parseInt(tabData.sid || "0", 10) || 0;
+    this.subthreadOnly = Boolean(tabData.subthread || this.activeSid);
     if (tabData.listMode === "tree" || tabData.listMode === "search") this.listMode = tabData.listMode;
     this.listCollapsed = Boolean(tabData.listCollapsed);
     this.listLoaded = false;
@@ -820,11 +824,13 @@ export class MailView {
     }
   }
 
-  async inspectThread(tid, targetMid = "") {
+  async inspectThread(tid, targetMid = "", opts = {}) {
     const token = ++this._threadToken;
     this.isLoadingThread = true;
     this.activeThreadId = tid || 0;
     this.activeMessageId = targetMid || "";
+    if (opts && opts.sid !== undefined) this.activeSid = parseInt(opts.sid || "0", 10) || 0;
+    if (opts && opts.subthread !== undefined) this.subthreadOnly = Boolean(opts.subthread);
     const detailEl = this.containerEl?.querySelector("#mail-detail-container");
     if (!detailEl) {
       this.isLoadingThread = false;
@@ -834,7 +840,9 @@ export class MailView {
     detailEl.innerHTML = `<div style="padding:32px;color:var(--text-muted);text-align:center;">Loading thread discussion...</div>`;
 
     try {
-      const threadData = await this.api.getMailThread(tid, targetMid);
+      const threadData = (this.activeSid || this.subthreadOnly)
+        ? await this.api.getMailThread(tid, targetMid, { sid: this.activeSid, subthread: this.subthreadOnly })
+        : await this.api.getMailThread(tid, targetMid);
       if (token !== this._threadToken || !this.containerEl?.isConnected) return;
       this.activeThreadData = threadData;
       this.activeThreadId = threadData.tid || tid;
@@ -844,7 +852,9 @@ export class MailView {
       const tab = this.persistTabState({
         title,
         threadId: this.activeThreadId,
-        messageId: this.activeMessageId
+        messageId: this.activeMessageId,
+        sid: threadData.subthread ? (threadData.sid || this.activeSid || undefined) : undefined,
+        subthread: threadData.subthread ? true : undefined,
       });
       if (tab) {
         const tabEl = document.querySelector(`.tab[data-tab-id="${tab.id}"] .tab-title`);
@@ -892,6 +902,15 @@ export class MailView {
     }
 
     const safeThreadLoreUrl = safeHttpUrl(threadData.lore_url || (LORE_BASE_URL + "t/" + encodeURIComponent(threadData.tid || 0)));
+    const targetMsg = messages[targetIdx] || {};
+    const distinctSids = new Set(messages.map((m) => Number(m.sid || 0)).filter(Boolean));
+    const activeSid = Number(threadData.sid || targetMsg.sid || this.activeSid || 0);
+    const isSubthread = Boolean(threadData.subthread);
+    const fullTotal = Number(threadData.thread_total || messages.length);
+    const showSubthreadToggle = (isSubthread && fullTotal > messages.length) || (!isSubthread && distinctSids.size > 1 && activeSid > 0);
+    const subthreadToggleHtml = showSubthreadToggle
+      ? `<span>·</span><button class="code-btn mail-subthread-toggle" type="button" data-act="toggle-subthread">${isSubthread ? `Show full thread (${fullTotal})` : "Subthread only"}</button>`
+      : "";
 
     container.innerHTML = `
       <div class="mail-thread-wrapper">
@@ -906,6 +925,7 @@ export class MailView {
             <a href="${escapeHtml(safeThreadLoreUrl)}" target="_blank" rel="noopener noreferrer" class="lore-link">lore.kernelinfo.org ↗</a>` : ""}
             <span>·</span>
             <button class="code-btn mail-copy-link-btn" type="button" data-act="copy-thread-link" title="Copy versionless deep link to this thread">🔗 Copy link</button>
+            ${subthreadToggleHtml}
             <span>·</span>
             <span class="mail-merged-badge pending" id="mail-merged-badge" title="Looking for the commits this thread became">Merged: …</span>
             ${seriesMessages(messages).some((m) => m.is_patch) ? `<span>·</span><button class="code-btn mail-try-series" type="button" title="Apply the newest version of this series to a revision, in memory">Try the series…</button>` : ""}
@@ -918,6 +938,18 @@ export class MailView {
       </div>
     `;
 
+    const subthreadBtn = container.querySelector('[data-act="toggle-subthread"]');
+    if (subthreadBtn) {
+      subthreadBtn.onclick = () => {
+        const nextMid = targetMsg.message_id || targetMid;
+        if (isSubthread) {
+          this.inspectThread(threadData.tid, nextMid, { sid: 0, subthread: false });
+        } else {
+          this.inspectThread(threadData.tid, nextMid, { sid: activeSid, subthread: true });
+        }
+      };
+    }
+
     const copyThreadBtn = container.querySelector('[data-act="copy-thread-link"]');
     if (copyThreadBtn) {
       copyThreadBtn.onclick = async () => {
@@ -927,6 +959,7 @@ export class MailView {
         p.set("tab", "mail");
         if (threadData.tid) p.set("tid", String(threadData.tid));
         if (targetMid) p.set("mid", String(targetMid));
+        if (isSubthread && activeSid) p.set("sid", String(activeSid));
         if (await copyToClipboard(buildDeepLink(p))) toast.success("Copied link to mailing list thread");
         else toast.error("Failed to copy link to clipboard");
       };
@@ -942,22 +975,27 @@ export class MailView {
     }
     const cardsContainer = container.querySelector("#mail-cards-list");
     let targetCardEl = null;
-    messages.forEach((m, idx) => {
-      const isTarget = (idx === targetIdx);
-      const cardEl = this.createMessageCard(m, isTarget);
-      cardsContainer.appendChild(cardEl);
-      if (isTarget) {
-        targetCardEl = cardEl;
-        this.fetchAndRenderMessageDetail(m.message_id || m.num, cardEl);
-      }
-    });
+    if (cardsContainer) {
+      messages.forEach((m, idx) => {
+        const isTarget = (idx === targetIdx);
+        const cardEl = this.createMessageCard(m, isTarget);
+        cardsContainer.appendChild(cardEl);
+        if (isTarget) {
+          targetCardEl = cardEl;
+          this.fetchAndRenderMessageDetail(m.message_id || m.num, cardEl);
+        }
+      });
+    }
 
     if (targetCardEl && targetIdx > 0) {
       setTimeout(() => {
-        targetCardEl.scrollIntoView({ behavior: "smooth", block: "start" });
+        targetCardEl.scrollIntoView?.({ behavior: "smooth", block: "start" });
       }, 50);
     }
-    this.loadMergedState(container, threadData, messages[targetIdx]?.message_id || targetMid);
+    const scopedMid = (targetMsg.is_pull || isSubthread)
+      ? (targetMsg.message_id || targetMid)
+      : (threadData.tid ? "" : (targetMsg.message_id || targetMid));
+    this.loadMergedState(container, threadData, scopedMid);
   }
 
   /** "Merged k/N · v3.1" for the thread, and "Merged as <sha>" on its patches (P2). */
@@ -967,7 +1005,7 @@ export class MailView {
     if (!badge) return;
     let res;
     try {
-      res = await this.api.getMergedCommits({ tid: threadData.tid || 0, mid: threadData.tid ? "" : mid });
+      res = await this.api.getMergedCommits({ tid: threadData.tid || 0, mid: mid || "" });
     } catch (err) {
       if (badge.isConnected) {
         badge.className = "mail-merged-badge unknown";
@@ -1106,16 +1144,20 @@ export class MailView {
       }
     };
 
-    toggleBtn.onclick = (e) => {
-      e.stopPropagation();
-      toggleOpen();
-    };
+    if (toggleBtn) {
+      toggleBtn.onclick = (e) => {
+        e.stopPropagation();
+        toggleOpen();
+      };
+    }
 
-    headerEl.onclick = (e) => {
-      // Avoid collapsing if user clicked buttons inside header
-      if (e.target.closest("button, a, input")) return;
-      toggleOpen();
-    };
+    if (headerEl) {
+      headerEl.onclick = (e) => {
+        // Avoid collapsing if user clicked buttons inside header
+        if (e.target.closest("button, a, input")) return;
+        toggleOpen();
+      };
+    }
 
     // 2. Wire action buttons
     const modeBtns = card.querySelectorAll(".mail-mode-btn");
@@ -1313,14 +1355,33 @@ export class MailView {
       ? this.formatEmailBodyText(bodyText)
       : `<div style="padding:12px;color:var(--text-muted);font-style:italic;">(No text body available for this email)</div>`;
 
-    // If message contains structured diff hunks, render the interactive patch viewer
+    // Pull Request metadata block (when parsed from [GIT PULL])
+    let prMetaHtml = "";
+    const pr = detail.pull_request;
+    if (pr && typeof pr === "object" && (pr.url || pr.tag || pr.branch || pr.head_commit || pr.base_commit)) {
+      const refHtml = pr.tag
+        ? `<div><strong>Tag:</strong> <code>${escapeHtml(pr.tag)}</code></div>`
+        : (pr.branch ? `<div><strong>Branch:</strong> <code>${escapeHtml(pr.branch)}</code></div>` : "");
+      const shaLink = (sha) => `<a href="#" class="mail-pr-commit" data-commit="${escapeHtml(sha)}" title="Open commit in Commits tab"><code>${escapeHtml(sha)}</code></a>`;
+      prMetaHtml = `
+        <div class="mail-pr-meta">
+          <div class="mail-pr-meta-title">Pull Request Metadata</div>
+          ${pr.url ? `<div><strong>Repository:</strong> <code>${escapeHtml(pr.url)}</code></div>` : ""}
+          ${refHtml}
+          ${pr.base_commit ? `<div><strong>Base Commit:</strong> ${shaLink(pr.base_commit)}</div>` : ""}
+          ${pr.head_commit ? `<div><strong>Head Commit:</strong> ${shaLink(pr.head_commit)}</div>` : ""}
+        </div>
+      `;
+    }
+
+    // If message contains structured diff hunks (never for pull requests), render the interactive patch viewer
     let diffHtml = "";
-    if (detail.is_patch && detail.diff) {
+    if (detail.is_patch && !detail.is_pull && detail.diff) {
       diffHtml = this.renderPatchDiff(detail.diff);
     }
 
     let extraPatchMetaHtml = "";
-    if (detail.base_commit) {
+    if (detail.base_commit && !pr?.base_commit) {
       extraPatchMetaHtml += `<div style="margin:6px 0;font-size:var(--fs-12, 12px);color:var(--text-muted);"><strong>Base commit:</strong> <code style="color:var(--accent-cyan);">${escapeHtml(detail.base_commit)}</code></div>`;
     }
     if (detail.commentary) {
@@ -1332,13 +1393,29 @@ export class MailView {
 
     bodyEl.innerHTML = `
       ${headersSummaryHtml}
+      ${prMetaHtml}
       <div class="mail-body-content">${beautifiedBodyHtml}</div>
       ${extraPatchMetaHtml}
       ${diffHtml}
     `;
 
+    bodyEl.querySelectorAll(".mail-pr-commit[data-commit]").forEach((a) => {
+      a.onclick = (e) => {
+        e.preventDefault();
+        const sha = a.dataset.commit || "";
+        if (!sha) return;
+        state.openTab({
+          type: "commits",
+          title: `Commit ${sha.slice(0, 7)}`,
+          commitId: sha,
+          listCollapsed: true,
+          forceNew: e.ctrlKey || e.metaKey,
+        });
+      };
+    });
+
     // Wire "Open in Code Editor" and diff hunk clicks
-    if (detail.is_patch && detail.diff) {
+    if (detail.is_patch && !detail.is_pull && detail.diff) {
       this.wireDiffInteractions(bodyEl, detail.diff);
     }
   }

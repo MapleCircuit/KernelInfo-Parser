@@ -29,8 +29,12 @@ def get_mail_message(
 def get_mail_thread(
     tid: Annotated[int, Query(description="Thread id (0: resolve it from mid)")] = 0,
     mid: Annotated[str, Query(description="Optional starting or reference Message-ID")] = "",
+    sid: Annotated[int, Query(ge=0, description="Optional subthread id (0: full thread)")] = 0,
+    subthread: Annotated[bool, Query(description="Scope response to the subthread of `mid`/`sid`")] = False,
 ) -> dict[str, Any]:
-    """Messages of a thread in chronological order."""
+    """Messages of a thread (or `sid` subthread) in chronological order."""
+    if sid or subthread:
+        return mailing_list_service.get_thread(tid, mid_hint=mid, sid=sid, subthread=subthread)
     return mailing_list_service.get_thread(tid, mid_hint=mid)
 
 

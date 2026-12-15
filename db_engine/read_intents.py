@@ -197,9 +197,10 @@ class ReadIntents:
         limit: int = 50,
         offset: int = 0,
         collapse_backports: bool = False,
+        include_body: bool = False,
     ) -> list[dict]:
         """Commits of a git network (`commit_id, commit_hash, author_date, subject, author_id, author_name,
-        author_email, files_count`) matching a hash prefix, subject / author text, date and id bounds.
+        author_email, files_count`[, `message`]) matching a hash prefix, subject / author text, date and id bounds.
 
         `collapse_backports` folds stable backports in SQL, so `offset` / `limit` page the folded list: a row whose
         message names its upstream commit (`m_commit.backport`) is left out when another matching row has the
@@ -209,7 +210,7 @@ class ReadIntents:
         is unchanged."""
         from db_engine.spec import hash_prefix as hash_prefix_cond
 
-        q_text = (text or "").strip()
+        q_text = re.sub(r"[\0\r\n]+", " ", text or "").strip()
 
         def _filters(a: str, p: str) -> list[Any]:
             where: list[Any] = [{f"{a}.commit_id": gt(0), f"{a}.network_id": int(network_id)}]
@@ -261,6 +262,8 @@ class ReadIntents:
             "author_name": "p.name",
             "author_email": "p.email",
         }
+        if include_body:
+            columns["message"] = "c.message"
         if collapse_backports:
             columns.update({"subject_key": "c.subject_key", "backport": "c.backport"})
         rows = self.select_rows(  # type: ignore[attr-defined]

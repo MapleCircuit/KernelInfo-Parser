@@ -60,6 +60,7 @@ CONSOLIDATED_SUBSUMED_ROUTES: frozenset[str] = frozenset(
         "get_callpath",
         "get_commit",
         "get_commit_diff",
+        "get_commit_merged_commits",
         "get_commit_relations",
         "get_commit_released",
         "get_file_history",
@@ -551,13 +552,13 @@ class GetCommitArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     commit_hash: str = Field(..., min_length=1, max_length=256, description="Commit SHA/ref.")
-    include: list[Literal["diff", "relations", "released"]] | None = Field(
+    include: list[Literal["diff", "relations", "released", "merged_commits"]] | None = Field(
         default=None,
         description="Extra sections to bundle.",
     )
     context: int = Field(default=3, ge=0, le=20, description="Diff context lines.")
     path: str | None = Field(default=None, max_length=512, description="Filter diff path.")
-    limit: int = Field(default=25, ge=1, le=200, description="Max diff files.")
+    limit: int = Field(default=25, ge=1, le=200, description="Max diff files or merged_commits.")
     offset: int = Field(default=0, ge=0)
 
 
@@ -585,6 +586,10 @@ def _handle_get_commit(
         out["relations"] = _unwrap_sub_response(v1_module.get_commit_relations(commit_hash=commit_hash))
     if "released" in inc:
         out["released"] = _unwrap_sub_response(v1_module.get_commit_released(commit_hash=commit_hash))
+    if "merged_commits" in inc:
+        out["merged_commits"] = _unwrap_sub_response(
+            v1_module.get_commit_merged_commits(commit_hash=commit_hash, limit=limit, offset=offset)
+        )
     return out
 
 
@@ -1026,6 +1031,8 @@ class GetMailArgs(BaseModel):
     mids: list[str] | None = Field(default=None, max_length=50, description="Batch of Message-IDs or article numbers (message).")
     nums: list[int] | None = Field(default=None, max_length=50, description="Batch of article numbers (message).")
     tid: int = Field(default=0, ge=0, description="Thread ID (thread/merged).")
+    sid: int = Field(default=0, ge=0, description="Subthread ID to scope thread results (thread).")
+    subthread: bool = Field(default=False, description="Scope thread results to the subthread of `mid`/`sid` (thread).")
     include_versions: bool = Field(default=False, description="Include series versions (thread).")
     versions_only: bool = Field(default=False, description="Only series versions (thread).")
     include_body: bool = Field(default=False, description="Include message bodies (thread).")
@@ -1045,6 +1052,8 @@ def _handle_get_mail(
     mids: list[str] | None = None,
     nums: list[int] | None = None,
     tid: int = 0,
+    sid: int = 0,
+    subthread: bool = False,
     include_versions: bool = False,
     versions_only: bool = False,
     include_body: bool = False,
@@ -1062,6 +1071,10 @@ def _handle_get_mail(
             "limit": limit,
             "offset": offset,
         }
+        if sid:
+            thread_kwargs["sid"] = sid
+        if subthread:
+            thread_kwargs["subthread"] = True
         if include_body:
             thread_kwargs["include_body"] = True
         if include_diff:
@@ -1807,7 +1820,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="get_commit",
         title="Commit detail",
-        description="Commit metadata/files; optionally bundle diff, relations, and release tags.",
+        description="Commit metadata/files; optionally bundle diff, relations, release tags, and merged_commits.",
         rest_path="/api/v1/commits/{commit_hash}",
         model=GetCommitArgs,
         handler=_handle_get_commit,

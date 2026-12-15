@@ -23,6 +23,7 @@ class MLRelationType(IntEnum):
     CoverLetter = 2
     SiblingPatch = 3
     PullRequest = 4
+    PRTrackerBot = 5
 
 
 class MLMatchTier(IntEnum):
@@ -32,7 +33,10 @@ class MLMatchTier(IntEnum):
     BlobHash = 3        # Post-image (XDFPOST) or Pre-image (XDFPRE) blob match
     BotReply = 4        # Bot / maintainer reply referencing the applied commit SHA (XNQ)
     MetadataFallback = 5# Subject, author, and date window fallback
-    PullRequest = 6     # Merge commit matched to [GIT PULL] announcement
+    PullRequest = 6     # Merge commit matched to [GIT PULL] announcement (branch/author fallback)
+    PRTrackerBot = 7    # pr-tracker-bot@kernel.org confirmation reply referencing merge SHA
+    PRHeadCommit = 8    # [GIT PULL] head_commit SHA matches merge parent 2+
+    PRMergeTag = 9      # Unambiguous [GIT PULL] tag matches Merge tag '<tag>' subject
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -168,6 +172,8 @@ class CommitFeatures:
     file_blobs: list[tuple[str, str, str]] = field(default_factory=list)  # (pre_blob, post_blob, filepath)
     is_merge: bool = False
     merge_branch: str = ""
+    merge_tag: str = ""
+    parents: list[str] = field(default_factory=list)
     pull_from_name: str = ""
     pull_from_email: str = ""
     commit_id: int = 0
@@ -186,6 +192,8 @@ class CommitFeatures:
         file_blobs: list[tuple[str, str, str]] | None = None,
         is_merge: bool = False,
         merge_branch: str = "",
+        merge_tag: str = "",
+        parents: list[str] | None = None,
         pull_from_name: str = "",
         pull_from_email: str = "",
         commit_id: int = 0,
@@ -211,8 +219,10 @@ class CommitFeatures:
         if blob_hashes:
             for b in blob_hashes:
                 self.file_blobs.append(("", b, ""))
-        self.is_merge = is_merge
+        self.parents = [str(p).strip().lower() for p in (parents or []) if str(p).strip()]
+        self.is_merge = bool(is_merge or len(self.parents) >= 2)
         self.merge_branch = merge_branch
+        self.merge_tag = merge_tag
         self.pull_from_name = pull_from_name
         self.pull_from_email = pull_from_email
         try:
@@ -234,10 +244,15 @@ class CommitFeatures:
             )
             self.trailer_mids = list(dict.fromkeys(m.strip("<> \t\r\n") for m in (link_mids + msgid_mids)))
 
-        # Auto-detect merge commit and merge_branch if not provided
+        # Auto-detect merge commit and merge_branch / merge_tag if not provided
         if not self.is_merge and self.subject:
             if self.subject.startswith("Merge ") or "Merge tag" in self.subject or "Merge branch" in self.subject:
                 self.is_merge = True
+
+        if not self.merge_tag and self.is_merge and self.subject:
+            m_tag = re.search(r"Merge\s+tag\s+'([^']+)'", self.subject, re.IGNORECASE)
+            if m_tag:
+                self.merge_tag = m_tag.group(1).strip()
 
         if not self.merge_branch and self.is_merge and self.subject:
             m_bm = re.search(r"Merge (?:branch|tag)\s+'([^']+)'", self.subject, re.IGNORECASE)
@@ -290,6 +305,8 @@ class CommitFeatures:
             "file_blobs": self.file_blobs,
             "is_merge": self.is_merge,
             "merge_branch": self.merge_branch,
+            "merge_tag": self.merge_tag,
+            "parents": self.parents,
             "pull_from_name": self.pull_from_name,
             "pull_from_email": self.pull_from_email,
             "commit_id": self.commit_id,
@@ -311,6 +328,8 @@ class CommitFeatures:
             file_blobs=[(b[0], b[1], b[2]) for b in (data.get("file_blobs") or [])],
             is_merge=bool(data.get("is_merge", False)),
             merge_branch=str(data.get("merge_branch") or ""),
+            merge_tag=str(data.get("merge_tag") or ""),
+            parents=list(data.get("parents") or []),
             pull_from_name=str(data.get("pull_from_name") or ""),
             pull_from_email=str(data.get("pull_from_email") or ""),
             commit_id=cid,
@@ -325,6 +344,7 @@ class ResolvedCommitContext:
     patch_email: SmsgRecord | None = None
     cover_letter: SmsgRecord | None = None
     pull_request: SmsgRecord | None = None
+    bot_reply: SmsgRecord | None = None
     sibling_patches: list[SmsgRecord] = field(default_factory=list)
     patch_version: int = 1
     patch_idx: int = 0
@@ -338,6 +358,7 @@ class ResolvedCommitContext:
         patch_email: SmsgRecord | None = None,
         cover_letter: SmsgRecord | None = None,
         pull_request: SmsgRecord | None = None,
+        bot_reply: SmsgRecord | None = None,
         sibling_patches: list[SmsgRecord] | None = None,
         patch_version: int = 1,
         patch_idx: int = 0,
@@ -351,6 +372,7 @@ class ResolvedCommitContext:
         self.patch_email = patch_email
         self.cover_letter = cover_letter
         self.pull_request = pull_request
+        self.bot_reply = bot_reply
         self.sibling_patches = list(sibling_patches or [])
         self.patch_version = _safe_int(patch_version, 1)
         self.patch_idx = _safe_int(patch_idx, 0)
@@ -368,6 +390,7 @@ class ResolvedCommitContext:
             "patch_email": self.patch_email.to_dict() if self.patch_email else None,
             "cover_letter": self.cover_letter.to_dict() if self.cover_letter else None,
             "pull_request": self.pull_request.to_dict() if self.pull_request else None,
+            "bot_reply": self.bot_reply.to_dict() if self.bot_reply else None,
             "sibling_patches": [s.to_dict() for s in self.sibling_patches],
             "patch_version": self.patch_version,
             "patch_idx": self.patch_idx,
@@ -380,6 +403,7 @@ class ResolvedCommitContext:
         patch_email = SmsgRecord.from_dict(data["patch_email"]) if data.get("patch_email") else None
         cover_letter = SmsgRecord.from_dict(data["cover_letter"]) if data.get("cover_letter") else None
         pull_request = SmsgRecord.from_dict(data["pull_request"]) if data.get("pull_request") else None
+        bot_reply = SmsgRecord.from_dict(data["bot_reply"]) if data.get("bot_reply") else None
         sibling_patches = [SmsgRecord.from_dict(s) for s in (data.get("sibling_patches") or []) if isinstance(s, dict)]
         return cls(
             commit_sha=str(data.get("commit_sha") or ""),
@@ -387,6 +411,7 @@ class ResolvedCommitContext:
             patch_email=patch_email,
             cover_letter=cover_letter,
             pull_request=pull_request,
+            bot_reply=bot_reply,
             sibling_patches=sibling_patches,
             patch_version=_safe_int(data.get("patch_version"), 1),
             patch_idx=_safe_int(data.get("patch_idx"), 0),

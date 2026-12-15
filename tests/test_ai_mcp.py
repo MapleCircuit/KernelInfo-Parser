@@ -2157,6 +2157,93 @@ class TestMcpTools(_McpFixture):
         res_man = self.assertToolOk(self.call("lookup_man", {"version": "man-pages-6.10", "name": "read"}))
         self.assertEqual(res_man["repo"], "man-pages")
 
+        # 9. query_commits(include_body=True) & get_commit(include=["merged_commits"])
+        with patch.object(
+            v1_router._git_service,
+            "get_commits",
+            return_value={
+                "version": "v3.0",
+                "commits": [
+                    {
+                        "commit_hash": "a" * 40,
+                        "subject": "Merge tag 'vfs-7.4-rc1.sync_close'",
+                        "body": "Merge rationale body.",
+                    }
+                ],
+            },
+        ) as qc_mock:
+            qc = self.assertToolOk(
+                self.call("query_commits", {"q": "vfs-7.4-rc1.sync_close", "include_body": True})
+            )
+        self.assertTrue(qc_mock.call_args.kwargs.get("include_body"))
+        self.assertEqual(qc["commits"][0]["body"], "Merge rationale body.")
+
+        with (
+            patch.object(
+                v1_router._git_service,
+                "get_commit_detail",
+                return_value={"commit_hash": "f" * 40, "subject": "Merge tag 'x'", "is_merge": True},
+            ),
+            patch.object(
+                v1_router._git_service,
+                "get_merged_commits",
+                return_value={
+                    "commit_hash": "f" * 40,
+                    "is_merge": True,
+                    "total": 1,
+                    "limit": 25,
+                    "offset": 0,
+                    "truncated": False,
+                    "commits": [{"commit_hash": "1" * 40, "subject": "feat", "is_merge": False, "summary": "rationale"}],
+                },
+            ),
+        ):
+            cm_merged = self.assertToolOk(
+                self.call("get_commit", {"commit_hash": "f" * 40, "include": ["merged_commits"]})
+            )
+            self.assertTrue(cm_merged["merged_commits"]["is_merge"])
+            self.assertEqual(cm_merged["merged_commits"]["commits"][0]["commit_hash"], "1" * 40)
+
+        # 10. get_mail compact projection preserves pull_request metadata and supports subthread=True
+        pr_msg = {
+            "available": True,
+            "tid": 1143961,
+            "sid": 6577450,
+            "subject": "[GIT PULL 19/19 for v7.4] vfs sync_close",
+            "is_patch": False,
+            "is_pull": True,
+            "patch_version": 1,
+            "body": "Full PR body",
+            "commit_message": "Full PR body",
+            "pull_request": {"url": "git://git.kernel.org/vfs", "tag": "vfs-7.4-rc1.sync_close"},
+            "headers": {"from": "Christian <brauner@kernel.org>"},
+            "raw": "raw",
+        }
+        with patch(
+            "webapp.backend.services.mailing_list_service.mailing_list_service.get_message",
+            return_value=pr_msg,
+        ), patch(
+            "webapp.backend.services.mailing_list_service.mailing_list_service.get_thread",
+            return_value={
+                "available": True,
+                "tid": 1143961,
+                "sid": 6577450,
+                "subthread": True,
+                "total": 1,
+                "thread_total": 47,
+                "messages": [{"num": 1, "sid": 6577450, "message_id": "pr@brauner", "subject": "[GIT PULL 19/19]"}],
+            },
+        ) as gt_mock:
+            gm_pr = self.assertToolOk(self.call("get_mail", {"mode": "message", "mid": "pr@brauner"}))
+            self.assertTrue(gm_pr["is_pull"])
+            self.assertFalse(gm_pr["is_patch"])
+            self.assertEqual(gm_pr["pull_request"]["tag"], "vfs-7.4-rc1.sync_close")
+
+            gm_sub = self.assertToolOk(self.call("get_mail", {"mode": "thread", "mid": "pr@brauner", "subthread": True}))
+            self.assertTrue(gm_sub["subthread"])
+            self.assertEqual(gm_sub["sid"], 6577450)
+            self.assertTrue(gt_mock.call_args.kwargs.get("subthread"))
+
 
 class TestMcpSecurity(unittest.TestCase):
     def setUp(self) -> None:

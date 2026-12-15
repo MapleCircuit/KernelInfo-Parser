@@ -1915,5 +1915,237 @@ class TestDaemonReuse(unittest.TestCase):
         self.assertLess(idle, 5)
 
 
+class TestPullRequestParsingAndSearchSafety(unittest.TestCase):
+    """[GIT PULL] parsing/classification, patch_version rules, PR-merge tiers, sid scoping, and query safety."""
+
+    SAMPLE_PR_BODY = (
+        "Hey Linus,\n\n"
+        "/* Summary */\n"
+        "Sync close_range and exec.\n\n"
+        "/* Conflicts */\n\n"
+        "diff --cc fs/coredump.c\n"
+        "index 8074f81c829c,6f4c6a900dc5..000000000000\n"
+        "--- a/fs/coredump.c\n"
+        "+++ b/fs/coredump.c\n"
+        "@@@ -563,9 -557,9 +564,9 @@@ static void coredump_finish()\n"
+        " \tspin_lock_irq(&lock);\n\n"
+        "The following changes since commit fd73f4a6659897191fa0d40695fe370925dd3780:\n\n"
+        "  Linux 7.3-rc3 (2026-09-13 14:38:02 -0700)\n\n"
+        "are available in the Git repository at:\n\n"
+        "  git@gitolite.kernel.org:pub/scm/linux/kernel/git/vfs/vfs tags/vfs-7.4-rc1.sync_close\n\n"
+        "for you to fetch changes up to 02de8d0c3512108620cae8db0c71fe227f1da5bd:\n\n"
+        "  Merge patch series \"files: fixes\" (2026-10-05 13:11:51 +0200)\n\n"
+        "----------------------------------------------------------------\n"
+        "vfs-7.4-rc1.sync_close\n\n"
+        "Thanks!\nChristian\n"
+    )
+
+    def test_pull_request_classification_body_and_metadata(self) -> None:
+        from parser.mailing_list.ml_patch_parser import (
+            classify_mail_subject,
+            extract_pr_tracker_bot_merge,
+            parse_patch_from_body,
+        )
+        from parser.mailing_list.ml_resolver import extract_patch_metadata
+
+        cls = classify_mail_subject("[GIT PULL 19/19 for v7.4] vfs sync_close")
+        self.assertEqual(cls, {"is_pull": True, "is_cover": False, "is_patch": False})
+        self.assertEqual(extract_patch_metadata("[GIT PULL 19/19 for v7.4] vfs sync_close"), (1, 19, 19))
+        self.assertEqual(extract_patch_metadata("[PATCH for v6.18 1/3] ext4: fix"), (1, 1, 3))
+        self.assertEqual(extract_patch_metadata("[PATCH v7.4-rc1 0/4] cover"), (1, 0, 4))
+        self.assertEqual(extract_patch_metadata("[PATCH v3 for v6.18 2/5] ext4: fix"), (3, 2, 5))
+        self.assertEqual(extract_patch_metadata("[RFC v4] net: test"), (4, 1, 1))
+
+        parsed = parse_patch_from_body(self.SAMPLE_PR_BODY, is_pull=True)
+        self.assertFalse(parsed["is_patch"])
+        self.assertTrue(parsed["is_pull"])
+        self.assertIsNone(parsed["diff"])
+        self.assertEqual(parsed["body"], self.SAMPLE_PR_BODY)
+        self.assertEqual(parsed["base_commit"], "fd73f4a6659897191fa0d40695fe370925dd3780")
+        self.assertEqual(
+            parsed["pull_request"],
+            {
+                "base_commit": "fd73f4a6659897191fa0d40695fe370925dd3780",
+                "head_commit": "02de8d0c3512108620cae8db0c71fe227f1da5bd",
+                "url": "git@gitolite.kernel.org:pub/scm/linux/kernel/git/vfs/vfs",
+                "tag": "vfs-7.4-rc1.sync_close",
+            },
+        )
+
+        # Even without is_pull=True, a combined diff block in prose must not yield a fake empty-hunks patch
+        combined_only = "Conflict note:\n\ndiff --cc fs/coredump.c\nindex 1,2..0\n--- a/fs/coredump.c\n+++ b/fs/coredump.c\n@@@ -1,2 -1,2 +1,2 @@@\n line\n"
+        parsed_c = parse_patch_from_body(combined_only)
+        self.assertFalse(parsed_c["is_patch"])
+        self.assertIsNone(parsed_c["diff"])
+        self.assertEqual(parsed_c["body"], combined_only)
+
+        bot_body = (
+            "The pull request you sent on Fri, 16 Oct 2026 12:27:04 +0200:\n\n"
+            "> git@gitolite.kernel.org:pub/scm/linux/kernel/git/vfs/vfs tags/vfs-7.4-rc1.sync_close\n\n"
+            "has been merged into torvalds/linux.git:\n"
+            "https://git.kernel.org/torvalds/c/f47d223627f80cb7a1eb14c585fe6cb35de5e984\n"
+        )
+        bot_info = extract_pr_tracker_bot_merge(bot_body, "pr-tracker-bot@kernel.org")
+        self.assertIsNotNone(bot_info)
+        self.assertEqual(bot_info["merge_commit"], "f47d223627f80cb7a1eb14c585fe6cb35de5e984")
+        self.assertEqual(bot_info["tag"], "vfs-7.4-rc1.sync_close")
+
+    def test_resolver_pr_tiers_and_staging(self) -> None:
+        from parser.mailing_list.ml_client import MailingListClient
+        from parser.mailing_list.ml_resolver import KernelCommitEmailResolver
+        from parser.mailing_list.ml_types import CommitFeatures, MLMatchTier, MLRelationType, SmsgRecord
+
+        pr_mid = "20261016-vfs-7.4-rc1.sync_close-2e203cb16139@brauner"
+        bot_mid = "179248035174.pr-tracker-bot@kernel.org"
+        merge_sha = "f47d223627f80cb7a1eb14c585fe6cb35de5e984"
+        head_sha = "02de8d0c3512108620cae8db0c71fe227f1da5bd"
+        p1_sha = "58aeff92eebcad28da1f01e6d16b04794f7ea4f2"
+
+        pr_rec = SmsgRecord(num=10, tid=1143961, sid=6577450, ds=1700000100,
+                            subject="[GIT PULL 19/19 for v7.4] vfs sync_close",
+                            author="Christian Brauner <brauner@kernel.org>", mids=[pr_mid])
+        bot_rec = SmsgRecord(num=11, tid=1143961, sid=6577450, ds=1700000200,
+                             subject="Re: [GIT PULL 19/19 for v7.4] vfs sync_close",
+                             author="pr-tracker-bot@kernel.org", mids=[bot_mid], references=[pr_mid])
+        bot_body = (
+            "has been merged into torvalds/linux.git:\n"
+            f"https://git.kernel.org/torvalds/c/{merge_sha}\n"
+        )
+
+        class _Store:
+            xap_db = None
+            qp = None
+            def __init__(self, *, include_bot: bool, dup_tag: bool = False):
+                self.include_bot = include_bot
+                self.dup_tag = dup_tag
+            def get_by_mid(self, mid):
+                return {pr_mid: pr_rec, bot_mid: bot_rec}.get(mid)
+            def find_pr_tracker_bot_for_commit(self, sha, limit=5):
+                return [bot_rec] if (self.include_bot and sha == merge_sha) else []
+            def find_pull_requests_by_token(self, tok, limit=10):
+                if self.dup_tag and tok == "vfs-7.4-rc1.sync_close":
+                    pr2 = SmsgRecord(num=12, tid=1143961, sid=6577451, ds=1700000110,
+                                     subject="[GIT PULL] dup", author="A <a@b>", mids=["dup@brauner"])
+                    return [pr_rec, pr2]
+                return [pr_rec]
+            def search_over_subjects(self, pat, limit=20):
+                return []
+            def get_email_detail(self, num):
+                if num == 11:
+                    return {"body": bot_body, "headers": {"in-reply-to": f"<{pr_mid}>"}}
+                return {"body": self.pr_body if hasattr(self, "pr_body") else TestPullRequestParsingAndSearchSafety.SAMPLE_PR_BODY,
+                        "pull_request": {"tag": "vfs-7.4-rc1.sync_close", "head_commit": head_sha}}
+
+        # Tier 1: pr-tracker-bot match
+        feat = CommitFeatures(sha=merge_sha, subject="Merge tag 'vfs-7.4-rc1.sync_close' of git://...",
+                              parents=[p1_sha, head_sha], commit_ts=1700000300, is_merge=True)
+        ctx1 = KernelCommitEmailResolver(_Store(include_bot=True)).resolve(feat)
+        self.assertIsNotNone(ctx1)
+        self.assertEqual(ctx1.matched_tier, int(MLMatchTier.PRTrackerBot))
+        self.assertEqual(ctx1.pull_request.mids[0], pr_mid)
+        self.assertEqual(ctx1.bot_reply.mids[0], bot_mid)
+
+        # Tier 2: PR head_commit == parent 2
+        ctx2 = KernelCommitEmailResolver(_Store(include_bot=False)).resolve(feat)
+        self.assertIsNotNone(ctx2)
+        self.assertEqual(ctx2.matched_tier, int(MLMatchTier.PRHeadCommit))
+        self.assertEqual(ctx2.pull_request.mids[0], pr_mid)
+
+        # Tier 3: Unambiguous merge tag (no head_commit parent match)
+        feat_tag = CommitFeatures(sha=merge_sha, subject="Merge tag 'vfs-7.4-rc1.sync_close' of git://...",
+                                  parents=[p1_sha, "1" * 40], commit_ts=1700000300, is_merge=True)
+        ctx3 = KernelCommitEmailResolver(_Store(include_bot=False)).resolve(feat_tag)
+        self.assertIsNotNone(ctx3)
+        self.assertEqual(ctx3.matched_tier, int(MLMatchTier.PRMergeTag))
+
+        # Tier 3 rejected when ambiguous (>1 PR with same tag)
+        ctx_ambig = KernelCommitEmailResolver(_Store(include_bot=False, dup_tag=True)).resolve(feat_tag)
+        self.assertIsNone(ctx_ambig)
+
+        # Staging preserves matched_tier and stages PRTrackerBot (relation 5)
+        class _TE:
+            def __init__(self):
+                self.rows = []
+            def set(self, _tid, row):
+                self.rows.append(row)
+        te = _TE()
+        staged = MailingListClient.stage_resolved_context(te, 501, ctx1)
+        self.assertEqual(len(staged), 2)
+        self.assertEqual(te.rows[0][3], int(MLRelationType.PullRequest))
+        self.assertEqual(te.rows[0][4], int(MLMatchTier.PRTrackerBot))
+        self.assertEqual(te.rows[1][3], int(MLRelationType.PRTrackerBot))
+        self.assertEqual(te.rows[1][4], int(MLMatchTier.PRTrackerBot))
+
+    def test_parse_query_safe_and_subthread_sid(self) -> None:
+        import parser.mailing_list.ml_store as ml_store
+        from parser.mailing_list.ml_store import PublicInboxLocalStore
+
+        class _QPErr(Exception):
+            pass
+
+        class _FakeXapian:
+            QueryParserError = _QPErr
+            class Query:
+                OP_AND = 1
+                def __init__(self, *args):
+                    self.args = args
+                def empty(self):
+                    return not bool(self.args)
+
+        class _FakeQP:
+            def parse_query(self, q, flags=None):
+                if flags != 0 and ("OR" in q or '"' in q):
+                    raise _QPErr("Syntax: <expression> OR <expression>")
+                return _FakeXapian.Query(q)
+
+        store = object.__new__(PublicInboxLocalStore)
+        store._qp_lock = threading.Lock()
+        store.xap_db = object()
+        store.qp = _FakeQP()
+        orig = (ml_store.xapian, ml_store.HAS_XAPIAN)
+        ml_store.xapian, ml_store.HAS_XAPIAN = _FakeXapian, True
+        try:
+            q_bad = store.parse_query_safe("foo OR")
+            self.assertFalse(q_bad.empty())
+            q_quote = store.parse_query_safe('"unbalanced')
+            self.assertFalse(q_quote.empty())
+        finally:
+            ml_store.xapian, ml_store.HAS_XAPIAN = orig
+
+        # Subthread sid scoping in over.sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            w = over_writer(Path(tmp) / "over.sqlite3")
+            rows = [
+                (1, 100, 100, 10, 10, "[GIT PULL 00/02] vfs", "A <a@k>", "", "cover@k"),
+                (2, 100, 200, 20, 20, "[GIT PULL 01/02] sub1", "A <a@k>", "<cover@k>", "p1@k"),
+                (3, 100, 300, 30, 30, "[GIT PULL 02/02] sub2", "A <a@k>", "<cover@k>", "p2@k"),
+                (4, 100, 300, 40, 40, "Re: [GIT PULL 02/02] sub2", "bot@k", "<p2@k>", "b2@k"),
+            ]
+            w.insert_rows(
+                "over",
+                OVER_COLUMNS,
+                [
+                    (num, tid, sid, ts, ds, zlib.compress(f"{subj}\n{author}\n{refs}\n{mid}\n:deadbeef\n".encode("utf-8")))
+                    for num, tid, sid, ts, ds, subj, author, refs, mid in rows
+                ],
+            )
+            w.insert_rows("id2num", ["id", "num"], [(mid, num) for num, *_mid, mid in rows])
+            w.close()
+            w2 = create_foreign_sqlite(Path(tmp) / "msgmap.sqlite3")
+            w2.create_table("msg_map", {"num": INT(), "mid": TEXT(null=True)}, primary=("num",))
+            w2.insert_rows("msg_map", ["num", "mid"], [(num, mid) for num, *_mid, mid in rows])
+            w2.close()
+            st = PublicInboxLocalStore(Path(tmp))
+            try:
+                self.assertEqual(st.resolve_tid_sid("p2@k"), (100, 300))
+                sub = st.get_thread_messages(100, sid=300)
+                self.assertTrue(sub["subthread"])
+                self.assertEqual(sub["sid"], 300)
+                self.assertEqual(sub["total"], 2)
+                self.assertEqual([m["message_id"] for m in sub["messages"]], ["p2@k", "b2@k"])
+            finally:
+                st.close()
+
+
 if __name__ == "__main__":
     unittest.main()

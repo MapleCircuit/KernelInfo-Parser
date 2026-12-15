@@ -107,6 +107,8 @@ def get_mail_message(
 def get_mail_thread(
     tid: Annotated[int, Query(ge=0)] = 0,
     mid: Annotated[str, Query(max_length=512)] = "",
+    sid: Annotated[int, Query(ge=0)] = 0,
+    subthread: bool = False,
     include_versions: bool = False,
     versions_only: bool = False,
     include_body: bool = False,
@@ -115,15 +117,20 @@ def get_mail_thread(
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict[str, Any]:
-    """Messages of an LKML thread chronologically, with optional versions, bodies, and diffs."""
+    """Messages of an LKML thread (or `sid`/`subthread` slice) chronologically, with optional versions, bodies, and diffs."""
     clean_mid = mid.strip()
     if not tid and not clean_mid:
         raise HTTPException(status_code=400, detail="Provide `tid` or `mid`.")
+    if subthread and not sid and not clean_mid:
+        raise HTTPException(status_code=400, detail="`subthread=true` requires `mid` or `sid`.")
     if versions_only:
         res = mailing_list_service.get_thread_versions(tid, mid_hint=clean_mid)
         return {"repo": get_active_repo_name(), "mode": "versions", **res}
 
-    res = mailing_list_service.get_thread(tid, mid_hint=clean_mid)
+    if sid or subthread:
+        res = mailing_list_service.get_thread(tid, mid_hint=clean_mid, sid=sid, subthread=subthread)
+    else:
+        res = mailing_list_service.get_thread(tid, mid_hint=clean_mid)
     msgs = list(res.get("messages") or [])
     page, total, truncated = paginate_items(msgs, limit, offset)
     if (include_body or include_diff) and page and res.get("available", True):

@@ -715,6 +715,8 @@ class TestMergedCommits(unittest.TestCase):
         db = MockDB(use_global=False)
         with patch_reader(db), patch.object(ms, "get_active_network_id", return_value=4), \
                 patch.object(ms, "indexes_present", return_value=True), \
+                patch.object(ms, "_resolve_mid_tid", return_value=0), \
+                patch.object(ms, "_from_pull_request", return_value=[]), \
                 patch.object(commit_relations, "db_commits_for_mids", return_value={"unmerged@x": []}), \
                 patch("webapp.backend.services.commit_facts.release_badges") as badges_spy, \
                 patch("webapp.backend.services.commit_facts.git_facts") as facts_spy:
@@ -757,3 +759,100 @@ class TestMergedCommits(unittest.TestCase):
         self.assertEqual(len(enriched[1]["body"].encode("utf-8")), 256)
         self.assertTrue(enriched[1].get("diff_truncated"))
         self.assertEqual(len(enriched[1]["diff"].encode("utf-8")), 256)
+
+    def test_subthread_sid_scoping_on_mega_thread(self) -> None:
+        svc = MailingListService(max_email_cache=8, max_thread_cache=8, max_search_cache=8)
+        mock_client = MagicMock()
+        mock_client.resolve_tid.return_value = 1143961
+        mock_client.get_thread.return_value = {
+            "tid": 1143961,
+            "total": 4,
+            "messages": [
+                {"num": 1, "tid": 1143961, "sid": 6577000, "message_id": "cover@brauner", "subject": "[GIT PULL 00/19] vfs", "author": "Brauner", "is_cover": True, "is_pull": True},
+                {"num": 2, "tid": 1143961, "sid": 6577001, "message_id": "pr1@brauner", "subject": "[GIT PULL 01/19] other", "author": "Brauner", "references": ["cover@brauner"], "is_pull": True},
+                {"num": 3, "tid": 1143961, "sid": 6577450, "message_id": "pr19@brauner", "subject": "[GIT PULL 19/19 for v7.4] sync_close", "author": "Brauner", "references": ["cover@brauner"], "is_pull": True},
+                {"num": 4, "tid": 1143961, "sid": 6577450, "message_id": "bot@kernel.org", "subject": "Re: [GIT PULL 19/19 for v7.4] sync_close", "author": "pr-tracker-bot@kernel.org", "references": ["cover@brauner", "pr19@brauner"]},
+            ],
+        }
+        svc._client = mock_client
+
+        full = svc.get_thread(0, mid_hint="pr19@brauner")
+        self.assertEqual(full["total"], 4)
+        scoped = svc.get_thread(0, mid_hint="pr19@brauner", subthread=True)
+        self.assertTrue(scoped["subthread"])
+        self.assertEqual(scoped["sid"], 6577450)
+        self.assertEqual(scoped["thread_total"], 4)
+        self.assertEqual([m["message_id"] for m in scoped["messages"]], ["pr19@brauner", "bot@kernel.org"])
+
+    def test_pr_merged_commits_tiers_and_mid_to_tid(self) -> None:
+        from db_engine import MockDB
+        from tests.db_fixtures import patch_reader
+        from webapp.backend.services import commit_relations
+        from webapp.backend.services import merged_service as ms
+
+        merge_sha = "f47d223627f80cb7a1eb14c585fe6cb35de5e984"
+        head_sha = "02de8d0c3512108620cae8db0c71fe227f1da5bd"
+        pr_mid = "20261016-vfs-7.4-rc1.sync_close-2e203cb16139@brauner"
+        bot_mid = "179248035174.pr-tracker-bot@kernel.org"
+
+        db = MockDB(use_global=False)
+        db.insert_rows("m_commit", ["commit_id", "network_id", "commit_hash", "author_id", "author_date", "committer_id", "committer_date", "subject", "message"], [
+            (10, 4, bytes.fromhex(head_sha), 0, 0, 0, 0, "head", ""),
+            (11, 4, bytes.fromhex(merge_sha), 0, 0, 0, 0, "Merge tag 'vfs-7.4-rc1.sync_close' of git://...", ""),
+        ])
+        db.insert_rows("m_commit_parent", ["commit_id", "parent_commit_id", "parent_idx"], [(11, 9, 0), (11, 10, 1)])
+
+        badges = {merge_sha: {"released": True, "first_tag": "v7.4-rc1", "first_release": "v7.4"}}
+        fake_svc = MailingListService()
+        fake_client = MagicMock()
+        fake_client.resolve_tid.return_value = 1143961
+        fake_client.get_thread.return_value = {
+            "tid": 1143961,
+            "total": 2,
+            "messages": [
+                {"num": 1, "tid": 1143961, "sid": 6577450, "message_id": pr_mid, "subject": "[GIT PULL 19/19 for v7.4] sync_close", "author": "Brauner", "is_pull": True},
+                {"num": 2, "tid": 1143961, "sid": 6577450, "message_id": bot_mid, "subject": "Re: [GIT PULL 19/19 for v7.4] sync_close", "author": "pr-tracker-bot@kernel.org"},
+            ],
+        }
+        pr_detail = {
+            "num": 1, "tid": 1143961, "sid": 6577450, "message_id": pr_mid,
+            "subject": "[GIT PULL 19/19 for v7.4] sync_close", "author": "Brauner", "is_pull": True, "is_patch": False,
+            "pull_request": {"tag": "vfs-7.4-rc1.sync_close", "head_commit": head_sha},
+        }
+        bot_detail = {
+            "num": 2, "tid": 1143961, "sid": 6577450, "message_id": bot_mid,
+            "author": "pr-tracker-bot@kernel.org",
+            "body": f"has been merged into torvalds/linux.git:\nhttps://git.kernel.org/torvalds/c/{merge_sha}\n",
+        }
+        fake_client.get_email_detail.side_effect = lambda k: bot_detail if k == bot_mid else pr_detail
+        fake_svc._client = fake_client
+
+        with patch_reader(db), patch.object(ms, "get_active_network_id", return_value=4), \
+                patch.object(ms, "indexes_present", return_value=True), \
+                patch.object(commit_relations, "db_commits_for_mids", return_value={}), \
+                patch("webapp.backend.services.mailing_list_service.mailing_list_service", fake_svc), \
+                patch("webapp.backend.services.commit_facts.release_badges", return_value=badges):
+            # Tier 1: pr-tracker-bot
+            out_bot = ms.merged_commits(mid=pr_mid)
+            self.assertEqual(out_bot["tid"], 1143961)
+            self.assertEqual(out_bot["source"], "pr_tracker_bot")
+            self.assertEqual(out_bot["commits"][0]["hash"], merge_sha)
+            self.assertEqual(out_bot["commits"][0]["match_tier"], 7)
+
+            # Tier 2: PR head_commit == parent 2 (when no bot reply in thread)
+            fake_svc._thread_cache.clear()
+            fake_svc._email_cache.clear()
+            fake_client.get_thread.return_value = {"tid": 1143961, "total": 1, "messages": [fake_client.get_thread.return_value["messages"][0]]}
+            out_head = ms.merged_commits(mid=pr_mid)
+            self.assertEqual(out_head["source"], "pr_head_commit")
+            self.assertEqual(out_head["commits"][0]["hash"], merge_sha)
+            self.assertEqual(out_head["commits"][0]["match_tier"], 8)
+
+            # Tier 3: Unambiguous merge tag (when head_commit is absent)
+            fake_svc._thread_cache.clear()
+            fake_svc._email_cache.clear()
+            pr_detail["pull_request"] = {"tag": "vfs-7.4-rc1.sync_close"}
+            out_tag = ms.merged_commits(mid=pr_mid)
+            self.assertEqual(out_tag["source"], "pr_merge_tag")
+            self.assertEqual(out_tag["commits"][0]["hash"], merge_sha)
+            self.assertEqual(out_tag["commits"][0]["match_tier"], 9)
