@@ -12,8 +12,10 @@ from parser.mailing_list.ml_patch_parser import (
     COVER_LETTER_RE as _PARSER_COVER_LETTER_RE,
     GIT_PULL_SUBJECT_RE as _PARSER_GIT_PULL_SUBJECT_RE,
     PATCH_SUBJECT_RE as _PARSER_PATCH_SUBJECT_RE,
+    REPLY_SUBJECT_RE as _PARSER_REPLY_SUBJECT_RE,
     extract_pr_tracker_bot_merge,
     extract_pull_request_metadata,
+    is_reply_subject,
 )
 from parser.mailing_list.ml_store import HAS_XAPIAN, PublicInboxLocalStore, xapian
 from parser.mailing_list.ml_types import (
@@ -59,7 +61,7 @@ class KernelCommitEmailResolver:
         re.IGNORECASE,
     )
     GIT_PULL_SUBJECT_RE = _PARSER_GIT_PULL_SUBJECT_RE
-    REPLY_SUBJECT_RE = re.compile(r"^\s*(?:re|aw|fwd?)\s*:", re.IGNORECASE)
+    REPLY_SUBJECT_RE = _PARSER_REPLY_SUBJECT_RE
     PATCH_SUBJECT_RE = _PARSER_PATCH_SUBJECT_RE
 
     PULL_FROM_RE = re.compile(
@@ -77,7 +79,12 @@ class KernelCommitEmailResolver:
 
     @staticmethod
     def extract_patch_metadata(subject: str) -> tuple[int, int, int]:
-        """Extract (version, index, total) from patch subject line."""
+        """Extract (version, index, total) from patch subject line.
+
+        Reply subjects (`Re:` / `Aw:` / `Fw:` / `Fwd:`) retain detected series `version`
+        while returning `(0, 0)` for `(index, total)` so replies are never mistaken for
+        numbered patch submissions.
+        """
         # Version: default 1 unless reroll tag v2, v3, etc. explicitly present (ignoring release tags like "for v7.4")
         version = 1
         for bracket_text in KernelCommitEmailResolver._BRACKET_BLOCK_RE.findall(subject or ""):
@@ -86,6 +93,9 @@ class KernelCommitEmailResolver:
             if v_match:
                 version = int(v_match.group(1))
                 break
+
+        if is_reply_subject(subject):
+            return version, 0, 0
 
         # Index / Total: e.g. [PATCH 2/5] -> (2, 5). Single patch -> (1, 1). Cover letter [0/5] -> (0, 5).
         n_match = KernelCommitEmailResolver.PATCH_NUM_RE.search(subject or "")
@@ -485,7 +495,7 @@ class KernelCommitEmailResolver:
         )
 
         for msg in thread_msgs:
-            if msg.num == patch_msg.num:
+            if msg.num == patch_msg.num or is_reply_subject(msg.subject):
                 continue
             if self.COVER_LETTER_RE.search(msg.subject):
                 ctx.cover_letter = msg

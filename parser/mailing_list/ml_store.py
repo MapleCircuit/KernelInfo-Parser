@@ -398,6 +398,19 @@ class PublicInboxLocalStore:
             logger.debug("Thread count failed for tid %d (sid=%d): %s", tid, sid, exc)
             return 0
 
+    def get_thread_root_num(self, tid: int) -> int:
+        """Article number (`num`) of the earliest non-ghost message in `tid`, or 0."""
+        if tid <= 0:
+            return 0
+        try:
+            row = self.over_db.select_one(
+                "over", ["num"], {"tid": tid, "num": gt(0)}, order_by=["ds", "num"],
+            )
+            return int(row[0]) if row and row[0] else 0
+        except Exception as exc:
+            logger.debug("Thread root lookup failed for tid %d: %s", tid, exc)
+            return 0
+
     def get_thread_by_tid(
         self, tid: int, limit: int = MAX_THREAD_MESSAGES, offset: int = 0, *, sid: int = 0
     ) -> list[SmsgRecord]:
@@ -972,7 +985,7 @@ class PublicInboxLocalStore:
             return None
 
         from datetime import datetime, timezone
-        from parser.mailing_list.ml_patch_parser import classify_mail_subject, parse_patch_from_body
+        from parser.mailing_list.ml_patch_parser import classify_mail_subject, is_reply_subject, parse_patch_from_body
         from parser.mailing_list.ml_resolver import extract_patch_metadata
         import email
         from email import policy
@@ -1019,10 +1032,11 @@ class PublicInboxLocalStore:
             parts = raw_content.split("\n\n", 1)
             body = parts[1] if len(parts) > 1 else raw_content
 
+        is_reply = is_reply_subject(rec.subject)
         subj_flags = classify_mail_subject(rec.subject)
-        patch_info = parse_patch_from_body(body, is_pull=subj_flags["is_pull"])
-        is_pull = bool(subj_flags["is_pull"] or patch_info.get("is_pull"))
-        is_patch = (not is_pull) and bool(patch_info.get("is_patch", False))
+        patch_info = parse_patch_from_body(body, is_pull=subj_flags["is_pull"], is_reply=is_reply)
+        is_pull = (not is_reply) and bool(subj_flags["is_pull"] or patch_info.get("is_pull"))
+        is_patch = (not is_reply) and (not is_pull) and bool(patch_info.get("is_patch", False))
 
         dt_iso = ""
         if rec.ds or rec.ts:
@@ -1032,12 +1046,24 @@ class PublicInboxLocalStore:
                 pass
 
         patch_v, patch_idx, patch_total = extract_patch_metadata(rec.subject)
+        if rec.tid > 0:
+            thread_total = self.count_thread_messages(rec.tid) or 1
+            subthread_total = (self.count_thread_messages(rec.tid, sid=rec.sid) or 1) if rec.sid > 0 else thread_total
+            root_num = self.get_thread_root_num(rec.tid)
+            is_root = (root_num == rec.num) if root_num > 0 else (not rec.references and not headers.get("in-reply-to"))
+        else:
+            thread_total = 1
+            subthread_total = 1
+            is_root = not rec.references and not headers.get("in-reply-to")
 
         primary_mid = rec.mids[0] if rec.mids else ""
         detail_out: dict[str, Any] = {
             "num": rec.num,
             "tid": rec.tid,
             "sid": rec.sid,
+            "thread_total": thread_total,
+            "subthread_total": subthread_total,
+            "is_root": is_root,
             "subject": rec.subject,
             "author": rec.author,
             "timestamp": rec.ds or rec.ts,

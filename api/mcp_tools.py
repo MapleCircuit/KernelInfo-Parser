@@ -248,7 +248,12 @@ class FileSliceArgs(BaseModel):
     start_line: int | None = Field(default=None, ge=1)
     end_line: int | None = Field(default=None, ge=1)
     context: int = Field(default=0, ge=0, le=200, description="Extra lines around symbol.")
-    limit: int = Field(default=100, ge=1, le=500)
+    limit: int = Field(
+        default=100,
+        ge=1,
+        le=500,
+        description="Max lines to return (default 100 when end_line omitted; explicit start_line+end_line allows up to 400).",
+    )
 
     @model_validator(mode="after")
     def _require_path_or_symbol(self) -> FileSliceArgs:
@@ -266,7 +271,7 @@ def _handle_get_file_slice(
     start_line: int | None = None,
     end_line: int | None = None,
     context: int = 0,
-    limit: int = 100,
+    limit: int | None = 100,
 ) -> dict[str, Any]:
     if symbol:
         res = v1_module.get_nodemap_source(
@@ -284,12 +289,16 @@ def _handle_get_file_slice(
         return out
     if not path:
         raise HTTPException(status_code=400, detail="Provide `path` or `symbol`.")
+    if limit is None:
+        eff_limit = None if (start_line is not None and end_line is not None) else 100
+    else:
+        eff_limit = limit
     return v1_module.get_file_slice(
         path=path,
         version=version,
         start_line=start_line or 1,
         end_line=end_line,
-        limit=limit,
+        limit=eff_limit,
     )
 
 
@@ -566,7 +575,11 @@ class GetCommitArgs(BaseModel):
     )
     context: int = Field(default=3, ge=0, le=20, description="Diff context lines.")
     path: str | None = Field(default=None, max_length=512, description="Filter diff path.")
-    verbose: bool = Field(default=False, description="Skip compact projection.")
+    include_body: bool = Field(
+        default=False,
+        description="Include bounded commit bodies on merged_commits (<=2 KiB each, 48 KiB total cap).",
+    )
+    verbose: bool = Field(default=False, description="Skip compact projection (keeps structured diff line arrays and duplicate fields).")
     limit: int = Field(default=25, ge=1, le=200, description="Max diff files or merged_commits.")
     offset: int = Field(default=0, ge=0)
 
@@ -577,6 +590,7 @@ def _handle_get_commit(
     include: list[str] | None = None,
     context: int = 3,
     path: str | None = None,
+    include_body: bool = False,
     limit: int = 25,
     offset: int = 0,
 ) -> dict[str, Any]:
@@ -596,8 +610,11 @@ def _handle_get_commit(
     if "released" in inc:
         out["released"] = _unwrap_sub_response(v1_module.get_commit_released(commit_hash=commit_hash))
     if "merged_commits" in inc:
+        mc_kwargs: dict[str, Any] = {"commit_hash": commit_hash, "limit": limit, "offset": offset}
+        if include_body:
+            mc_kwargs["include_body"] = True
         out["merged_commits"] = _unwrap_sub_response(
-            v1_module.get_commit_merged_commits(commit_hash=commit_hash, limit=limit, offset=offset)
+            v1_module.get_commit_merged_commits(**mc_kwargs)
         )
     return out
 
@@ -1036,20 +1053,25 @@ class GetMailArgs(BaseModel):
         default="message",
         description="message (by mid/mids/nums), thread (by tid/mid), or merged (mainline commits).",
     )
-    mid: str = Field(default="", max_length=512, description="Message-ID or article number.")
+    mid: str = Field(default="", max_length=512, description="Message-ID or article number (message/thread/merged).")
     mids: list[str] | None = Field(default=None, max_length=50, description="Batch of Message-IDs or article numbers (message).")
     nums: list[int] | None = Field(default=None, max_length=50, description="Batch of article numbers (message).")
     tid: int = Field(default=0, ge=0, description="Thread ID (thread/merged).")
     sid: int = Field(default=0, ge=0, description="Subthread ID to scope thread results (thread).")
-    subthread: bool = Field(default=False, description="Scope thread results to the subthread of `mid`/`sid` (thread).")
+    subthread: bool = Field(default=False, description="Scope thread results to the subthread of `mid`/`sid` (thread; use for non-root `mid`).")
     include_versions: bool = Field(default=False, description="Include series versions (thread).")
     versions_only: bool = Field(default=False, description="Only series versions (thread).")
     include_body: bool = Field(default=False, description="Include message bodies (thread).")
     include_diff: bool = Field(default=False, description="Include patch diffs (thread).")
-    include_merged: bool = Field(default=False, description="Include merged mainline commits and release summary (thread).")
+    include_merged: bool = Field(default=False, description="Include merged mainline commits and release summary (message/thread).")
     strip_quotes: bool = Field(default=False, description="Strip quoted reply text from non-patch replies (thread).")
     max_bytes: int | None = Field(default=None, ge=256, le=262144, description="Per-message byte cap for body/diff.")
-    max_total_bytes: int | None = Field(default=None, ge=256, le=4194304, description="Cumulative byte budget across thread bodies/diffs (thread).")
+    max_total_bytes: int | None = Field(
+        default=None,
+        ge=256,
+        le=4194304,
+        description="Cumulative byte budget across thread bodies/diffs (thread; defaults to 49152 / 48 KiB).",
+    )
     include_raw: bool = Field(default=False, description="Include raw RFC822 text (message).")
     include_headers: Literal["essential", "all"] = Field(default="essential", description="Header set (message).")
     verbose: bool = Field(default=False, description="Skip compact projection.")
@@ -1115,6 +1137,8 @@ def _handle_get_mail(
         msg_kwargs["nums"] = nums
     if max_bytes is not None:
         msg_kwargs["max_bytes"] = max_bytes
+    if include_merged and not has_batch:
+        msg_kwargs["include_merged"] = True
     return v1_module.get_mail_message(**msg_kwargs)
 
 
@@ -1801,7 +1825,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="get_file_slice",
         title="File slice",
-        description="Source line range of `path` or definition span of `symbol` with optional `context` (`version` defaults to active repo's latest release/ref).",
+        description="Source line range of `path` (default limit 100; explicit `start_line`+`end_line` up to 400) or definition span of `symbol` with optional `context` (`version` defaults to active repo's latest release/ref).",
         rest_path="/api/v1/file",
         model=FileSliceArgs,
         handler=_handle_get_file_slice,
@@ -1841,7 +1865,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="get_commit",
         title="Commit detail",
-        description="Commit metadata/files; optionally bundle diff, relations, release tags, and merged_commits.",
+        description="Commit metadata/files; optionally bundle diff (compact unified hunks unless verbose=true), relations, release tags, and merged_commits.",
         rest_path="/api/v1/commits/{commit_hash}",
         model=GetCommitArgs,
         handler=_handle_get_commit,
@@ -1911,7 +1935,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="get_mail",
         title="Get mail",
-        description="LKML message(s), thread (optional bodies/diffs/versions), or merged commits.",
+        description="LKML message(s) (thread-shape hints, optional include_merged), thread (48 KiB default cap with include_body/include_diff; subthread=true for non-root mid), or merged commits (by mid/tid).",
         rest_path="/api/v1/mail/message",
         model=GetMailArgs,
         handler=_handle_get_mail,

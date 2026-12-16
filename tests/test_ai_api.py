@@ -240,6 +240,25 @@ class TestAiApiEndpoints(unittest.TestCase):
         self.assertEqual(r_exact.status_code, 200)
         self.assertFalse(r_exact.json()["truncated"])
 
+        # Explicit start_line + end_line without limit honors up to 400 lines (instead of clipping at 200)
+        long_file = "\n".join(f"int line_{i} = {i};" for i in range(1, 501))
+        with patch.object(v1_router._fs_service, "get_file", return_value={"version": "v3.0", "content": long_file}):
+            r_350 = self.client.get("/api/v1/file?path=kernel/long.c&start_line=1&end_line=350", headers=self.auth).json()
+            self.assertEqual((r_350["start_line"], r_350["end_line"]), (1, 350))
+            self.assertFalse(r_350["truncated"])
+
+            r_450 = self.client.get("/api/v1/file?path=kernel/long.c&start_line=1&end_line=450", headers=self.auth).json()
+            self.assertEqual((r_450["start_line"], r_450["end_line"]), (1, 400))
+            self.assertTrue(r_450["truncated"])
+
+            r_default = self.client.get("/api/v1/file?path=kernel/long.c&start_line=1", headers=self.auth).json()
+            self.assertEqual((r_default["start_line"], r_default["end_line"]), (1, 200))
+            self.assertTrue(r_default["truncated"])
+
+            r_explicit_lim = self.client.get("/api/v1/file?path=kernel/long.c&start_line=1&end_line=350&limit=50", headers=self.auth).json()
+            self.assertEqual((r_explicit_lim["start_line"], r_explicit_lim["end_line"]), (1, 50))
+            self.assertTrue(r_explicit_lim["truncated"])
+
         # Traversal and bad revision rejected with 400
         self.assertEqual(self.client.get("/api/v1/file?path=../etc/passwd", headers=self.auth).status_code, 400)
         self.assertEqual(self.client.get("/api/v1/file?path=kernel/foo.c&version=-bad", headers=self.auth).status_code, 400)
@@ -624,13 +643,14 @@ class TestAiApiEndpoints(unittest.TestCase):
                 "limit": 50,
                 "offset": 0,
                 "truncated": False,
-                "commits": [{"commit_hash": "1" * 40, "subject": "c1", "is_merge": False, "summary": "s"}],
+                "commits": [{"commit_hash": "1" * 40, "subject": "c1", "is_merge": False, "summary": "s", "body": "Full body."}],
             },
-        ):
-            r_mc = self.client.get(f"/api/v1/commits/{merge_sha}/merged_commits", headers=self.auth)
+        ) as mc_mock:
+            r_mc = self.client.get(f"/api/v1/commits/{merge_sha}/merged_commits?include_body=true", headers=self.auth)
         self.assertEqual(r_mc.status_code, 200)
         self.assertTrue(r_mc.json()["is_merge"])
-        self.assertEqual(r_mc.json()["commits"][0]["commit_hash"], "1" * 40)
+        self.assertTrue(mc_mock.call_args.kwargs.get("include_body"))
+        self.assertEqual(r_mc.json()["commits"][0]["body"], "Full body.")
 
         with patch(
             "webapp.backend.services.mailing_list_service.mailing_list_service.get_thread",
@@ -1217,10 +1237,11 @@ class TestAiApiEndpoints(unittest.TestCase):
             self.assertEqual(r_ms.json()["repo"], "linux")
             self.assertEqual(r_ms.json()["results"][0]["message_id"], "msg1@example.com")
 
-            r_mm = self.client.get("/api/v1/mail/message?mid=msg1@example.com", headers=self.auth)
+            r_mm = self.client.get("/api/v1/mail/message?mid=msg1@example.com&include_merged=true", headers=self.auth)
             self.assertEqual(r_mm.status_code, 200)
             self.assertEqual(r_mm.json()["repo"], "linux")
             self.assertEqual(r_mm.json()["body"], "Hello")
+            self.assertEqual(r_mm.json()["merged"]["commits"][0]["sha"], self.linux_sha)
 
             self.assertEqual(self.client.get("/api/v1/mail/thread", headers=self.auth).status_code, 400)
             r_mt = self.client.get("/api/v1/mail/thread?tid=42&include_versions=true&include_merged=true", headers=self.auth)
@@ -1255,6 +1276,42 @@ class TestAiApiEndpoints(unittest.TestCase):
             self.assertEqual(r_mrg.status_code, 200)
             self.assertEqual(r_mrg.json()["repo"], "linux")
             self.assertEqual(r_mrg.json()["commits"][0]["sha"], self.linux_sha)
+
+        # 2b. /api/v1/mail/thread default 48 KiB cap + non-root mid subthread hint
+        multi_subthread = {
+            "available": True,
+            "tid": 777,
+            "total": 3,
+            "messages": [
+                {"num": 1, "tid": 777, "sid": 10, "message_id": "root@k.org", "subject": "[GIT PULL 00/02] top", "is_pull": True},
+                {"num": 2, "tid": 777, "sid": 20, "message_id": "pr1@k.org", "subject": "[GIT PULL 01/02] sub1", "is_pull": True},
+                {"num": 3, "tid": 777, "sid": 30, "message_id": "pr2@k.org", "subject": "[GIT PULL 02/02] sub2", "is_pull": True},
+            ],
+        }
+        big_batch = {
+            "available": True,
+            "requested": 3,
+            "total": 3,
+            "missing": [],
+            "messages": [
+                {"available": True, "num": 1, "message_id": "root@k.org", "is_pull": True, "is_patch": False, "is_cover": False, "body": "A" * 30000, "diff": None},
+                {"available": True, "num": 2, "message_id": "pr1@k.org", "is_pull": True, "is_patch": False, "is_cover": False, "body": "B" * 30000, "diff": None},
+                {"available": True, "num": 3, "message_id": "pr2@k.org", "is_pull": True, "is_patch": False, "is_cover": False, "body": "C" * 30000, "diff": None},
+            ],
+        }
+        with patch("webapp.backend.services.mailing_list_service.mailing_list_service.get_thread", return_value=multi_subthread), patch(
+            "webapp.backend.services.mailing_list_service.mailing_list_service.get_messages_batch", return_value=big_batch
+        ):
+            r_cap = self.client.get("/api/v1/mail/thread?mid=pr2@k.org&include_body=true", headers=self.auth)
+            self.assertEqual(r_cap.status_code, 200)
+            cap_json = r_cap.json()
+            self.assertTrue(cap_json["truncated"])
+            self.assertTrue(cap_json["budget_truncated"])
+            self.assertEqual(cap_json["max_total_bytes"], 49152)
+            self.assertGreaterEqual(cap_json["truncated_count"], 1)
+            self.assertLessEqual(cap_json["total_bytes"], 49152)
+            self.assertIn("subthread=true", cap_json["hint"])
+            self.assertIn("sid=30", cap_json["hint"])
 
         # 3. Kconfig & Kbuild endpoints (graph, solve, defconfigs, history, kbuild)
         with patch.object(v1_router._kconfig_service, "get_graph", return_value={

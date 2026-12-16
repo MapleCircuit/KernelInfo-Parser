@@ -60,6 +60,7 @@ MAX_DIFF_LINE_CHARS = 400
 # Cap on a commit file list resolved live from Git (a merge of a long branch touches thousands)
 MAX_COMMIT_FILE_ROWS = 5000
 COMMIT_BODY_MAX_BYTES = 2048
+MERGED_COMMITS_BODY_MAX_TOTAL_BYTES = 49152
 _TRAILER_LINE_RE = re.compile(
     r"^(?:Signed-off-by|Reviewed-by|Acked-by|Tested-by|Reported-by|Suggested-by|"
     r"Co-developed-by|Cc|Fixes|Link|Message-Id|Closes|Lore|Change-Id):",
@@ -1478,6 +1479,7 @@ class GitService:
         *,
         limit: int = 50,
         offset: int = 0,
+        include_body: bool = False,
     ) -> dict[str, Any]:
         """Return commits introduced by a merge commit (`^parent1 parent2...`), or an empty list for non-merges."""
         ref = (commit or "").strip()
@@ -1546,11 +1548,13 @@ class GitService:
             raise HTTPException(status_code=400, detail=(err.strip().splitlines() or ["git log failed"])[-1][:300])
 
         items: list[dict[str, Any]] = []
+        raw_bodies: list[str] = []
         for rec in out.split("\x1e"):
             parts = rec.strip("\n").split("\x1f")
             if len(parts) < 6 or not _FULL_SHA_RE.fullmatch(parts[0]):
                 continue
             raw_b = parts[6] if len(parts) > 6 else ""
+            raw_bodies.append(raw_b)
             items.append({
                 "commit_hash": parts[0],
                 "subject": parts[4],
@@ -1563,12 +1567,41 @@ class GitService:
 
         truncated = len(items) > limit
         items = items[:limit]
-        total = offset + len(items) + (1 if truncated else 0)
+        raw_bodies = raw_bodies[:limit]
+        bodies_truncated = False
+        used_body_bytes = 0
+        if include_body:
+            for item, raw_b in zip(items, raw_bodies):
+                body_txt, body_trunc, body_len = format_commit_body(
+                    raw_b, subject=item["subject"], max_bytes=COMMIT_BODY_MAX_BYTES
+                )
+                remaining = MERGED_COMMITS_BODY_MAX_TOTAL_BYTES - used_body_bytes
+                if remaining <= 0:
+                    if body_len > 0:
+                        item["body_truncated"] = True
+                        item["body_bytes"] = body_len
+                        bodies_truncated = True
+                    else:
+                        item["body"] = ""
+                    continue
+                if len(body_txt.encode("utf-8")) > remaining:
+                    body_txt, _, _ = truncate_utf8(body_txt, remaining)
+                    body_trunc = True
+                    bodies_truncated = True
+                item["body"] = body_txt
+                used_body_bytes += len(body_txt.encode("utf-8"))
+                if body_trunc:
+                    item["body_truncated"] = True
+                    item["body_bytes"] = body_len
+            if bodies_truncated:
+                truncated = True
+
+        total = offset + len(items) + (1 if len(raw_bodies) == limit and truncated and not bodies_truncated else 0)
         c_out, _, c_rc = self.run_git(["rev-list", "--count", *range_args], timeout=10)
         if c_rc == 0 and c_out.strip().isdigit():
             total = int(c_out.strip())
 
-        return {
+        payload: dict[str, Any] = {
             "commit_hash": sha,
             "is_merge": True,
             "base_parent": parents[0],
@@ -1579,6 +1612,13 @@ class GitService:
             "truncated": truncated,
             "commits": items,
         }
+        if include_body:
+            payload["body_max_bytes"] = COMMIT_BODY_MAX_BYTES
+            payload["body_max_total_bytes"] = MERGED_COMMITS_BODY_MAX_TOTAL_BYTES
+            payload["body_total_bytes"] = used_body_bytes
+            if bodies_truncated:
+                payload["bodies_truncated"] = True
+        return payload
 
     def get_commit_diff(self, commit: str, context: int = 3, path: str | None = None) -> dict[str, Any]:
         """Structured unified diff of one commit against its first parent (root commits diff against the empty tree).

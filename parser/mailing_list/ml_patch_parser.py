@@ -16,6 +16,7 @@ TRIPLE_PLUS_RE = re.compile(r"^\+\+\+\s+(?:b/(.+)|\S+)")
 GIT_PULL_SUBJECT_RE = re.compile(r"\[(?:[^\]]*\bGIT\s+PULL\b|\s*PULL(?:\s|\]))", re.IGNORECASE)
 PATCH_SUBJECT_RE = re.compile(r"\[[^\]]*\bpatch\b", re.IGNORECASE)
 COVER_LETTER_RE = re.compile(r"\[[^\]]*\b0+/\d+[^\]]*\]")
+REPLY_SUBJECT_RE = re.compile(r"^\s*(?:re|aw|fwd?)\s*:", re.IGNORECASE)
 
 _PR_BASE_RE = re.compile(r"The following changes since commit\s+([0-9a-fA-F]{12,40})\b", re.IGNORECASE)
 _PR_HEAD_RE = re.compile(r"for you to fetch changes up to\s+([0-9a-fA-F]{12,40})\b", re.IGNORECASE)
@@ -66,9 +67,16 @@ def extract_review_trailers(body: str) -> list[dict[str, str]]:
     return out
 
 
+def is_reply_subject(subject: str) -> bool:
+    """True when `subject` starts with a reply or forward prefix (`Re:`, `Aw:`, `Fw:`, `Fwd:`)."""
+    return bool(REPLY_SUBJECT_RE.match(subject or ""))
+
+
 def classify_mail_subject(subject: str) -> dict[str, bool]:
     """Classify an LKML subject consistently into is_pull, is_cover, and is_patch."""
     subj = subject or ""
+    if is_reply_subject(subj):
+        return {"is_pull": False, "is_cover": False, "is_patch": False}
     is_pull = bool(GIT_PULL_SUBJECT_RE.search(subj))
     is_cover = bool(COVER_LETTER_RE.search(subj))
     is_patch = (not is_pull) and bool(PATCH_SUBJECT_RE.search(subj))
@@ -170,21 +178,42 @@ def _is_combined_diff_block(lines: list[str], minus_idx: int) -> bool:
     return False
 
 
-def parse_patch_from_body(body_text: str, *, is_pull: bool = False) -> dict[str, Any]:
+def parse_patch_from_body(
+    body_text: str,
+    *,
+    is_pull: bool = False,
+    is_reply: bool = False,
+) -> dict[str, Any]:
     """Parse email body into text commentary and structured file diffs.
 
     Pull requests (`is_pull=True` or `git request-pull` blocks) never split or truncate
     on inline conflict diffs (`diff --cc`, `diff --combined`, or prose illustrations) and
     return `is_patch=False`, `is_pull=True`, and optional `pull_request` metadata.
+    Reply messages (`is_reply=True`) never get classified as patch or pull-request
+    submissions even when quoting diff snippets or pull-request blocks.
     """
     if not body_text:
         return {
             "is_patch": False,
-            "is_pull": bool(is_pull),
+            "is_pull": bool(is_pull and not is_reply),
             "body": "",
             "diff": None,
             "pull_request": None,
             "review_trailers": [],
+        }
+
+    if is_reply:
+        return {
+            "is_patch": False,
+            "is_pull": False,
+            "body": body_text,
+            "commit_message": body_text,
+            "commentary": "",
+            "diffstat": "",
+            "base_commit": None,
+            "diff": None,
+            "pull_request": None,
+            "review_trailers": extract_review_trailers(body_text),
         }
 
     pull_request = extract_pull_request_metadata(body_text)

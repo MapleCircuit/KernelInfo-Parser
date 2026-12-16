@@ -439,7 +439,7 @@ def _from_pull_request(mid: str, tid: int) -> list[dict[str, Any]]:
     return []
 
 
-def merged_commits(mid: str = "", tid: int = 0) -> dict[str, Any]:
+def merged_commits(mid: str = "", tid: int = 0, *, scope_to_mid: bool = False) -> dict[str, Any]:
     mid = clean_mid(mid)
     explicit_tid = int(tid or 0)
     tid = explicit_tid
@@ -448,6 +448,16 @@ def merged_commits(mid: str = "", tid: int = 0) -> dict[str, Any]:
     commits: list[dict[str, Any]] = []
     source = "db"
     use_db = False
+
+    def _mid_is_cover(target_mid: str) -> bool:
+        if not target_mid:
+            return False
+        try:
+            from webapp.backend.services.mailing_list_service import mailing_list_service
+            detail = mailing_list_service.get_message(target_mid)
+            return bool(isinstance(detail, dict) and detail.get("available") and detail.get("is_cover"))
+        except Exception:  # noqa: BLE001
+            return False
 
     def _run_db_probes(reader: Any, network_id: int, probes: list[dict[str, Any]]) -> list[dict[str, Any]]:
         rows_out: list[dict[str, Any]] = []
@@ -483,15 +493,18 @@ def merged_commits(mid: str = "", tid: int = 0) -> dict[str, Any]:
             # Query indexed columns separately so MariaDB uses commit_email_tid_idx / commit_email_mid_idx directly
             # instead of scanning on a cross-column OR predicate.
             probes: list[dict[str, Any]] = []
-            if tid:
-                probes.append({"e.thread_id": tid})
-            if mid:
+            if mid and scope_to_mid:
                 probes.append({"e.message_id": mid})
+            else:
+                if tid:
+                    probes.append({"e.thread_id": tid})
+                if mid:
+                    probes.append({"e.message_id": mid})
             raw_db_rows = _run_db_probes(reader, network_id, probes)
             # If mid-only lookup landed on cover-letter (patch_idx=0) rows, also probe the discovered thread_id
             # so each commit gets its per-patch (patch_idx >= 1) attribution rather than collapsing onto cover.
             if (
-                tid == 0
+                (tid == 0 or scope_to_mid)
                 and mid
                 and raw_db_rows
                 and not any(r["relation"] in ("pull", "pr_tracker_bot") for r in raw_db_rows)
@@ -500,15 +513,16 @@ def merged_commits(mid: str = "", tid: int = 0) -> dict[str, Any]:
                     or all((r.get("patch_idx") or 0) == 0 for r in raw_db_rows)
                 )
             ):
-                discovered_tid = next((int(r["thread_id"]) for r in raw_db_rows if r.get("thread_id")), 0)
+                discovered_tid = tid or next((int(r["thread_id"]) for r in raw_db_rows if r.get("thread_id")), 0)
                 if discovered_tid > 0:
                     tid = discovered_tid
                     raw_db_rows.extend(_run_db_probes(reader, network_id, [{"e.thread_id": discovered_tid}]))
-            elif tid == 0 and mid and not raw_db_rows:
-                resolved_tid = _resolve_mid_tid(mid)
-                if resolved_tid > 0:
-                    tid = resolved_tid
-                    raw_db_rows = _run_db_probes(reader, network_id, [{"e.thread_id": resolved_tid}])
+            elif mid and not raw_db_rows and (tid == 0 or scope_to_mid):
+                if not scope_to_mid or _mid_is_cover(mid):
+                    resolved_tid = tid or _resolve_mid_tid(mid)
+                    if resolved_tid > 0:
+                        tid = resolved_tid
+                        raw_db_rows = _run_db_probes(reader, network_id, [{"e.thread_id": resolved_tid}])
 
             if raw_db_rows:
                 # When PR rows (relation 4) exist for a mid query, identify merge commits so we prefer the merge
@@ -528,7 +542,7 @@ def merged_commits(mid: str = "", tid: int = 0) -> dict[str, Any]:
 
     if not commits:
         source = "trailers"
-        commits = _from_trailers(mid, tid)
+        commits = _from_trailers(mid, tid, scope_to_mid=True) if (scope_to_mid and mid) else _from_trailers(mid, tid)
     else:
         best_db: dict[str, dict[str, Any]] = {}
         for c in sorted(commits, key=_commit_rank):
@@ -537,7 +551,7 @@ def merged_commits(mid: str = "", tid: int = 0) -> dict[str, Any]:
             c.get("relation") == "cover" or (c.get("relation") == "patch" and not c.get("patch_idx"))
             for c in best_db.values()
         ):
-            trailer_commits = _from_trailers(mid, tid)
+            trailer_commits = _from_trailers(mid, tid, scope_to_mid=True) if (scope_to_mid and mid) else _from_trailers(mid, tid)
             if trailer_commits:
                 commits = [*commits, *trailer_commits]
 
@@ -604,7 +618,7 @@ def _classify_trailer_message(msg: dict[str, Any] | None) -> tuple[str, int, int
     return ("patch", patch_version, patch_idx, patch_total, is_reply)
 
 
-def _from_trailers(mid: str, tid: int) -> list[dict[str, Any]]:
+def _from_trailers(mid: str, tid: int, *, scope_to_mid: bool = False) -> list[dict[str, Any]]:
     from webapp.backend.services import commit_relations
 
     eff_tid = int(tid or 0)
@@ -612,7 +626,26 @@ def _from_trailers(mid: str, tid: int) -> list[dict[str, Any]]:
         eff_tid = _resolve_mid_tid(mid)
     mids = [mid] if mid else []
     msg_meta: dict[str, dict[str, Any]] = {}
-    if eff_tid:
+    expand_thread = not (scope_to_mid and mid)
+    if scope_to_mid and mid:
+        try:
+            from webapp.backend.services.mailing_list_service import mailing_list_service
+
+            detail = mailing_list_service.get_message(mid)
+            if isinstance(detail, dict) and detail.get("available"):
+                for alias in detail.get("mids") or ():
+                    c_alias = clean_mid(str(alias or ""))
+                    if c_alias:
+                        mids.append(c_alias)
+                        msg_meta.setdefault(commit_relations.normalize_mid(c_alias), detail)
+                msg_meta.setdefault(commit_relations.normalize_mid(mid), detail)
+                if detail.get("tid") and eff_tid <= 0:
+                    eff_tid = int(detail["tid"])
+                if detail.get("is_cover"):
+                    expand_thread = True
+        except Exception:  # noqa: BLE001
+            pass
+    if eff_tid and expand_thread:
         try:
             from webapp.backend.services.mailing_list_service import (
                 mailing_list_service,

@@ -325,10 +325,17 @@ def get_commit_merged_commits(
     commit_hash: str,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
+    include_body: Annotated[
+        bool,
+        Query(description="Include bounded commit body text (<=2 KiB each, 48 KiB total cap) on merged commits."),
+    ] = False,
 ) -> dict[str, Any]:
     """Bounded list of commits introduced by a merge commit (`^parent1 parent2...`); empty for non-merges."""
     safe_rev(commit_hash, "commit")
-    return {"repo": get_active_repo_name(), **_git_service.get_merged_commits(commit_hash, limit=limit, offset=offset)}
+    kw: dict[str, Any] = {"limit": limit, "offset": offset}
+    if include_body:
+        kw["include_body"] = True
+    return {"repo": get_active_repo_name(), **_git_service.get_merged_commits(commit_hash, **kw)}
 
 
 @router.get("/blame", dependencies=[Depends(require_feature("commits"))])

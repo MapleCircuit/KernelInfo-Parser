@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from api.config import (
     DEFAULT_MAIL_MAX_BYTES,
+    DEFAULT_MAIL_THREAD_MAX_TOTAL_BYTES,
     get_active_repo_name,
     get_api_server_config,
     paginate_items,
@@ -69,8 +70,9 @@ def get_mail_message(
     mids: Annotated[list[str] | None, Query()] = None,
     nums: Annotated[list[int] | None, Query()] = None,
     max_bytes: Annotated[int | None, Query(ge=256, le=262144)] = None,
+    include_merged: bool = False,
 ) -> dict[str, Any]:
-    """Full LKML email headers, body, patch diffs, and RFC822 payload by `mid`, or batched by `mids`/`nums`."""
+    """Full LKML email headers, body, patch diffs, thread-shape hints, optional merged commits, and RFC822 payload."""
     batch_targets: list[str | int] = []
     if mids:
         batch_targets.extend(m.strip() for m in mids if str(m).strip())
@@ -100,7 +102,42 @@ def get_mail_message(
             if diff_trunc:
                 out["diff_truncated"] = True
                 out["diff_bytes"] = diff_len
+    if include_merged and out.get("available", not out.get("error")):
+        msg_mid = str(out.get("message_id") or clean_mid).strip("<> ")
+        resolved_tid = int(out.get("tid") or 0)
+        if msg_mid or resolved_tid:
+            out["merged"] = merged_commits(msg_mid, resolved_tid, scope_to_mid=True)
     return out
+
+
+def _build_subthread_hint(msgs: list[dict[str, Any]], clean_mid: str, total_cap: int) -> str:
+    """Return a concise `subthread=true` hint when a non-root `mid` in a multi-subthread thread hits budget."""
+    if not msgs or not clean_mid:
+        return ""
+    sids = {int(m.get("sid") or 0) for m in msgs if int(m.get("sid") or 0) > 0}
+    if len(sids) <= 1:
+        return ""
+    mid_low = clean_mid.strip("<> ").lower()
+    root_mid_low = str(msgs[0].get("message_id") or "").strip("<> ").lower()
+    if root_mid_low and mid_low == root_mid_low:
+        return ""
+    target_msg = next(
+        (
+            m for m in msgs
+            if (
+                str(m.get("message_id") or "").strip("<> ").lower() == mid_low
+                or any(str(x).strip("<> ").lower() == mid_low for x in (m.get("mids") or ()))
+                or str(m.get("num") or "") == clean_mid
+            )
+        ),
+        None,
+    )
+    if target_msg is None or target_msg is msgs[0]:
+        return ""
+    target_sid = int(target_msg.get("sid") or 0)
+    if target_sid <= 0:
+        return ""
+    return f"Cumulative {total_cap}-byte cap reached; pass subthread=true (sid={target_sid}) to scope to this subthread."
 
 
 @router.get("/mail/thread", dependencies=[Depends(require_feature("mail"))])
@@ -137,18 +174,18 @@ def get_mail_thread(
     msgs = list(res.get("messages") or [])
     page, total, truncated = paginate_items(msgs, limit, offset)
     budget_info: dict[str, Any] = {}
+    eff_total_bytes = max_total_bytes if max_total_bytes is not None else DEFAULT_MAIL_THREAD_MAX_TOTAL_BYTES
     if (include_body or include_diff) and page and res.get("available", True):
         cap = max_bytes if max_bytes is not None else _default_mail_max_bytes()
         enrich_kwargs: dict[str, Any] = {
             "include_body": include_body,
             "include_diff": include_diff,
             "max_bytes": cap,
+            "max_total_bytes": eff_total_bytes,
+            "budget_info": budget_info,
         }
         if strip_quotes:
             enrich_kwargs["strip_quotes"] = True
-        if max_total_bytes is not None:
-            enrich_kwargs["max_total_bytes"] = max_total_bytes
-            enrich_kwargs["budget_info"] = budget_info
         page = mailing_list_service.enrich_thread_messages(page, **enrich_kwargs)
         if budget_info.get("truncated"):
             truncated = True
@@ -163,13 +200,23 @@ def get_mail_thread(
     }
     if include_body or include_diff:
         out["max_bytes"] = max_bytes if max_bytes is not None else _default_mail_max_bytes()
-        if max_total_bytes is not None:
-            out["max_total_bytes"] = max_total_bytes
+        out["max_total_bytes"] = eff_total_bytes
+        if budget_info.get("truncated"):
+            out["budget_truncated"] = True
+            out["truncated_count"] = int(budget_info.get("truncated_count") or 0)
+            out["total_bytes"] = int(budget_info.get("total_bytes") or 0)
+            if not subthread and not sid and clean_mid:
+                hint = _build_subthread_hint(msgs, clean_mid, eff_total_bytes)
+                if hint:
+                    out["hint"] = hint
     resolved_tid = int(res.get("thread_id") or res.get("tid") or tid or 0)
     if include_versions:
         out["versions"] = mailing_list_service.get_thread_versions(resolved_tid, mid_hint=clean_mid)
     if include_merged and res.get("available", True) and (resolved_tid or clean_mid):
-        out["merged"] = merged_commits(clean_mid, resolved_tid)
+        if subthread and clean_mid:
+            out["merged"] = merged_commits(clean_mid, resolved_tid, scope_to_mid=True)
+        else:
+            out["merged"] = merged_commits(clean_mid, resolved_tid)
     return out
 
 
@@ -182,5 +229,15 @@ def get_mail_merged_commits(
     clean_mid = mid.strip()
     if not tid and not clean_mid:
         raise HTTPException(status_code=400, detail="Provide `mid` or `tid`.")
-    res = merged_commits(clean_mid, tid)
+    resolved_mid = clean_mid
+    if resolved_mid and resolved_mid.isdigit():
+        msg_info = mailing_list_service.get_message(resolved_mid)
+        if msg_info.get("available") and msg_info.get("message_id"):
+            resolved_mid = str(msg_info["message_id"])
+            if not tid and msg_info.get("tid"):
+                tid = int(msg_info["tid"])
+    if resolved_mid:
+        res = merged_commits(resolved_mid, tid, scope_to_mid=True)
+    else:
+        res = merged_commits("", tid)
     return {"repo": get_active_repo_name(), **res}

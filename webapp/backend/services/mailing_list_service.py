@@ -202,7 +202,9 @@ def _drop_future_dated(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _is_series_message(msg: dict[str, Any]) -> bool:
-    """True when the message is itself a patch, cover letter or pull request."""
+    """True when the message is itself a patch, cover letter or pull request (never a `Re:` reply)."""
+    if _REPLY_PREFIX_RE.match(str(msg.get("subject") or "")):
+        return False
     return bool(msg.get("is_patch") or msg.get("is_cover") or msg.get("is_pull"))
 
 
@@ -537,6 +539,7 @@ class MailingListService:
         if (not include_body and not include_diff) or not messages:
             if budget_info is not None:
                 budget_info["truncated"] = False
+                budget_info["truncated_count"] = 0
                 budget_info["total_bytes"] = 0
             return messages
         targets: list[str] = []
@@ -549,6 +552,7 @@ class MailingListService:
         if not targets:
             if budget_info is not None:
                 budget_info["truncated"] = False
+                budget_info["truncated_count"] = 0
                 budget_info["total_bytes"] = 0
             return messages
 
@@ -573,9 +577,11 @@ class MailingListService:
         total_cap = int(max_total_bytes) if max_total_bytes is not None and int(max_total_bytes) > 0 else None
         used_bytes = 0
         budget_truncated = False
+        budget_truncated_count = 0
 
         for m, key in zip(messages, msg_keys):
             out_m = dict(m)
+            msg_budget_trunc = False
             detail = by_key.get(key)
             if detail is None and m.get("num") is not None:
                 detail = by_key.get(str(m["num"]))
@@ -600,6 +606,7 @@ class MailingListService:
                                 out_m["body_truncated"] = True
                                 out_m["body_bytes"] = orig_body_len
                                 budget_truncated = True
+                                msg_budget_trunc = True
                         else:
                             body_txt, body_trunc, body_len = truncate_utf8(raw_body, min(cap, remaining))
                             out_m["body"] = body_txt
@@ -609,6 +616,7 @@ class MailingListService:
                                 out_m["body_bytes"] = body_len
                                 if body_len > remaining:
                                     budget_truncated = True
+                                    msg_budget_trunc = True
                     else:
                         body_txt, body_trunc, body_len = truncate_utf8(raw_body, cap)
                         out_m["body"] = body_txt
@@ -635,6 +643,7 @@ class MailingListService:
                                 out_m["diff_truncated"] = True
                                 out_m["diff_bytes"] = orig_diff_len
                                 budget_truncated = True
+                                msg_budget_trunc = True
                         else:
                             diff_val, diff_trunc, diff_len = truncate_diff_value(raw_diff, min(cap, remaining))
                             written_len = (
@@ -646,6 +655,7 @@ class MailingListService:
                                 out_m["diff_truncated"] = True
                                 out_m["diff_bytes"] = diff_len
                                 budget_truncated = True
+                                msg_budget_trunc = True
                             else:
                                 out_m["diff"] = diff_val
                                 used_bytes += written_len
@@ -654,16 +664,20 @@ class MailingListService:
                                     out_m["diff_bytes"] = diff_len
                                     if diff_len > remaining:
                                         budget_truncated = True
+                                        msg_budget_trunc = True
                     else:
                         diff_val, diff_trunc, diff_len = truncate_diff_value(raw_diff, cap)
                         out_m["diff"] = diff_val
                         if diff_trunc:
                             out_m["diff_truncated"] = True
                             out_m["diff_bytes"] = diff_len
+            if msg_budget_trunc:
+                budget_truncated_count += 1
             enriched.append(out_m)
 
         if budget_info is not None:
             budget_info["truncated"] = budget_truncated
+            budget_info["truncated_count"] = budget_truncated_count
             budget_info["total_bytes"] = used_bytes
         return enriched
 

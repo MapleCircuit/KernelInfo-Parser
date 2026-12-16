@@ -1151,6 +1151,54 @@ def _contributors_match_trailers(trailers: list[Any], contributors: list[Any]) -
     return list(derived.items()) == list(actual.items())
 
 
+def _compact_commit_diff(diff_obj: dict[str, Any]) -> dict[str, Any]:
+    """Render commit diff hunks as compact unified diff text instead of 4-element JSON line arrays."""
+    out = dict(diff_obj)
+    raw_files = out.get("files")
+    if not isinstance(raw_files, list):
+        return out
+    compact_files: list[Any] = []
+    for f in raw_files:
+        if not isinstance(f, dict):
+            compact_files.append(f)
+            continue
+        cf: dict[str, Any] = {
+            "path": f.get("path"),
+            "status": f.get("status", "M"),
+            "additions": int(f.get("additions") or 0),
+            "deletions": int(f.get("deletions") or 0),
+            "truncated": bool(f.get("truncated")),
+        }
+        old_path = f.get("old_path")
+        if old_path and old_path != cf["path"]:
+            cf["old_path"] = old_path
+        if f.get("binary"):
+            cf["binary"] = True
+        raw_hunks = f.get("hunks")
+        if isinstance(raw_hunks, list):
+            compact_hunks: list[Any] = []
+            for h in raw_hunks:
+                if isinstance(h, dict) and isinstance(h.get("lines"), list):
+                    heading = str(h.get("heading") or "")
+                    if heading and not heading.startswith((" ", "\t")):
+                        heading = f" {heading}"
+                    header = (
+                        f"@@ -{int(h.get('old_start') or 0)},{int(h.get('old_count') or 0)} "
+                        f"+{int(h.get('new_start') or 0)},{int(h.get('new_count') or 0)} @@{heading}"
+                    )
+                    lines_txt = "\n".join(
+                        f"{row[0]}{row[3]}" if isinstance(row, (list, tuple)) and len(row) >= 4 else str(row)
+                        for row in h["lines"]
+                    )
+                    compact_hunks.append({"header": header, "lines": lines_txt})
+                else:
+                    compact_hunks.append(h)
+            cf["hunks"] = compact_hunks
+        compact_files.append(cf)
+    out["files"] = compact_files
+    return out
+
+
 def _project_mcp_result(
     name: str,
     result: Any,
@@ -1315,6 +1363,19 @@ def _project_mcp_result(
                     out["linked_emails"] = merged_le
                 rels.pop("linked_emails", None)
             out["relations"] = rels
+        if isinstance(out.get("diff"), dict):
+            diff_obj = out["diff"]
+            diff_files = diff_obj.get("files")
+            if (
+                not diff_obj.get("truncated")
+                and not input_args.get("path")
+                and int(diff_obj.get("offset") or 0) == 0
+                and isinstance(diff_files, list)
+                and len(diff_files) == int(diff_obj.get("total_files") or len(diff_files))
+                and not out.get("files_truncated")
+            ):
+                out.pop("files", None)
+            out["diff"] = _compact_commit_diff(diff_obj)
         return out
 
     if name == "get_kconfig_symbol" and (input_args.get("mode") in (None, "detail")):
@@ -1512,6 +1573,9 @@ def call_tool(name: Any, arguments: Any) -> dict[str, Any]:
             kwargs["verbose"] = bool(proj_opts.get("verbose"))
         elif name == "preview_nodemap_canvas":
             kwargs["_fields_set"] = set(getattr(validated, "model_fields_set", set()))
+        elif name == "get_file_slice":
+            if "limit" not in getattr(validated, "model_fields_set", set()):
+                kwargs["limit"] = None
 
     token = None
     repo_name = (repo or "").strip()

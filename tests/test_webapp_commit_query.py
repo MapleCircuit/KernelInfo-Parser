@@ -324,7 +324,32 @@ class TestPunctuatedSearchAndIncludeBody(unittest.TestCase):
                 self.assertEqual(mc["total"], 1)
                 self.assertEqual(mc["commits"][0]["commit_hash"], feat_sha)
                 self.assertEqual(mc["commits"][0]["summary"], "First paragraph rationale.")
+                self.assertNotIn("body", mc["commits"][0])
                 self.assertFalse(mc["commits"][0]["is_merge"])
+
+                mc_body = svc.get_merged_commits(merge_sha, include_body=True)
+                self.assertEqual(mc_body["body_max_bytes"], 2048)
+                self.assertEqual(mc_body["body_max_total_bytes"], 49152)
+                self.assertIn("First paragraph rationale.", mc_body["commits"][0]["body"])
+                self.assertIn("Signed-off-by: Dev <dev@kernel.org>", mc_body["commits"][0]["body"])
+
+                # Large commit bodies on merged_commits respect both 2 KiB per-commit cap and 48 KiB cumulative cap
+                git("checkout", "-b", "bigfeat", "main^")
+                for idx in range(30):
+                    (repo / f"big_{idx}.c").write_text(f"int x{idx} = {idx};\n")
+                    git("add", f"big_{idx}.c")
+                    git("commit", "-m", f"bigfeat: commit {idx}\n\n" + ("X" * 3000), date=f"2024-01-05T00:{idx:02d}:00Z")
+                git("checkout", "main")
+                git("merge", "--no-ff", "bigfeat", "-m", "Merge bigfeat", date="2024-01-06T00:00:00Z")
+                big_merge = git("rev-parse", "HEAD")
+
+                mc_capped = svc.get_merged_commits(big_merge, limit=50, include_body=True)
+                self.assertTrue(mc_capped["truncated"])
+                self.assertTrue(mc_capped["bodies_truncated"])
+                self.assertLessEqual(mc_capped["body_total_bytes"], 49152)
+                for item in mc_capped["commits"]:
+                    if "body" in item:
+                        self.assertLessEqual(len(item["body"].encode("utf-8")), 2048)
 
                 non_merge = svc.get_merged_commits(feat_sha)
                 self.assertFalse(non_merge["is_merge"])

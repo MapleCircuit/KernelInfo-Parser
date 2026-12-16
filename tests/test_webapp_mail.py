@@ -347,6 +347,9 @@ class TestSeriesVersionDiscovery(unittest.TestCase):
                     self._msg(3, 10, "[PATCH 2/2] mm: fix the thing part b", 102, idx=2, refs=["m1@kernel.org"]),
                     self._msg(4, 10, "Re: [PATCH 1/2] mm: fix the thing part a", 103,
                               is_patch=False, refs=["m1@kernel.org", "m2@kernel.org"]),
+                    # Even if stale cached metadata flagged a Re: reply as is_patch=True, versions[].patches must ignore it
+                    self._msg(8, 10, "Re: [PATCH 2/2] mm: fix the thing part b", 104,
+                              is_patch=True, idx=2, total=2, refs=["m1@kernel.org", "m3@kernel.org"]),
                 ],
             },
             20: {
@@ -384,7 +387,7 @@ class TestSeriesVersionDiscovery(unittest.TestCase):
         self.assertEqual(res["total_versions"], 2)
 
         v1, v2 = res["versions"]
-        self.assertEqual((v1["version"], v1["tid"], v1["total"], v1["patches"]), (1, 10, 4, 3))
+        self.assertEqual((v1["version"], v1["tid"], v1["total"], v1["patches"]), (1, 10, 5, 3))
         self.assertEqual((v2["version"], v2["tid"], v2["total"], v2["patches"]), (2, 20, 3, 3))
         self.assertTrue(v1["is_current"])
         self.assertFalse(v2["is_current"])
@@ -982,3 +985,10 @@ class TestMergedCommits(unittest.TestCase):
             self.assertEqual(out_tr["source"], "trailers")
             self.assertEqual((tr_by_hash[c2_sha]["relation"], tr_by_hash[c2_sha]["patch_idx"], tr_by_hash[c2_sha]["message_id"]), ("patch", 2, "p2@x"))
             self.assertEqual((tr_by_hash[c3_sha]["relation"], tr_by_hash[c3_sha]["patch_idx"], tr_by_hash[c3_sha]["message_id"]), ("cover", 0, "cover@x"))
+
+            # 3. scope_to_mid=True restricts DB results strictly to p1@x even when tid=50 is passed
+            out_scoped = ms.merged_commits(mid="p1@x", tid=50, scope_to_mid=True)
+            self.assertEqual([c["hash"] for c in out_scoped["commits"]], [c1_sha])
+            # Cover letters still expand to the series when scope_to_mid=True
+            out_cover_scoped = ms.merged_commits(mid="cover@x", tid=50, scope_to_mid=True)
+            self.assertEqual({c["hash"] for c in out_cover_scoped["commits"]}, {c1_sha, c2_sha, c3_sha})

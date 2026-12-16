@@ -2161,6 +2161,46 @@ class TestPullRequestParsingAndSearchSafety(unittest.TestCase):
                 self.assertEqual(sub["sid"], 300)
                 self.assertEqual(sub["total"], 2)
                 self.assertEqual([m["message_id"] for m in sub["messages"]], ["p2@k", "b2@k"])
+
+                # Thread-shape fields (thread_total, subthread_total, is_root) and Re: reply classification
+                from unittest.mock import patch
+                from parser.mailing_list.ml_patch_parser import classify_mail_subject, parse_patch_from_body
+
+                with patch.object(st, "get_raw_email", return_value="Subject: Re: [GIT PULL 02/02] sub2\nFrom: bot@k\n\nMerged"):
+                    bot_det = st.get_email_detail("b2@k")
+                self.assertIsNotNone(bot_det)
+                self.assertFalse(bot_det["is_pull"])
+                self.assertFalse(bot_det["is_patch"])
+                self.assertFalse(bot_det["is_cover"])
+                self.assertEqual((bot_det["patch_version"], bot_det["patch_idx"], bot_det["patch_total"]), (1, 0, 0))
+                self.assertEqual(bot_det["thread_total"], 4)
+                self.assertEqual(bot_det["subthread_total"], 2)
+                self.assertFalse(bot_det["is_root"])
+
+                with patch.object(st, "get_raw_email", return_value="Subject: [GIT PULL 00/02] vfs\nFrom: A <a@k>\n\nPull cover"):
+                    root_det = st.get_email_detail("cover@k")
+                self.assertTrue(root_det["is_pull"])
+                self.assertFalse(root_det["is_patch"])
+                self.assertTrue(root_det["is_root"])
+                self.assertEqual(root_det["thread_total"], 4)
+                self.assertEqual(root_det["subthread_total"], 1)
+
+                # Reply subjects with Re: / Aw: / Fwd: never classify as pull/patch/cover or populate patch_idx/total
+                self.assertEqual(classify_mail_subject("Re: [GIT PULL 19/19 for v7.4] sync_close"), {"is_pull": False, "is_cover": False, "is_patch": False})
+                self.assertEqual(classify_mail_subject("Re: [PATCH v3 2/5] ext4: fix"), {"is_pull": False, "is_cover": False, "is_patch": False})
+                self.assertEqual(classify_mail_subject("Re: [PATCH v3 0/5] ext4: cover"), {"is_pull": False, "is_cover": False, "is_patch": False})
+                self.assertEqual(extract_patch_metadata("Re: [GIT PULL 19/19 for v7.4] sync_close"), (1, 0, 0))
+                self.assertEqual(extract_patch_metadata("Re: [PATCH v3 2/5] ext4: fix"), (3, 0, 0))
+                self.assertEqual(extract_patch_metadata("Aw: [PATCH] net: fix"), (1, 0, 0))
+
+                parsed_reply = parse_patch_from_body(
+                    "On Mon wrote:\n> --- a/x.c\n> +++ b/x.c\nThe following changes since commit " + ("a" * 40)
+                    + "\nfor you to fetch changes up to " + ("b" * 40) + "\nare available in the Git repository at:\n  git://git.kernel.org/x\n",
+                    is_reply=True,
+                )
+                self.assertFalse(parsed_reply["is_pull"])
+                self.assertFalse(parsed_reply["is_patch"])
+                self.assertIsNone(parsed_reply["diff"])
             finally:
                 st.close()
 

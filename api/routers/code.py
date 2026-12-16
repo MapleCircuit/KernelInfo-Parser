@@ -278,7 +278,14 @@ def get_file_slice(
     version: Annotated[str | None, Query(max_length=256)] = None,
     start_line: Annotated[int, Query(ge=1)] = 1,
     end_line: Annotated[int | None, Query(ge=1)] = None,
-    limit: Annotated[int, Query(ge=1, le=500, description="Max lines to return.")] = 200,
+    limit: Annotated[
+        int | None,
+        Query(
+            ge=1,
+            le=500,
+            description="Max lines to return (default 200 when end_line omitted; up to 400 when end_line is given).",
+        ),
+    ] = None,
 ) -> dict[str, Any]:
     """Token-efficient line slice of a source file at a revision."""
     if end_line is not None and end_line < start_line:
@@ -314,8 +321,14 @@ def get_file_slice(
         }
 
     effective_start = min(start_line, total_lines)
-    requested_end = end_line if end_line is not None else (effective_start + limit - 1)
-    capped_end = min(requested_end, effective_start + limit - 1, total_lines)
+    if limit is not None:
+        eff_limit = int(limit)
+    elif end_line is not None:
+        eff_limit = min(max(1, end_line - effective_start + 1), 400)
+    else:
+        eff_limit = 200
+    requested_end = end_line if end_line is not None else (effective_start + eff_limit - 1)
+    capped_end = min(requested_end, effective_start + eff_limit - 1, total_lines)
     slice_lines = lines[effective_start - 1 : capped_end]
     truncated = capped_end < total_lines and (end_line is None or requested_end > capped_end)
 

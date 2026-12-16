@@ -2492,6 +2492,209 @@ class TestMcpTools(_McpFixture):
             self.assertIn("released", mcp_cm_v["relations"])
             self.assertIn("linked_emails", mcp_cm_v["relations"])
 
+    def test_mail_budget_hints_file_slice_400_and_compact_commit_diff(self) -> None:
+        from api.routers import mail as mail_router
+
+        # 1. get_mail(mode="thread") defaults to 49152 bytes and emits subthread hint for non-root mid
+        multi_thread = {
+            "available": True,
+            "tid": 888,
+            "total": 3,
+            "messages": [
+                {"num": 1, "tid": 888, "sid": 100, "message_id": "root@k.org", "subject": "[GIT PULL 00/02] top", "is_pull": True},
+                {"num": 2, "tid": 888, "sid": 200, "message_id": "pr1@k.org", "subject": "[GIT PULL 01/02] s1", "is_pull": True},
+                {"num": 3, "tid": 888, "sid": 300, "message_id": "pr2@k.org", "subject": "[GIT PULL 02/02] s2", "is_pull": True},
+            ],
+        }
+        big_batch = {
+            "available": True,
+            "requested": 3,
+            "total": 3,
+            "missing": [],
+            "messages": [
+                {"available": True, "num": 1, "message_id": "root@k.org", "is_pull": True, "is_patch": False, "is_cover": False, "body": "A" * 28000, "diff": None},
+                {"available": True, "num": 2, "message_id": "pr1@k.org", "is_pull": True, "is_patch": False, "is_cover": False, "body": "B" * 28000, "diff": None},
+                {"available": True, "num": 3, "message_id": "pr2@k.org", "is_pull": True, "is_patch": False, "is_cover": False, "body": "C" * 28000, "diff": None},
+            ],
+        }
+        with patch.object(mail_router.mailing_list_service, "get_thread", return_value=multi_thread), patch.object(
+            mail_router.mailing_list_service, "get_messages_batch", return_value=big_batch
+        ):
+            def_cap = self.assertToolOk(self.call("get_mail", {"mode": "thread", "mid": "pr2@k.org", "include_body": True}))
+            self.assertTrue(def_cap["truncated"])
+            self.assertTrue(def_cap["budget_truncated"])
+            self.assertEqual(def_cap["max_total_bytes"], 49152)
+            self.assertGreaterEqual(def_cap["truncated_count"], 1)
+            self.assertLessEqual(def_cap["total_bytes"], 49152)
+            self.assertIn("subthread=true", def_cap["hint"])
+            self.assertIn("sid=300", def_cap["hint"])
+
+            # Explicit max_total_bytes override allows full 84000 bytes without budget truncation
+            ovr_cap = self.assertToolOk(
+                self.call("get_mail", {"mode": "thread", "mid": "pr2@k.org", "include_body": True, "max_total_bytes": 100000})
+            )
+            self.assertFalse(ovr_cap["truncated"])
+            self.assertEqual(ovr_cap["max_total_bytes"], 100000)
+            self.assertNotIn("hint", ovr_cap)
+
+        # 2. get_mail(mode="message") with include_merged=True and thread-shape hints + mode="merged" mid scoping
+        msg_detail = {
+            "available": True,
+            "num": 3,
+            "tid": 888,
+            "sid": 300,
+            "thread_total": 3,
+            "subthread_total": 2,
+            "is_root": False,
+            "subject": "Re: [GIT PULL 02/02] s2",
+            "author": "pr-tracker-bot@kernel.org",
+            "message_id": "bot2@kernel.org",
+            "is_pull": False,
+            "is_patch": False,
+            "is_cover": False,
+            "patch_version": 1,
+            "patch_idx": 0,
+            "patch_total": 0,
+            "body": "has been merged",
+            "headers": {"from": "pr-tracker-bot@kernel.org", "subject": "Re: [GIT PULL 02/02] s2"},
+        }
+        merged_res = {
+            "mid": "bot2@kernel.org",
+            "tid": 888,
+            "source": "pr_tracker_bot",
+            "commits": [{"hash": "c" * 40, "subject": "Merge s2", "relation": "pull", "patch_idx": 0, "patch_total": 0}],
+            "series": {"total": 1, "merged": 1, "first_release": "v7.4"},
+        }
+        with patch.object(mail_router.mailing_list_service, "get_message", return_value=msg_detail), patch(
+            "api.routers.mail.merged_commits", return_value=merged_res
+        ) as m_mock:
+            gm_m = self.assertToolOk(self.call("get_mail", {"mode": "message", "mid": "bot2@kernel.org", "include_merged": True}))
+            self.assertFalse(gm_m["is_pull"])
+            self.assertFalse(gm_m["is_patch"])
+            self.assertEqual((gm_m["patch_idx"], gm_m["patch_total"]), (0, 0))
+            self.assertEqual((gm_m["thread_total"], gm_m["subthread_total"], gm_m["is_root"]), (3, 2, False))
+            self.assertEqual(gm_m["merged"]["commits"][0]["hash"], "c" * 40)
+            self.assertTrue(m_mock.call_args.kwargs.get("scope_to_mid"))
+
+            gm_mrg = self.assertToolOk(self.call("get_mail", {"mode": "merged", "mid": "bot2@kernel.org"}))
+            self.assertEqual(gm_mrg["commits"][0]["hash"], "c" * 40)
+            self.assertTrue(m_mock.call_args.kwargs.get("scope_to_mid"))
+
+        # 3. get_file_slice honors explicit start_line + end_line up to 400 lines (and keeps limit=100 default when omitted)
+        long_file = "\n".join(f"line_{i}" for i in range(1, 501))
+        with patch.object(v1_router._fs_service, "get_file", return_value={"version": "v3.0", "content": long_file}):
+            s350 = self.assertToolOk(self.call("get_file_slice", {"path": "kernel/long.c", "start_line": 1, "end_line": 350}))
+            self.assertEqual((s350["start_line"], s350["end_line"]), (1, 350))
+            self.assertFalse(s350["truncated"])
+
+            s450 = self.assertToolOk(self.call("get_file_slice", {"path": "kernel/long.c", "start_line": 1, "end_line": 450}))
+            self.assertEqual((s450["start_line"], s450["end_line"]), (1, 400))
+            self.assertTrue(s450["truncated"])
+
+            s_def = self.assertToolOk(self.call("get_file_slice", {"path": "kernel/long.c", "start_line": 1}))
+            self.assertEqual((s_def["start_line"], s_def["end_line"]), (1, 100))
+            self.assertTrue(s_def["truncated"])
+
+            s_lim = self.assertToolOk(self.call("get_file_slice", {"path": "kernel/long.c", "start_line": 1, "end_line": 350, "limit": 50}))
+            self.assertEqual((s_lim["start_line"], s_lim["end_line"]), (1, 50))
+            self.assertTrue(s_lim["truncated"])
+
+        # 4. get_commit(include=["diff"]) compact unified projection vs verbose=True + merged_commits include_body
+        sample_detail = {
+            "commit_id": 1,
+            "commit_hash": "d" * 40,
+            "subject": "mm: compact diff",
+            "message": "Compact diff.\n",
+            "author": {"person_id": 10, "name": "Alice", "email": "alice@k.org"},
+            "author_date": 1700000000,
+            "committer": {"person_id": 11, "name": "Bob", "email": "bob@k.org"},
+            "committer_date": 1700000100,
+            "parents": ["e" * 40],
+            "files": [{"change_type": "M", "file": "mm/a.c"}],
+            "files_truncated": False,
+            "is_merge": True,
+        }
+        sample_diff = {
+            "commit_hash": "d" * 40,
+            "parent_hash": "e" * 40,
+            "is_merge": True,
+            "context": 3,
+            "additions": 1,
+            "deletions": 1,
+            "truncated": False,
+            "files": [
+                {
+                    "path": "mm/a.c",
+                    "old_path": "mm/a.c",
+                    "status": "M",
+                    "additions": 1,
+                    "deletions": 1,
+                    "binary": False,
+                    "truncated": False,
+                    "hunks": [
+                        {
+                            "old_start": 10,
+                            "old_count": 3,
+                            "new_start": 10,
+                            "new_count": 3,
+                            "heading": " void foo(void)",
+                            "lines": [
+                                [" ", 10, 10, "int a = 0;"],
+                                ["-", 11, None, "return a;"],
+                                ["+", None, 11, "return a + 1;"],
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        with patch.object(v1_router._git_service, "get_commit_detail", return_value=sample_detail), patch.object(
+            v1_router._git_service, "get_commit_diff", return_value=sample_diff
+        ), patch.object(
+            v1_router._git_service,
+            "get_merged_commits",
+            return_value={
+                "commit_hash": "d" * 40,
+                "is_merge": True,
+                "total": 1,
+                "limit": 25,
+                "offset": 0,
+                "truncated": False,
+                "commits": [{"commit_hash": "1" * 40, "subject": "s", "summary": "sum", "body": "Full bounded body"}],
+            },
+        ) as gmc_mock:
+            compact_cm = self.assertToolOk(
+                self.call("get_commit", {"commit_hash": "d" * 40, "include": ["diff", "merged_commits"], "include_body": True})
+            )
+            self.assertTrue(gmc_mock.call_args.kwargs.get("include_body"))
+            self.assertEqual(compact_cm["merged_commits"]["commits"][0]["body"], "Full bounded body")
+            self.assertNotIn("files", compact_cm)
+            df0 = compact_cm["diff"]["files"][0]
+            self.assertEqual((df0["path"], df0["status"], df0["additions"], df0["deletions"], df0["truncated"]), ("mm/a.c", "M", 1, 1, False))
+            self.assertNotIn("old_path", df0)
+            self.assertEqual(
+                df0["hunks"][0],
+                {"header": "@@ -10,3 +10,3 @@ void foo(void)", "lines": " int a = 0;\n-return a;\n+return a + 1;"},
+            )
+
+            # path filter keeps top-level files since diff.files is scoped
+            filtered_cm = self.assertToolOk(
+                self.call("get_commit", {"commit_hash": "d" * 40, "include": ["diff"], "path": "mm/a.c"})
+            )
+            self.assertIn("files", filtered_cm)
+
+            # verbose=True retains top-level files and full 4-element line arrays
+            verbose_cm = self.assertToolOk(
+                self.call("get_commit", {"commit_hash": "d" * 40, "include": ["diff"], "verbose": True})
+            )
+            self.assertIn("files", verbose_cm)
+            self.assertIsInstance(verbose_cm["diff"]["files"][0]["hunks"][0]["lines"], list)
+            self.assertEqual(verbose_cm["diff"]["files"][0]["hunks"][0]["lines"][1], ["-", 11, None, "return a;"])
+
+            # REST /api/v1/commits/{hash}/diff continues returning structured 4-element line arrays
+            rest_diff = self.client.get(f"/api/v1/commits/{'d' * 40}/diff", headers=self.auth).json()
+            self.assertEqual(rest_diff["files"][0]["hunks"][0]["lines"][1], ["-", 11, None, "return a;"])
+
     def test_man_pages_default_version_direct_page_and_compact_capabilities(self) -> None:
         # 1. Non-linux repo (man-pages) resolves to its own latest tag instead of linux 'v3.0'
         sl = self.assertToolOk(self.call("get_file_slice", {"repo": "man-pages", "path": "man2/read.2"}))
