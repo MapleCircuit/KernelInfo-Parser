@@ -551,34 +551,27 @@ class TestAiApiEndpoints(unittest.TestCase):
     def test_commit_search_backports_and_relations_mail_parity(self) -> None:
         from api.routers import common as api_common
 
-        main, bp1, bp2, other = "a" * 40, "b" * 40, "c" * 40, "d" * 40
-        every_row = [
-            {"commit_hash": bp2, "subject": "ext2: mark as deprecated"},
-            {"commit_hash": bp1, "subject": "ext2: mark as deprecated"},
-            {"commit_hash": other, "subject": "ext2: other"},
+        main, other = "a" * 40, "d" * 40
+        rows = [
             {"commit_hash": main, "subject": "ext2: mark as deprecated"},
+            {"commit_hash": other, "subject": "ext2: other"},
         ]
-        folded = [{**every_row[3], "backport_count": 2, "backport_hashes": [bp2, bp1]}, every_row[2]]
 
-        def listing(ver, page=1, limit=50, query="", *, offset=None, collapse_backports=False):
-            # the SQL fold (list_network_commits) is the service's job; the router passes the flag and the offset
-            rows = folded if collapse_backports else every_row
-            start = 0 if offset is None else offset
-            return {"version": "v3.0", "commits": rows[start:start + limit]}
+        def run_q(ver, *, text="", limit=50, offset=0, **kwargs):
+            return {"version": ver, "commits": rows[offset : offset + limit], "has_more": False}
 
-        with patch.object(api_common._git_service, "get_commits", side_effect=listing):
+        with patch("api.routers.v1.run_commit_query", side_effect=run_q) as m_q:
             body = self.client.get("/api/v1/commits?q=ext2", headers=self.auth).json()
             self.assertEqual([c["commit_hash"] for c in body["commits"]], [main, other])
-            self.assertEqual(body["commits"][0]["backport_count"], 2)
             self.assertEqual(body["total"], 2)
+            self.assertEqual(m_q.call_args.kwargs["text"], "ext2")
             every = self.client.get("/api/v1/commits?q=ext2&backports=include", headers=self.auth).json()
-            self.assertEqual(len(every["commits"]), 4)
-            self.assertNotIn("backport_count", every["commits"][0])
+            self.assertEqual(len(every["commits"]), 2)
         self.assertEqual(self.client.get("/api/v1/commits?q=x&backports=bogus", headers=self.auth).status_code, 422)
 
         stored = [{"message_id": "blob@x", "thread_id": 5, "relation_type": 1, "match_tier": 3,
                    "match_tier_name": "Blob Hash Match", "lore_url": "https://lore/blob@x/"}]
-        with patch("api.routers.v1._relations_one", return_value={"commit": main, "links": ["<link@x>", "blob@x"]}), \
+        with patch("api.routers.v1._relations_one", return_value={"commit": main, "links": ["@inf.ufrgs.br", "<link@x>", "blob@x"]}), \
                 patch.object(api_common._git_service, "get_commit_linked_emails", return_value=list(stored)) as linked:
             rel = self.client.get(f"/api/v1/commits/{main}/relations", headers=self.auth).json()
         linked.assert_called_once_with(main)
@@ -1802,12 +1795,43 @@ class TestVersionOrderingAndDefaultResolution(unittest.TestCase):
         with patch("webapp.backend.routers.versions.get_versions", return_value=sample_versions):
             self.assertEqual(resolve_default_version(), "v3.0")
 
-        # Env API_DEFAULT_VERSION overrides dynamic resolution
+        # Env API_DEFAULT_VERSION overrides dynamic resolution for linux
         with (
             patch.dict(os.environ, {"API_DEFAULT_VERSION": "v6.6"}),
             patch("webapp.backend.routers.versions.get_versions", return_value=sample_versions),
         ):
             self.assertEqual(resolve_default_version(), "v6.6")
+
+        # Non-linux repo (man-pages) resolves its own latest tag rather than inheriting Linux v3.0/env pin
+        from api.config import reset_active_repository, resolve_version_summary, set_active_repository
+
+        man_dir = Path(self._tmp.name) / "man-pages"
+        _init_sample_git_repo(man_dir, {"man/man2/fallocate.2": ".TH FALLOCATE 2\n"}, "man-pages-6.20")
+        self.cfg_path.write_text(
+            json.dumps(
+                {
+                    "workspace": {"auto_detect_repos": False},
+                    "repositories": [
+                        {"name": "linux", "project": "linux", "path": str(self.linux_dir), "default": True},
+                        {"name": "man-pages", "project": "man-pages", "path": str(man_dir)},
+                    ],
+                    "api": {"default_version": "v3.0", "keys": {"agent": "tok"}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        core_config.init_config(self.cfg_path)
+        tok = set_active_repository("man-pages")
+        assert tok is not None
+        try:
+            with patch.dict(os.environ, {"API_DEFAULT_VERSION": "v6.6"}):
+                self.assertEqual(resolve_default_version(), "man-pages-6.20")
+        finally:
+            reset_active_repository(tok)
+
+        with patch("webapp.backend.routers.versions.get_versions", return_value=sample_versions):
+            summary = resolve_version_summary()
+        self.assertEqual(summary, {"default_version": "v3.0", "latest_indexed": "v6.2-rc1", "latest_rc": "v6.2-rc1"})
 
 
 if __name__ == "__main__":

@@ -73,7 +73,7 @@ def _ref_names(rows: list[dict[str, Any]]) -> dict[int, str]:
     return names
 
 
-def ingest_status(now: float | None = None) -> dict[str, Any]:
+def ingest_status(now: float | None = None, *, include_tables: bool = True) -> dict[str, Any]:
     """What the parser has done for the active repository, read with SELECTs only (section 2.5)."""
     now = time.time() if now is None else now
     out: dict[str, Any] = {
@@ -81,9 +81,10 @@ def ingest_status(now: float | None = None) -> dict[str, Any]:
         "catalog": {"tags": None, "parsed": 0, "parsing": 0, "git_only": None},
         "parsing": [],
         "recent": [],
-        "db": {"tables": [], "total_mb": 0.0},
         "available": True,
     }
+    if include_tables:
+        out["db"] = {"tables": [], "total_mb": 0.0}
     try:
         with get_reader() as reader:
             network_id = get_active_network_id(reader)
@@ -122,19 +123,20 @@ def ingest_status(now: float | None = None) -> dict[str, Any]:
                         "commit": _short(r["commit_hash"]),
                         "finished_at": int(r["updated_at"] or 0),
                     })
-            try:
-                total = 0
-                for stat in reader.table_stats():
-                    total += stat.data_bytes + stat.index_bytes
-                    out["db"]["tables"].append({
-                        "name": safe_decode(stat.name),
-                        "rows_estimate": int(stat.rows or 0),
-                        "data_mb": round(stat.data_bytes / 1048576, 1),
-                        "index_mb": round(stat.index_bytes / 1048576, 1),
-                    })
-                out["db"]["total_mb"] = round(total / 1048576, 1)
-            except Exception:  # noqa: BLE001 - table metadata failure must not mark status unavailable
-                out["db"] = {"tables": [], "total_mb": 0.0}
+            if include_tables:
+                try:
+                    total = 0
+                    for stat in reader.table_stats():
+                        total += stat.data_bytes + stat.index_bytes
+                        out["db"]["tables"].append({
+                            "name": safe_decode(stat.name),
+                            "rows_estimate": int(stat.rows or 0),
+                            "data_mb": round(stat.data_bytes / 1048576, 1),
+                            "index_mb": round(stat.index_bytes / 1048576, 1),
+                        })
+                    out["db"]["total_mb"] = round(total / 1048576, 1)
+                except Exception:  # noqa: BLE001 - table metadata failure must not mark status unavailable
+                    out["db"] = {"tables": [], "total_mb": 0.0}
     except Exception as exc:  # noqa: BLE001 - the status page also reports a missing database
         out["available"] = False
         out["error"] = str(exc)[:300]

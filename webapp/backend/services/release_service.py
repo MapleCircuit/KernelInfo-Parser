@@ -207,7 +207,13 @@ def latest_branch() -> str:
         if fb not in candidates:
             candidates.append(fb)
     for cand in candidates:
-        if resolve_sha(cand):
+        local_sha = resolve_sha(cand)
+        if local_sha:
+            if "/" not in cand and cand != "HEAD":
+                remote = f"origin/{cand}"
+                remote_sha = resolve_sha(remote)
+                if remote_sha and remote_sha != local_sha and _is_ancestor(local_sha, remote_sha):
+                    return remote
             return cand
     return ""
 

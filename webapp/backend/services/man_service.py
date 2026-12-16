@@ -304,6 +304,28 @@ def find_page(pm: dict[str, Any], name: str, section: str | None) -> str | None:
     return sections[order[0]] if order else None
 
 
+def matching_pages(v: str, name: str, section: str | None = None) -> list[dict[str, str]]:
+    """Matching `{name, section, path}` entries at revision `v` (1 item on unique or exact-section match)."""
+    entry = _man_repo_or_404()
+    with using_repo(entry["name"]):
+        sha = _commit_or_404(v)
+        pm = page_map(sha)
+        canonical_name = name
+        sections = pm["by_name"].get(name)
+        if sections is None:
+            lower = name.lower()
+            key = next((n for n in pm["by_name"] if n.lower() == lower), None)
+            if key is not None:
+                canonical_name = key
+                sections = pm["by_name"].get(key)
+        if not sections:
+            return []
+        if section and section in sections:
+            return [{"name": canonical_name, "section": section, "path": sections[section]}]
+        order = section_candidates(section, list(sections))
+        return [{"name": canonical_name, "section": s, "path": sections[s]} for s in order]
+
+
 def _facts_cached(blob: str, text: str | None = None) -> dict[str, Any] | None:
     hit = _FACTS.get(blob)
     if hit is not None:

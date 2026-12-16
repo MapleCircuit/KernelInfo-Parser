@@ -18,31 +18,31 @@ ES-Module IDE frontend.
   - 2.4. Sliding-Window Rate Limiting [L275-L286]
   - 2.5. Strict Read-Only Database & Parser-First Feature Invariant [L287-L329]
   - 2.6. Frontend & Service Architectural Invariants [L330-L382]
-- 2B. Backend Domain & Infrastructure Services [L383-L1090]
+- 2B. Backend Domain & Infrastructure Services [L383-L1095]
   - 2.7. Tri-Path Tree Resolution & Arch-Aware Definition Ranking (`webapp/backend/services/tree_resolver.py`) [L385-L467]
   - 2.8. 3-Level Semantic Cross-Version Diff Engine (`webapp/backend/services/diff_service.py`) [L468-L500]
   - 2.9. Git-Native Database Architecture & Commit Hash Formatting [L501-L530]
-  - 2.10. Multi-Repository Request Scoping (`webapp/backend/config.py`, `webapp/backend/security/middleware.py`) [L531-L598]
-  - 2.11. Client Synchronization & Build-Bound Assets (`webapp/backend/services/sync_service.py`, `webapp/frontend/js/sync.js`) [L599-L683]
-  - 2.12. Startup Catalog Warm-Up (`webapp/backend/app.py:lifespan`, `webapp/backend/routers/versions.py`) [L684-L703]
-  - 2.13. Catalog Caching & Compact Version Catalog (`webapp/backend/services/catalog_cache.py`, `webapp/backend/routers/versions.py`, `webapp/frontend/js/utils/version_catalog.js`) [L704-L739]
-  - 2.14. Disk Cache of Derived Data (`webapp/backend/services/disk_cache.py`) [L740-L782]
-  - 2.15. Background Jobs and 202 Responses (`webapp/backend/services/jobs.py`, `webapp/frontend/js/utils/job_poll.js`) [L783-L813]
-  - 2.16. Commit Relations (`webapp/backend/services/commit_relations.py`) [L814-L866]
-  - 2.17. Release Index (`webapp/backend/services/release_service.py`) [L867-L921]
-  - 2.18. Running Repository Scripts (`webapp/backend/services/checkpatch_service.py`) [L922-L939]
-  - 2.19. Source Index (`webapp/backend/services/source_index.py`, `parser/source_facts.py`) [L940-L995]
-  - 2.20. Linux man-pages (`webapp/backend/services/man_service.py`, `webapp/backend/routers/man.py`) [L996-L1043]
-  - 2.21. Local Scope Resolution (`webapp/backend/services/scope_service.py`) [L1044-L1090]
-- 3. Database Schema & Underlying Tables [L1091-L1105]
-- 4. REST API Endpoint Catalog (`webapp/API_ENDPOINTS.md`) [L1106-L1111]
-- 5. Frontend Client Architecture & Module Specifications (`webapp/API_FRONTEND.md`) [L1112-L1117]
-- 6. Using the Services from Python [L1118-L1135]
-- 7. Configuration & Execution [L1136-L1233]
-  - 7.1. Configuration Precedence & Resolution [L1138-L1195]
-  - 7.2. Starting the Server [L1196-L1233]
-- 8. Error Handling, Status Codes & Resilience [L1234-L1270]
-  - 8.1. Client-Side Offline Storage & Fallbacks (`IndexedDB`) [L1252-L1270]
+  - 2.10. Multi-Repository Request Scoping (`webapp/backend/config.py`, `webapp/backend/security/middleware.py`) [L531-L600]
+  - 2.11. Client Synchronization & Build-Bound Assets (`webapp/backend/services/sync_service.py`, `webapp/frontend/js/sync.js`) [L601-L685]
+  - 2.12. Startup Catalog Warm-Up (`webapp/backend/app.py:lifespan`, `webapp/backend/routers/versions.py`) [L686-L705]
+  - 2.13. Catalog Caching & Compact Version Catalog (`webapp/backend/services/catalog_cache.py`, `webapp/backend/routers/versions.py`, `webapp/frontend/js/utils/version_catalog.js`) [L706-L741]
+  - 2.14. Disk Cache of Derived Data (`webapp/backend/services/disk_cache.py`) [L742-L784]
+  - 2.15. Background Jobs and 202 Responses (`webapp/backend/services/jobs.py`, `webapp/frontend/js/utils/job_poll.js`) [L785-L815]
+  - 2.16. Commit Relations (`webapp/backend/services/commit_relations.py`) [L816-L869]
+  - 2.17. Release Index (`webapp/backend/services/release_service.py`) [L870-L924]
+  - 2.18. Running Repository Scripts (`webapp/backend/services/checkpatch_service.py`) [L925-L942]
+  - 2.19. Source Index (`webapp/backend/services/source_index.py`, `parser/source_facts.py`) [L943-L998]
+  - 2.20. Linux man-pages (`webapp/backend/services/man_service.py`, `webapp/backend/routers/man.py`) [L999-L1048]
+  - 2.21. Local Scope Resolution (`webapp/backend/services/scope_service.py`) [L1049-L1095]
+- 3. Database Schema & Underlying Tables [L1096-L1110]
+- 4. REST API Endpoint Catalog (`webapp/API_ENDPOINTS.md`) [L1111-L1116]
+- 5. Frontend Client Architecture & Module Specifications (`webapp/API_FRONTEND.md`) [L1117-L1122]
+- 6. Using the Services from Python [L1123-L1140]
+- 7. Configuration & Execution [L1141-L1238]
+  - 7.1. Configuration Precedence & Resolution [L1143-L1200]
+  - 7.2. Starting the Server [L1201-L1238]
+- 8. Error Handling, Status Codes & Resilience [L1239-L1275]
+  - 8.1. Client-Side Offline Storage & Fallbacks (`IndexedDB`) [L1257-L1275]
 <!-- toc:end -->
 
 ---
@@ -536,9 +536,11 @@ evaluated in three progressive tiers to optimize latency:
    `get_backend_server_config()` clamps invalid configuration values defensively (`pool_size >= 1`, `port` in
    `1..65535` falling back to `8000`, and `default_version` defaulting to `"v3.0"`).
 2. **Git access**: Every service resolves the work tree through `get_repo_dir()`; `git_reader` is a
-   `GitReaderPool` with up to 4 persistent `git cat-file --batch` processes per repository (each `_RepoReaders.checkout()`
-   enforces a 30 s wait timeout raising `RuntimeError` when all readers stay busy, and `_close_process()` reaps killed
-   children), and `GitTreeResolver.repo_dir` follows the request unless pinned.
+   `GitReaderPool` (keyed by resolved repo path) with up to 4 persistent `git cat-file --batch` processes per
+   repository (cold-start bootstrap is serialized and a brief `SCALE_WAIT_SECONDS` grace wait favors reusing a
+   warm reader before scaling up; each `_RepoReaders.checkout()` enforces a 30 s wait timeout raising
+   `RuntimeError` when all readers stay busy, and `_close_process()` reaps killed children), and
+   `GitTreeResolver.repo_dir` follows the request unless pinned.
 3. **Database scoping**: `get_active_repo_id(reader)` maps the repository to `m_repository.repo_id` (by name,
    then `git_url`; `-1` when never parsed), and `get_active_network_id(reader)` maps it to `m_repository.network_id`.
    Version resolution (`get_version_info`) and the version/branch catalogs scope `m_git_ref` rows by `repo_id` and
@@ -839,7 +841,8 @@ request open.
   string, results cached; an unknown or ambiguous prefix keeps its quoted subject); `This reverts commit
   <sha>.` → *reverts* / *reverted by*; `commit <sha> upstream.`, `[ Upstream commit <sha> ]`, `(cherry picked
   from commit <sha>)` → *upstream* / *backports*; `Cc: stable@vger.kernel.org # 3.0+` → *stable_cc* with its
-  annotation; `Link:` (lore.kernel.org, lkml.kernel.org/r, patch.msgid.link) and `Message-Id:` → message-ids
+  annotation; `Link:` (`lore.kernel.org` root-path, `/r/`, `/all/`, `/<list>/`, `lkml.kernel.org/r`,
+  `patch.msgid.link`, `marc.info/?i=`, repairing truncated `@domain` rows on read) and `Message-Id:` → message-ids
   (unbracketed, URL-decoded, lower-cased, as in §5.26). Lines must start the line: a `Fixes` word in prose or
   a quoted `> commit … upstream.` is not a relation. A revert or backport naming an abbreviated hash keeps it
   as a prefix (resolved like `Fixes:` targets).
@@ -1004,7 +1007,9 @@ repository.
   the new layout are blobs in the tree listing, so their targets are never listed twice; a request for an
   old-layout path (`man2/read.2`) at a new-layout tag answers with its `man/` path. A name lookup tries the
   given section, then its siblings sharing the base number (`2` -> `2type`, `2const`; `3type` -> `3`), and
-  without a section every section in `SECTION_ORDER`; names match exactly, then case-insensitively.
+  without a section every section in `SECTION_ORDER`; names match exactly, then case-insensitively (`matching_pages()`
+  lists candidate sections; `/api/v1/man` returns `mode: "page"` directly on a unique match without `version`, or
+  `mode: "resolve"` with `matches` on multi-section ambiguity).
 - **Aliases**: a `.so` page (`man_parser.so_target()`) is followed through `man_paths.resolve_so()` (targets are
   relative to the man root) for at most `MAX_SO_HOPS` (5) hops; a loop stops at the last page reached.
 - **Index facts**: summaries and alias targets come from the parser's `m_blob_facts` family 6 rows

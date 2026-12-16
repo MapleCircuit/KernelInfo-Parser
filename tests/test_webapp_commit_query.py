@@ -211,20 +211,23 @@ class TestBackportFoldSQL(unittest.TestCase):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
-        from api.routers import common as api_common
         from api.routers import history
 
         calls = []
 
-        def fake(ver, page=1, limit=50, query="", *, offset=None, collapse_backports=False):
-            calls.append((offset, limit, collapse_backports))
-            return {"version": ver, "commits": [{"commit_hash": f"{i:040x}", "subject": "s"} for i in range(limit)]}
+        def fake(ver, *, offset=None, limit=50, text="", **kwargs):
+            calls.append((ver, offset, limit, text))
+            return {
+                "version": ver,
+                "has_more": True,
+                "commits": [{"commit_hash": f"{i:040x}", "subject": "s"} for i in range(limit)],
+            }
 
         app = FastAPI()
         app.include_router(history.router)
-        with patch.object(api_common._git_service, "get_commits", side_effect=fake):
+        with patch("api.routers.v1.run_commit_query", side_effect=fake):
             body = TestClient(app).get("/commits?q=ext2&limit=20&offset=740").json()
-        self.assertEqual(calls, [(740, 21, True)], "the folded page is read at its exact offset")
+        self.assertEqual(calls, [("", 740, 20, "ext2")])
         self.assertEqual((len(body["commits"]), body["truncated"], body["offset"]), (20, True, 740))
 
 
@@ -326,6 +329,114 @@ class TestPunctuatedSearchAndIncludeBody(unittest.TestCase):
                 non_merge = svc.get_merged_commits(feat_sha)
                 self.assertFalse(non_merge["is_merge"])
                 self.assertEqual(non_merge["commits"], [])
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class TestVersionlessTipAndMultiWordSearch(unittest.TestCase):
+    """Multi-word subject+body `git log` queries, freshest `-rc`/`origin` tips, and 730d fallback."""
+
+    def test_split_terms_and_multiword_args_and_ranking(self) -> None:
+        self.assertEqual(cq.split_query_terms("  fallocate   cluster  "), ["fallocate", "cluster"])
+        self.assertEqual(cq.split_query_terms('"fallocate cluster"'), ["fallocate cluster"])
+        args = cq.build_log_args(start=["a" * 40], paths=[], text="fallocate cluster", limit=25, include_body=True)
+        self.assertIn("--grep=fallocate", args)
+        self.assertIn("--grep=cluster", args)
+        self.assertIn("--all-match", args)
+        self.assertEqual(cq.commit_text_match_rank("fallocate cluster", "fat: allocate cluster in fallocate"), 0)
+        self.assertEqual(cq.commit_text_match_rank("fallocate cluster", "fat: preallocate", ""), 2)
+
+    def test_versionless_rc_tip_body_search_and_old_fallback(self) -> None:
+        from webapp.backend.services import release_service as rs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin = root / "origin.git"
+            repo = root / "local"
+            env = {
+                **os.environ,
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_SYSTEM": "/dev/null",
+                "GIT_AUTHOR_NAME": "Matheus Alves de Almeida",
+                "GIT_AUTHOR_EMAIL": "matheus@example.org",
+                "GIT_COMMITTER_NAME": "Linus Torvalds",
+                "GIT_COMMITTER_EMAIL": "torvalds@example.org",
+            }
+
+            def git(cwd: Path, *args: str, date: str = "2026-11-02T10:00:00Z") -> str:
+                r = subprocess.run(
+                    ["git", "-C", str(cwd), *args],
+                    env={**env, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date},
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return r.stdout.strip()
+
+            subprocess.run(["git", "init", "--bare", "-q", "-b", "master", str(origin)], check=True, env=env)
+            git(root, "clone", "-q", str(origin), str(repo))
+            git(repo, "checkout", "-q", "-b", "master")
+
+            # Old commit outside 40-day window
+            (repo / "fs/fat").mkdir(parents=True, exist_ok=True)
+            (repo / "fs/fat/file.c").write_text("int old = 1;\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "fat: legacy FALLOC_FL_KEEP_SIZE tweak\n\nLegacy detail.", date="2024-01-01T10:00:00Z")
+            git(repo, "tag", "v7.3")
+
+            # v7.4-rc1 on local master
+            (repo / "fs/fat/file.c").write_text("int rc1 = 1;\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "fat: allocate multiple clusters in fallocate\n\nSpeedup 265.4x in test.", date="2026-10-12T10:00:00Z")
+            git(repo, "tag", "v7.4-rc1")
+            git(repo, "push", "-q", "origin", "master", "v7.3", "v7.4-rc1")
+
+            # Newer commits on origin/master + v7.4-rc2 while local master stays behind at v7.4-rc1
+            (repo / "fs/fat/file.c").write_text("int rc2 = 1;\n")
+            git(repo, "add", "-A")
+            git(
+                repo,
+                "commit",
+                "-q",
+                "-m",
+                "fat: preallocate space before expanding in fat_cont_expand()\n\n"
+                "Move preallocation helper used by fat_fallocate(FALLOC_FL_KEEP_SIZE).\n"
+                "Preallocate cluster space and measure 162.15x.",
+                date="2026-11-02T10:00:00Z",
+            )
+            rc2_sha = git(repo, "rev-parse", "HEAD")
+            git(repo, "tag", "v7.4-rc2")
+            git(repo, "push", "-q", "origin", "master", "v7.4-rc2")
+            git(repo, "reset", "--hard", "v7.4-rc1")
+
+            # Also verify a fetched -rc tag ahead of origin/master is reached when local+origin are behind
+            with (
+                patch.object(cq, "get_repo_dir", lambda: repo),
+                patch.object(rs, "get_repo_dir", lambda: repo),
+                patch("webapp.backend.services.commit_facts.commit_ids", return_value={}),
+                patch("webapp.backend.config.get_active_repository", lambda: {"name": "linux", "default_branch": "master"}),
+            ):
+                rs._TAGS_CACHE.clear()
+                rs._LATEST_CACHE.clear()
+                self.assertEqual(rs.latest_branch(), "origin/master")
+
+                # Multi-word subject+body query matches rc2 commit when version is omitted
+                res_multi = cq.query_commits("", text="fallocate cluster", include_body=True)
+                self.assertIn(rc2_sha, [c["commit_hash"] for c in res_multi["commits"]])
+
+                # Body-only numeric token matches rc1 commit
+                res_num = cq.query_commits("", text="265.4", include_body=True)
+                self.assertEqual(len(res_num["commits"]), 1)
+                self.assertIn("265.4x", res_num["commits"][0]["body"])
+
+                # Body-only symbol matches rc2 commit
+                res_sym = cq.query_commits("", text="FALLOC_FL_KEEP_SIZE", include_body=True)
+                self.assertEqual(res_sym["commits"][0]["commit_hash"], rc2_sha)
+
+                # Non-path filter with 0 hits in narrow window falls back to full history
+                with patch.object(cq, "DEFAULT_PATH_WINDOW_DAYS", 40):
+                    res_old = cq.query_commits("", text="legacy", include_body=False)
+                    self.assertEqual(len(res_old["commits"]), 1)
+                    self.assertNotIn("window_applied", res_old)
 
 
 if __name__ == "__main__":

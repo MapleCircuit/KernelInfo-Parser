@@ -2241,10 +2241,11 @@ class TestMcpTools(_McpFixture):
 
         # 9. query_commits(include_body=True) & get_commit(include=["merged_commits"])
         with patch.object(
-            v1_router._git_service,
-            "get_commits",
+            v1_router,
+            "run_commit_query",
             return_value={
-                "version": "v3.0",
+                "version": "",
+                "has_more": False,
                 "commits": [
                     {
                         "commit_hash": "a" * 40,
@@ -2258,6 +2259,7 @@ class TestMcpTools(_McpFixture):
                 self.call("query_commits", {"q": "vfs-7.4-rc1.sync_close", "include_body": True})
             )
         self.assertTrue(qc_mock.call_args.kwargs.get("include_body"))
+        self.assertEqual(qc_mock.call_args.kwargs.get("text"), "vfs-7.4-rc1.sync_close")
         self.assertEqual(qc["commits"][0]["body"], "Merge rationale body.")
 
         with (
@@ -2489,6 +2491,91 @@ class TestMcpTools(_McpFixture):
             self.assertIn("contributors", mcp_cm_v)
             self.assertIn("released", mcp_cm_v["relations"])
             self.assertIn("linked_emails", mcp_cm_v["relations"])
+
+    def test_man_pages_default_version_direct_page_and_compact_capabilities(self) -> None:
+        # 1. Non-linux repo (man-pages) resolves to its own latest tag instead of linux 'v3.0'
+        sl = self.assertToolOk(self.call("get_file_slice", {"repo": "man-pages", "path": "man2/read.2"}))
+        self.assertEqual(sl["repo"], "man-pages")
+        self.assertEqual(sl["version"], "man-pages-6.10")
+        self.assertIn(".TH READ 2", sl["content"])
+
+        tree = self.assertToolOk(self.call("get_tree", {"repo": "man-pages"}))
+        self.assertEqual(tree["repo"], "man-pages")
+        self.assertEqual(tree["version"], "man-pages-6.10")
+
+        grep = self.assertToolOk(self.call("grep_code", {"repo": "man-pages", "q": "file descriptor"}))
+        self.assertEqual(grep["repo"], "man-pages")
+        self.assertEqual(grep["version"], "man-pages-6.10")
+
+        # 2. lookup_man returns full page content directly when name/section resolves uniquely
+        direct_man = self.assertToolOk(self.call("lookup_man", {"name": "read", "section": "2"}))
+        self.assertEqual(direct_man["repo"], "man-pages")
+        self.assertEqual(direct_man["mode"], "page")
+        self.assertEqual(direct_man["version"], "man-pages-6.10")
+        self.assertEqual(direct_man["path"], "man2/read.2")
+        self.assertIn("doc", direct_man)
+
+        # Ambiguous multi-section match preserves mode='resolve' with disambiguation matches
+        with patch("webapp.backend.services.man_service.matching_pages", return_value=[
+            {"name": "stat", "section": "2", "path": "man2/stat.2"},
+            {"name": "stat", "section": "3type", "path": "man3type/stat.3type"},
+        ]):
+            ambig = self.assertToolOk(self.call("lookup_man", {"name": "read"}))
+        self.assertEqual(ambig["mode"], "resolve")
+        self.assertEqual(len(ambig["matches"]), 2)
+
+        # Explicit path continues returning mode='page' without version
+        by_path = self.assertToolOk(self.call("lookup_man", {"path": "man2/read.2"}))
+        self.assertEqual(by_path["mode"], "page")
+        self.assertEqual(by_path["version"], "man-pages-6.10")
+
+        # 3. get_capabilities(include_status=True) omits db.tables, caps recent, and surfaces latest_indexed/latest_rc
+        fake_versions = {
+            "versions": [
+                {"vname": "v3.0", "ref_type": 1, "indexed": True},
+                {"vname": "v7.3", "ref_type": 1, "indexed": True},
+                {"vname": "v7.4-rc6", "ref_type": 1, "indexed": True},
+            ]
+        }
+        recent_20 = [{"version": f"v6.{i}", "commit": f"{i:012x}", "finished_at": 100 + i} for i in range(20)]
+
+        def fake_status(*, include_tables: bool = True):
+            res = {
+                "repository": "linux",
+                "catalog": {"tags": 30, "parsed": 20, "parsing": 0, "git_only": 10},
+                "parsing": [],
+                "recent": list(recent_20),
+                "available": True,
+            }
+            if include_tables:
+                res["db"] = {"tables": [{"name": f"t_{i}", "rows_estimate": i, "data_mb": 1.0, "index_mb": 0.5} for i in range(88)], "total_mb": 132.0}
+            return res
+
+        with (
+            patch("webapp.backend.routers.versions.get_versions", return_value=fake_versions),
+            patch.object(v1_router, "ingest_status", side_effect=fake_status) as m_ing,
+            patch.object(v1_router, "get_repo_status", side_effect=lambda: fake_status(include_tables=True)),
+        ):
+            compact = self.assertToolOk(self.call("get_capabilities", {"include_status": True}))
+            self.assertEqual(m_ing.call_args.kwargs.get("include_tables"), False)
+            self.assertEqual(compact["latest_indexed"], "v7.4-rc6")
+            self.assertEqual(compact["latest_rc"], "v7.4-rc6")
+            self.assertEqual(compact["status"]["latest_indexed"], "v7.4-rc6")
+            self.assertEqual(compact["status"]["latest_rc"], "v7.4-rc6")
+            self.assertNotIn("db", compact["status"])
+            self.assertEqual(len(compact["status"]["recent"]), 5)
+
+            verbose = self.assertToolOk(self.call("get_capabilities", {"include_status": True, "verbose": True}))
+            self.assertEqual(len(verbose["status"]["db"]["tables"]), 88)
+            self.assertEqual(len(verbose["status"]["recent"]), 20)
+
+        # 4. Tightened MCP descriptions stay concise and informative
+        descs = {t["name"]: t["description"] for t in self.rpc("tools/list", {}).json()["result"]["tools"]}
+        self.assertIn("search_mail", descs["query_commits"])
+        self.assertIn("latest branch/RC", descs["query_commits"])
+        self.assertIn("unique", descs["lookup_man"])
+        self.assertIn("latest release/ref", descs["get_file_slice"])
+        self.assertIn("latest release/ref", descs["get_file_history"])
 
 
 class TestMcpSecurity(unittest.TestCase):

@@ -43,7 +43,7 @@ class KernelCommitEmailResolver:
     MAX_WILDCARD_EXPANSION = 1000
 
     LINK_MID_RE = re.compile(
-        r"(?:lore\.kernel\.org/(?:r/|[^/\s]+/)|patch\.msgid\.link/)([^\s/>]+)",
+        r"(?:lore\.kernel\.org/(?:(?:r|all|[A-Za-z0-9_.+-]+)/)?|lkml\.kernel\.org/r/|patch\.msgid\.link/)([^\s/\"'>)?#&@]+(?:@|%40)[^\s/\"'>)?#&]+)",
         re.IGNORECASE,
     )
     MSGID_TRAILER_RE = re.compile(

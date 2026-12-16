@@ -66,9 +66,12 @@ def query_commits(
     if "\0" in q:
         raise HTTPException(status_code=400, detail="Invalid q: NUL byte not allowed.")
     q = re.sub(r"[\r\n]+", " ", q)
+    q_clean = q.strip()
+    is_hex_q = bool(q_clean and _HEX_QUERY.fullmatch(q_clean.lower()))
     ver = resolve_version(version) if version else ""
     structured = any((path, author, committer, role, since, until, range, release, merges, section))
-    if structured:
+    use_git_query = structured or (bool(q_clean) and not is_hex_q)
+    if use_git_query:
         validate_pathspecs(path)
         page_num = (offset // limit) + 1
         rel_off = offset - (page_num - 1) * limit
@@ -298,7 +301,7 @@ def _relations_linked_emails(sha: str, links: list[Any]) -> list[dict[str, Any]]
     known = {e.get("message_id") for e in linked}
     for raw in links:
         mid = str(raw or "").strip().strip("<>")
-        if mid and mid not in known:
+        if mid and not mid.startswith("@") and mid not in known:
             known.add(mid)
             linked.append({
                 "message_id": mid,

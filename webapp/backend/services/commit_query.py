@@ -48,13 +48,20 @@ def ere_escape(text: str) -> str:
     return _ERE_SPECIAL.sub(r"\\\1", text)
 
 
-def commit_text_match_rank(query: str, subject: str, author_name: str = "") -> int:
-    """Token-boundary relevance tier for commit text search (`0` = strict whole token, `1` = underscore-delimited
-    alphanumeric token such as `CONFIG_EXT3_FS`, `2` = internal substring collision such as `zext32`/`context3`)."""
-    q = (query or "").strip()
-    if not q:
-        return 0
-    esc = re.escape(q)
+def split_query_terms(text: str) -> list[str]:
+    """Split search text into AND-matched terms, preserving a fully quoted phrase as a single term."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+        inner = cleaned[1:-1].strip()
+        return [inner] if inner else []
+    return cleaned.split()[:8]
+
+
+def _single_term_rank(term: str, subject: str, author_name: str = "") -> int:
+    """Token-boundary relevance tier for one query term (0 = strict, 1 = alnum boundary, 2 = substring/body)."""
+    esc = re.escape(term)
     strict_re = re.compile(rf"(?<![A-Za-z0-9_]){esc}(?![A-Za-z0-9_])", re.IGNORECASE)
     subj = subject or ""
     auth = author_name or ""
@@ -64,6 +71,15 @@ def commit_text_match_rank(query: str, subject: str, author_name: str = "") -> i
     if alnum_re.search(subj) or alnum_re.search(auth):
         return 1
     return 2
+
+
+def commit_text_match_rank(query: str, subject: str, author_name: str = "") -> int:
+    """Token-boundary relevance tier for commit text search (`0` = strict whole token, `1` = underscore-delimited
+    alphanumeric token such as `CONFIG_EXT3_FS`, `2` = internal substring collision or body-only match)."""
+    terms = split_query_terms(query)
+    if not terms:
+        return 0
+    return max(_single_term_rank(term, subject, author_name) for term in terms)
 
 
 def clean_text(value: Any, what: str, *, max_len: int = MAX_TEXT) -> str:
@@ -131,6 +147,27 @@ def parse_roles(roles: list[str] | None) -> list[tuple[str, str]]:
     return out[:8]
 
 
+def _default_start_revs() -> list[str]:
+    """Freshest reachable commit SHA(s) for versionless/`latest` queries without full release-tag ancestry scans."""
+    from webapp.backend.services import release_service as rs
+
+    branch = rs.latest_branch()
+    branch_sha = rs.resolve_sha(branch) if branch else None
+    if not branch_sha:
+        branch_sha = _resolve("HEAD", "revision")
+
+    tags = rs.tag_commits()
+    mainline = rs.releases("mainline")
+    newest_sha = tags.get(mainline[-1]) if mainline else None
+    if newest_sha and newest_sha != branch_sha:
+        if rs._is_ancestor(newest_sha, branch_sha):
+            return [branch_sha]
+        if rs._is_ancestor(branch_sha, newest_sha):
+            return [newest_sha]
+        return [branch_sha, newest_sha]
+    return [branch_sha]
+
+
 def section_pathspecs(version_name: str, section: str) -> list[str]:
     """F: (include) and X: (exclude) patterns of a MAINTAINERS section as validated path filters."""
     from parser.maintainer_ast.maintainer_types import PatternType
@@ -138,10 +175,7 @@ def section_pathspecs(version_name: str, section: str) -> list[str]:
     from webapp.backend.services.insights_service import _load_maintainers
 
     if not version_name or version_name == rs.LATEST_RELEASE:
-        try:
-            rev = rs.latest_info()["sha"]
-        except HTTPException:
-            rev = _resolve("HEAD", "revision")
+        rev = _default_start_revs()[0]
         sha = rev
     else:
         rev = version_name
@@ -181,8 +215,8 @@ def build_log_args(*, start: list[str], paths: list[str], author: str = "", comm
     if committer:
         args.append(f"--committer={ere_escape(committer)}")
     greps = [f"--grep=^{ere_escape(trailer)}:.*{ere_escape(value)}" for trailer, value in roles]
-    if text:
-        greps.append(f"--grep={ere_escape(text)}")
+    for term in split_query_terms(text):
+        greps.append(f"--grep={ere_escape(term)}")
     args.extend(greps)
     if len(greps) > 1:
         args.append("--all-match")
@@ -195,6 +229,78 @@ def build_log_args(*, start: list[str], paths: list[str], author: str = "", comm
     args.append("--")
     args += git_pathspecs(paths) if paths else []
     return args
+
+
+def _run_log(
+    *,
+    start: list[str],
+    specs: list[str],
+    author: str,
+    committer: str,
+    role_list: list[tuple[str, str]],
+    since: str,
+    until: str,
+    merges: str,
+    text: str,
+    skip: int,
+    limit: int,
+    include_body: bool,
+) -> list[dict[str, Any]]:
+    """Execute one validated `git log` query and parse commit records."""
+    args = build_log_args(
+        start=start,
+        paths=specs,
+        author=author,
+        committer=committer,
+        roles=role_list,
+        since=since,
+        until=until,
+        merges="" if merges == "all" else merges,
+        text=text,
+        skip=skip,
+        limit=limit,
+        include_body=include_body,
+    )
+    eff_timeout = remaining_request_budget(QUERY_TIMEOUT, reserve=1.0, minimum=1.0)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(get_repo_dir()), *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=eff_timeout,
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail="The commit query took too long: narrow it with a path or a release.") from None
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"git unavailable: {exc}") from exc
+    if proc.returncode != 0:
+        raise HTTPException(status_code=400, detail=(proc.stderr.strip().splitlines() or ["git log failed"])[-1][:300])
+    from webapp.backend.services.git_service import format_commit_body
+
+    rows: list[dict[str, Any]] = []
+    for rec in proc.stdout.split("\x1e"):
+        parts = rec.strip("\n").split("\x1f")
+        if len(parts) < 6 or not _FULL_SHA.match(parts[0]):
+            continue
+        item: dict[str, Any] = {
+            "commit_hash": parts[0],
+            "author_name": parts[1],
+            "author_email": parts[2],
+            "author_date": int(parts[3]) if parts[3].isdigit() else 0,
+            "subject": parts[4],
+            "is_merge": len(parts[5].split()) > 1,
+        }
+        if include_body:
+            raw_b = parts[6] if len(parts) > 6 else ""
+            b_txt, b_trunc, b_len = format_commit_body(raw_b, subject=parts[4])
+            item["body"] = b_txt
+            if b_trunc:
+                item["body_truncated"] = True
+                item["body_bytes"] = b_len
+        rows.append(item)
+    return rows
 
 
 def query_commits(version_name: str, *, paths: list[str] | None = None, author: str = "", committer: str = "",
@@ -239,19 +345,18 @@ def query_commits(version_name: str, *, paths: list[str] | None = None, author: 
         else:
             range_desc = f"{release} cycle"
     else:
-        from webapp.backend.services.release_service import LATEST_RELEASE, latest_info
+        from webapp.backend.services.release_service import LATEST_RELEASE
         if not version_name or version_name == LATEST_RELEASE:
-            try:
-                start = [latest_info()["sha"]]
-            except HTTPException:
-                start = [_resolve("HEAD", "revision")]
+            start = _default_start_revs()
         else:
             start = [_resolve(version_name, "revision")]
 
     effective_since = since
     window_applied: str | None = None
-    if specs and not since and not until and not range_ and not release and DEFAULT_PATH_WINDOW_DAYS > 0:
-        tip_ts = _commit_timestamp(start[0])
+    has_filter = bool(specs or author or committer or role_list or text)
+    if has_filter and not since and not until and not range_ and not release and DEFAULT_PATH_WINDOW_DAYS > 0:
+        tip_timestamps = [ts for ts in (_commit_timestamp(s) for s in start if not s.startswith("^")) if ts is not None]
+        tip_ts = max(tip_timestamps) if tip_timestamps else None
         if tip_ts is not None and tip_ts > DEFAULT_PATH_WINDOW_DAYS * 86400:
             effective_since = _dt.datetime.fromtimestamp(
                 tip_ts - DEFAULT_PATH_WINDOW_DAYS * 86400, tz=_dt.UTC
@@ -260,38 +365,37 @@ def query_commits(version_name: str, *, paths: list[str] | None = None, author: 
             if not range_desc:
                 range_desc = f"last {DEFAULT_PATH_WINDOW_DAYS}d (since {effective_since})"
 
-    args = build_log_args(start=start, paths=specs, author=author, committer=committer, roles=role_list,
-                          since=effective_since, until=until, merges="" if merges == "all" else merges, text=text,
-                          skip=skip_rows, limit=limit, include_body=include_body)
-    eff_timeout = remaining_request_budget(QUERY_TIMEOUT, reserve=1.0, minimum=1.0)
-    try:
-        proc = subprocess.run(["git", "-C", str(get_repo_dir()), *args], check=False, capture_output=True, text=True,
-                              timeout=eff_timeout, errors="replace")
-    except subprocess.TimeoutExpired:
-        raise HTTPException(status_code=504, detail="The commit query took too long: narrow it with a path or a release.") from None
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f"git unavailable: {exc}") from exc
-    if proc.returncode != 0:
-        raise HTTPException(status_code=400, detail=(proc.stderr.strip().splitlines() or ["git log failed"])[-1][:300])
-    from webapp.backend.services.git_service import format_commit_body
-    rows = []
-    for rec in proc.stdout.split("\x1e"):
-        parts = rec.strip("\n").split("\x1f")
-        if len(parts) < 6 or not _FULL_SHA.match(parts[0]):
-            continue
-        item: dict[str, Any] = {
-            "commit_hash": parts[0], "author_name": parts[1], "author_email": parts[2],
-            "author_date": int(parts[3]) if parts[3].isdigit() else 0, "subject": parts[4],
-            "is_merge": len(parts[5].split()) > 1,
-        }
-        if include_body:
-            raw_b = parts[6] if len(parts) > 6 else ""
-            b_txt, b_trunc, b_len = format_commit_body(raw_b, subject=parts[4])
-            item["body"] = b_txt
-            if b_trunc:
-                item["body_truncated"] = True
-                item["body_bytes"] = b_len
-        rows.append(item)
+    rows = _run_log(
+        start=start,
+        specs=specs,
+        author=author,
+        committer=committer,
+        role_list=role_list,
+        since=effective_since,
+        until=until,
+        merges=merges,
+        text=text,
+        skip=skip_rows,
+        limit=limit,
+        include_body=include_body,
+    )
+    if not rows and not specs and window_applied and skip_rows == 0 and remaining_request_budget(QUERY_TIMEOUT, reserve=2.0, minimum=0.0) >= 5.0:
+        rows = _run_log(
+            start=start,
+            specs=specs,
+            author=author,
+            committer=committer,
+            role_list=role_list,
+            since="",
+            until=until,
+            merges=merges,
+            text=text,
+            skip=skip_rows,
+            limit=limit,
+            include_body=include_body,
+        )
+        window_applied = None
+        range_desc = ""
     if text and rows:
         rows.sort(key=lambda r: commit_text_match_rank(text, r.get("subject", ""), r.get("author_name", "")))
     has_more = len(rows) > limit

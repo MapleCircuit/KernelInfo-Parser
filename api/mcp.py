@@ -99,8 +99,8 @@ SERVER_INSTRUCTIONS = (
     "Indexed kernel repository analysis: source, ASTs, symbols, call graphs, git history, Kconfig, "
     "KAPI, LKML, maintainers, docs, man pages, CVEs, and NodeMap canvases. Call `get_capabilities` "
     "first for repos, features, limits, and timeouts. Optional `repo` overrides active repo "
-    "(`lookup_man` defaults to `man-pages` when configured); `version` defaults to latest indexed "
-    "mainline release; `arch` defaults to `x86_64`.\n"
+    "(`lookup_man` defaults to `man-pages` when configured); `version` defaults to the active "
+    "repository's latest release/ref; `arch` defaults to `x86_64`.\n"
     "NodeMap: call `preview_nodemap_canvas` to build/edit/nest/group/export (`hydrate=true` resolves "
     "identifiers server-side). Pass `draft_id` + `include_canvas=false` for multi-step edits, then "
     "fetch with `include_canvas=true` or `export_format` (`mermaid`/`dot`/`json`) and `verbose=false`."
@@ -143,7 +143,10 @@ _DIRECT_TOOL_DESCS: dict[str, str] = {
     "get_symbol_references": "Symbol cross-references, local scope, and `CPPro_include` lookup.",
     "get_implementations": "Ops-table / function-pointer implementations by `struct` or `function`.",
     "grep_code": "Bounded `git grep` over a revision tree.",
-    "query_commits": "Commit search and structured `git log` query (optional bounded `include_body`).",
+    "query_commits": (
+        "Commit subject/body search via `git log` (omitted `version` covers up to latest branch/RC; "
+        "default 730d lookback, optional `include_body`). Prefer `search_mail` or `get_release_insights` for broad recent-cycle discovery."
+    ),
     "get_file_blame": "Bounded `git blame` line slice.",
     "search_kconfig": "Search Kconfig symbols by name or prompt.",
     "lookup_kconfig_defconfigs": "List/read arch defconfigs or ARCH presets.",
@@ -151,7 +154,7 @@ _DIRECT_TOOL_DESCS: dict[str, str] = {
     "get_stable_backport_gaps": "Stable series list, summary, or missing backport candidates.",
     "check_watched_changes": "Check watched files/dirs/symbols/Kconfig/sections between `from` and `to`.",
     "lookup_docs": "Kernel-doc for `path` or `Documentation/` RST label search.",
-    "lookup_man": "Linux man-pages lookup (auto-routes to `man-pages` when `repo` omitted).",
+    "lookup_man": "Linux man-pages lookup (auto-routes to `man-pages`; returns full page directly on unique `name`/`section` match).",
     "get_nodemap_struct": "Struct/union AST members with preprocessor guards.",
     "list_nodemap_canvases": "List server NodeMap canvases.",
 }
@@ -1188,6 +1191,18 @@ def _project_mcp_result(
                     else:
                         deduped_repos.append(entry)
                 out["repositories"] = deduped_repos
+            if isinstance(out.get("status"), dict):
+                st = dict(out["status"])
+                if isinstance(st.get("db"), dict):
+                    db_d = dict(st["db"])
+                    db_d.pop("tables", None)
+                    if db_d:
+                        st["db"] = db_d
+                    else:
+                        st.pop("db", None)
+                if isinstance(st.get("recent"), list) and len(st["recent"]) > 5:
+                    st["recent"] = st["recent"][:5]
+                out["status"] = st
         return out
 
     if name == "preview_nodemap_canvas":

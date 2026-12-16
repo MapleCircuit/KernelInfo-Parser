@@ -87,6 +87,67 @@ class TestRows(unittest.TestCase):
         self.assertIn("lore-msg@kernel.org", links)
         self.assertIn("987654", links)
 
+    def test_root_path_lore_links_never_truncate_to_domain(self) -> None:
+        """Root-path lore.kernel.org/<msgid> trailers extract the full Message-ID, never @domain."""
+        msg = (
+            "fat: preallocate space\n\n"
+            "Link: https://lore.kernel.org/20261012171106.146243-4-matheus.aalmeida@inf.ufrgs.br\n"
+            "Link: https://lore.kernel.org/20261024013021.251898-1-matheus.aalmeida@inf.ufrgs.br/\n"
+            "Link: https://lore.kernel.org/linux-fsdevel/msg1%40example.org/T/#u\n"
+            "Link: https://lore.kernel.org/linux-fsdevel/\n"
+            "Link: https://lore.kernel.org/all/\n"
+            "Link: https://lore.kernel.org/r/msg2@kernel.org?foo=1#bar\n"
+        )
+        _rels, links = pcr.relation_rows(msg)
+        self.assertEqual(
+            links,
+            [
+                "20261012171106.146243-4-matheus.aalmeida@inf.ufrgs.br",
+                "20261024013021.251898-1-matheus.aalmeida@inf.ufrgs.br",
+                "msg1@example.org",
+                "msg2@kernel.org",
+            ],
+        )
+        self.assertFalse(any(mid.startswith("@") for mid in links))
+
+    def test_db_relations_repairs_truncated_at_domain_links_on_read(self) -> None:
+        from tests.db_fixtures import make_db
+        from webapp.backend.services import commit_relations as wcr
+
+        sha = "c" * 40
+        db = make_db(
+            "sqlite",
+            tables=TABLES,
+            rows={
+                "m_repository": [{"repo_id": 1, "network_id": 1, "name": "linux", "git_url": "", "default_branch": "master"}],
+                "m_commit": [
+                    {
+                        "commit_id": 7,
+                        "network_id": 1,
+                        "commit_hash": bytes.fromhex(sha),
+                        "author_id": 1,
+                        "author_date": 1700000000,
+                        "committer_id": 1,
+                        "committer_date": 1700000000,
+                        "subject": "fat: fix",
+                        "message": "",
+                    }
+                ],
+                "m_commit_link": [{"commit_id": 7, "message_id": "@inf.ufrgs.br"}],
+            },
+        )
+        raw_msg = "fat: fix\n\nLink: https://lore.kernel.org/20261012171106.146243-4-matheus.aalmeida@inf.ufrgs.br\n"
+        with (
+            mock.patch.object(wcr, "db_ready", return_value=True),
+            mock.patch.object(wcr, "get_reader", side_effect=db.reader),
+            mock.patch.object(wcr, "get_active_network_id", return_value=1),
+            mock.patch.object(wcr, "_git", return_value=raw_msg),
+        ):
+            rel = wcr.db_relations(sha)
+        self.assertIsNotNone(rel)
+        assert rel is not None
+        self.assertEqual(rel["links"], ["20261012171106.146243-4-matheus.aalmeida@inf.ufrgs.br"])
+
     def test_subject_line_revert(self) -> None:
         """Subject line revert when body lacks 'This reverts commit ...'."""
         msg = "Revert \"1234567\" (\"broken change\")\n\nSome discussion why we reverted."

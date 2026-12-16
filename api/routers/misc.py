@@ -276,7 +276,7 @@ def _lookup_man_impl(
 ) -> dict[str, Any]:
     if path:
         clean_path = _validate_man_rel_path(path)
-        ver = resolve_version(version) if version else (man_service.tags().get("tags") or [{}])[0].get("name", "")
+        ver = resolve_version(version)
         if not ver:
             raise HTTPException(status_code=404, detail="No man-pages version available.")
         res = man_service.page(ver, path=clean_path, kernel=kernel or None)
@@ -288,7 +288,16 @@ def _lookup_man_impl(
             res = man_service.page(ver, name=name, section=section or None, kernel=kernel or None)
             return {"repo": get_active_repo_name(), "mode": "page", **res}
         resolved = man_service.resolve(name, section or None, kernel or None)
-        return {"repo": get_active_repo_name(), "mode": "resolve", **resolved}
+        if not resolved.get("available") or not resolved.get("version") or not resolved.get("path"):
+            return {"repo": get_active_repo_name(), "mode": "resolve", **resolved}
+        try:
+            matches = man_service.matching_pages(resolved["version"], name, section or None)
+        except Exception:  # noqa: BLE001 - fall back to resolved single path if listing fails
+            matches = []
+        if len(matches) <= 1:
+            res = man_service.page(resolved["version"], path=resolved["path"], kernel=kernel or None)
+            return {"repo": get_active_repo_name(), "mode": "page", **res}
+        return {"repo": get_active_repo_name(), "mode": "resolve", **resolved, "matches": matches}
 
     if version:
         ver = safe_rev(version, "version")

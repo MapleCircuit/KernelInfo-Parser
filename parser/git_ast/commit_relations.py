@@ -52,8 +52,12 @@ STABLE_CC_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 LINK_RE = re.compile(
-    r"^[ \t]*(?:Link|Closes|Lore):[ \t]*<?https?://(?:lore\.kernel\.org/(?:r|all|[A-Za-z0-9_.+-]+)|lkml\.kernel\.org/r|patch\.msgid\.link|"
-    r"marc\.info/\?i=)/?([^\s/\"'>)]+)",
+    r"^[ \t]*(?:Link|Closes|Lore):[ \t]*<?https?://(?:"
+    r"lore\.kernel\.org/(?:(?:r|all|[A-Za-z0-9_.+-]+)/)?|"
+    r"lkml\.kernel\.org/r/|"
+    r"patch\.msgid\.link/|"
+    r"marc\.info/\?i="
+    r")([^\s/\"'>)?#&@]+(?:@|%40)[^\s/\"'>)?#&]+)",
     re.IGNORECASE | re.MULTILINE,
 )
 MESSAGE_ID_RE = re.compile(r"^[ \t]*(?:Message-Id|Closes|Lore):[ \t]*<?([^\s<>]+@[^\s<>]+)>?", re.IGNORECASE | re.MULTILINE)

@@ -185,45 +185,106 @@ class GitReader:
 
 # Concurrent readers per repository. One `git cat-file --batch` stream answers one request at a
 # time, so a single reader made file views wait behind history timelines (hundreds of blobs),
-# Kconfig model builds and include walks. Readers are spawned only when every existing one is busy.
+# Kconfig model builds and include walks. Cold-start bootstrap is serialized and a short grace wait
+# prefers reusing an active warm reader before scaling up to `READERS_PER_REPO`.
 READERS_PER_REPO = 4
+SCALE_WAIT_SECONDS = 0.05
 
 
 class _RepoReaders:
     """Up to `size` GitReaders of one repository; a read checks out an idle one (most recently used first)."""
 
-    def __init__(self, repo_dir: str, size: int) -> None:
+    def __init__(self, repo_dir: str, size: int, scale_wait: float = SCALE_WAIT_SECONDS) -> None:
         self.repo_dir = repo_dir
         self.size = max(1, size)
+        self._scale_wait = max(0.0, float(scale_wait))
         self.readers: list[GitReader] = []
         self._idle: list[GitReader] = []
+        self._spawning: bool = False
+        self._closed: bool = False
         self._cond = threading.Condition()
 
     @contextmanager
     def checkout(self) -> Iterator[GitReader]:
         deadline = time.monotonic() + 30.0
+        reader: GitReader | None = None
+        is_bootstrap = False
         with self._cond:
-            while not self._idle and len(self.readers) >= self.size:
+            while True:
+                if self._closed:
+                    raise RuntimeError("Git reader pool is closed")
+                if self._idle:
+                    reader = self._idle.pop()
+                    break
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     raise RuntimeError("Timed out waiting for git reader")
+                if self._spawning:
+                    self._cond.wait(timeout=rem)
+                    continue
+                if not self.readers:
+                    reader = GitReader(self.repo_dir)
+                    self.readers.append(reader)
+                    self._spawning = True
+                    is_bootstrap = True
+                    break
+                if len(self.readers) < self.size:
+                    if self._scale_wait > 0:
+                        self._cond.wait(timeout=min(self._scale_wait, rem))
+                        if self._closed:
+                            raise RuntimeError("Git reader pool is closed")
+                        if self._idle:
+                            reader = self._idle.pop()
+                            break
+                        if self._spawning:
+                            continue
+                    if len(self.readers) < self.size:
+                        reader = GitReader(self.repo_dir)
+                        self.readers.append(reader)
+                        break
+                    continue
                 self._cond.wait(timeout=rem)
-            if self._idle:
-                reader = self._idle.pop()
-            else:
-                reader = GitReader(self.repo_dir)
-                self.readers.append(reader)
+
+        if is_bootstrap:
+            try:
+                with reader._lock:
+                    reader._ensure_process()
+            except Exception:
+                with self._cond:
+                    if reader in self.readers:
+                        self.readers.remove(reader)
+                    self._spawning = False
+                    self._cond.notify_all()
+                raise
+            with self._cond:
+                self._spawning = False
+                self._cond.notify_all()
+
         try:
             yield reader
         finally:
+            close_now = False
             with self._cond:
-                self._idle.append(reader)
-                self._cond.notify()
+                if self._closed:
+                    if reader in self.readers:
+                        self.readers.remove(reader)
+                    close_now = True
+                else:
+                    self._idle.append(reader)
+                    self._cond.notify()
+            if close_now:
+                reader.close()
 
     def close(self) -> None:
         with self._cond:
-            for reader in self.readers:
-                reader.close()
+            self._closed = True
+            to_close = list(self.readers)
+            self.readers.clear()
+            self._idle.clear()
+            self._spawning = False
+            self._cond.notify_all()
+        for reader in to_close:
+            reader.close()
 
 
 class GitReaderPool:
@@ -235,7 +296,7 @@ class GitReaderPool:
         self._lock = threading.Lock()
 
     def _group(self) -> _RepoReaders:
-        key = str(get_repo_dir())
+        key = str(Path(get_repo_dir()).resolve())
         with self._lock:
             group = self._groups.get(key)
             if group is None:

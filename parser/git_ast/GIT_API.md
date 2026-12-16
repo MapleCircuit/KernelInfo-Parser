@@ -338,7 +338,7 @@ SQLite relation index (`webapp/backend/services/commit_relations.py` re-exports 
 | 2 `KIND_REVERTS` | `This reverts commit <hex>.` | target |
 | 3 `KIND_UPSTREAM` | `commit <hex> upstream.`, `[ Upstream commit <hex> ]`, `(cherry picked from commit <hex>)` | target (the commit this one backports; itself excluded) |
 | 4 `KIND_STABLE_CC` | `Cc: stable@vger.kernel.org # <annotation>` | annotation in `note` (identical ones once) |
-| links | `Link: https://lore.kernel.org/r/<mid>` (also lkml, patch.msgid.link, marc), `Message-Id: <mid>` | `normalize_mid()`: unbracketed, URL-decoded, lower-case |
+| links | `Link: https://lore.kernel.org/<mid>` (root-path, `/r/<mid>`, `/all/<mid>`, `/<list>/<mid>`, lkml, patch.msgid.link, marc), `Message-Id: <mid>` | `normalize_mid()`: unbracketed, URL-decoded, lower-case |
 
 - `parse_relations(text)`: the relations of one message; `relation_rows(message, own_sha)`: `([(kind, idx,
   prefix, note)], [mid])`, `idx` the order per kind; `table_rows(commit_id, rels, links, resolved)`: the

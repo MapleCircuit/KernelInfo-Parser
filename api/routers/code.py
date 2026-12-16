@@ -13,6 +13,7 @@ from api.config import (
     require_feature,
     resolve_default_version,
     resolve_version,
+    resolve_version_summary,
 )
 from api.routers.common import (
     _ENDPOINT_CATALOG,
@@ -90,6 +91,7 @@ def get_capabilities(
         }
         for p in _v1().projects_catalog()
     ]
+    ver_summary = resolve_version_summary()
     out: dict[str, Any] = {
         "repo": active_repo,
         "service": "KernelInfo-Parser AI API",
@@ -110,12 +112,16 @@ def get_capabilities(
             "timeouts": timeouts,
         },
         "active_repo": active_repo,
-        "default_version": resolve_default_version(),
+        "default_version": ver_summary["default_version"],
         "repo_selection": {"header": "X-KI-Repo", "query": "repo"},
         "features": get_active_features(),
         "limits": {**_LIMITS, **timeouts},
         "repositories": repos,
     }
+    if ver_summary.get("latest_indexed") is not None:
+        out["latest_indexed"] = ver_summary["latest_indexed"]
+    if ver_summary.get("latest_rc") is not None:
+        out["latest_rc"] = ver_summary["latest_rc"]
     if include_endpoints:
         out["endpoints"] = _ENDPOINT_CATALOG
     return out

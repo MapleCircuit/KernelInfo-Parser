@@ -99,6 +99,24 @@ class TestTypeSerialization(unittest.TestCase):
         self.assertEqual(restored.patch_id, "deadbeefcafebabe11223344556677889900aabb")
         self.assertEqual(len(restored.blob_hashes), 1)
 
+    def test_commit_features_extracts_root_path_lore_links(self):
+        feat = CommitFeatures(
+            commit_id=43,
+            commit_hash="a" * 40,
+            subject="fat: preallocate space",
+            commit_message=(
+                "Link: https://lore.kernel.org/20261012171106.146243-4-matheus.aalmeida@inf.ufrgs.br\n"
+                "Link: https://lore.kernel.org/20261024013021.251898-1-matheus.aalmeida@inf.ufrgs.br/\n"
+            ),
+        )
+        self.assertEqual(
+            feat.trailer_mids,
+            [
+                "20261012171106.146243-4-matheus.aalmeida@inf.ufrgs.br",
+                "20261024013021.251898-1-matheus.aalmeida@inf.ufrgs.br",
+            ],
+        )
+
     def test_commit_features_non_numeric_commit_id_resilience(self):
         # Unparsed Git commits have SHA as commit_id in GitService; must safely normalize to 0
         feat = CommitFeatures(commit_id="06a9a4408697aaf0b4bd88936a3075a9a0b30124", commit_hash="06a9a4408697aaf0b4bd88936a3075a9a0b30124")

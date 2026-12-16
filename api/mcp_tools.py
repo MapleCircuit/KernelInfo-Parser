@@ -176,7 +176,15 @@ def _handle_get_capabilities(
 ) -> dict[str, Any]:
     out = dict(v1_module.get_capabilities(include_endpoints=bool(include_endpoints or verbose)))
     if include_status:
-        out["status"] = _unwrap_sub_response(v1_module.get_repo_status())
+        if verbose:
+            raw_status = v1_module.get_repo_status()
+        else:
+            raw_status = v1_module._with_repo(v1_module.ingest_status(include_tables=False))
+        st = dict(_unwrap_sub_response(raw_status))
+        for key in ("latest_indexed", "latest_rc"):
+            if out.get(key) is not None:
+                st[key] = out[key]
+        out["status"] = st
     return out
 
 
@@ -1793,7 +1801,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="get_file_slice",
         title="File slice",
-        description="Source line range of `path` or definition span of `symbol` with optional `context`.",
+        description="Source line range of `path` or definition span of `symbol` with optional `context` (`version` defaults to active repo's latest release/ref).",
         rest_path="/api/v1/file",
         model=FileSliceArgs,
         handler=_handle_get_file_slice,
@@ -1843,7 +1851,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="get_file_history",
         title="File history",
-        description="File commits, line-range log (`git log -L`), or symbol release history.",
+        description="File commits, line-range log (`git log -L`), or symbol release history (`version` defaults to active repo's latest release/ref).",
         rest_path="/api/v1/history/file",
         model=FileHistoryArgs,
         handler=_handle_get_file_history,

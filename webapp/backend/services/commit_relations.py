@@ -118,6 +118,22 @@ def _target_row(src: bytes, kind: int, target: str) -> tuple:
     return (src, kind, None, target, target[:8], None)
 
 
+def _repair_truncated_links(sha: str, links: list[str]) -> list[str]:
+    """Repair truncated `@domain` links emitted by older root-path lore regexes using the Git commit message."""
+    if not any(str(mid or "").startswith("@") for mid in links):
+        return links
+    cleaned = [str(mid) for mid in links if mid and not str(mid).startswith("@")]
+    if not _FULL_SHA.match(sha or ""):
+        return cleaned
+    msg = _git(["show", "-s", "--format=%B", sha], timeout=10)
+    if not msg:
+        return cleaned
+    for mid in parse_relations(msg).get("links") or []:
+        if mid and not mid.startswith("@") and mid not in cleaned:
+            cleaned.append(mid)
+    return cleaned
+
+
 def git_subjects(keys: Iterable[bytes]) -> dict[bytes, tuple[int, str]]:
     """{sha bytes: (author time, subject)} read from Git (at most 200 commits per call)."""
     out: dict[bytes, tuple[int, str]] = {}
@@ -355,7 +371,7 @@ class RelationIndex:
             for src in srcs:
                 out[field].append({"sha": src.hex()})
                 related.append(src)
-        out["links"] = [m for (m,) in links.scan(Eq("sha", key), columns=("mid",))]
+        out["links"] = _repair_truncated_links(sha, [m for (m,) in links.scan(Eq("sha", key), columns=("mid",))])
         subjects = self.subjects(related)
         for field in ("fixes", "fixed_by", "reverts", "reverted_by", "upstream", "backports"):
             for item in out[field]:
@@ -592,7 +608,10 @@ def db_relations(sha: str) -> dict[str, Any] | None:
                     out[f"{field}_total"] = len(items)
                     items = items[:LIST_CAP]
                 out[field] = items
-            out["links"] = [_text(r["message_id"]) for r in cur.select_rows("m_commit_link", ["message_id"], {"commit_id": own["commit_id"]})]
+            out["links"] = _repair_truncated_links(
+                sha,
+                [_text(r["message_id"]) for r in cur.select_rows("m_commit_link", ["message_id"], {"commit_id": own["commit_id"]})],
+            )
             targets = [it["sha"] for f in ("fixes", "reverts", "upstream") for it in out[f] if it.get("sha")]
             known = _db_commits(cur, network_id, targets)
     except Exception as exc:  # noqa: BLE001 - the relation index answers

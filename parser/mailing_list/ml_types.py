@@ -232,8 +232,10 @@ class CommitFeatures:
 
         # Auto-extract trailers if not provided
         if not self.trailer_mids and self.message:
+            from urllib.parse import unquote
+
             link_mids = re.findall(
-                r"(?:lore\.kernel\.org/(?:r/|[^/\s]+/)|patch\.msgid\.link/)([^\s/>]+)",
+                r"(?:lore\.kernel\.org/(?:(?:r|all|[A-Za-z0-9_.+-]+)/)?|lkml\.kernel\.org/r/|patch\.msgid\.link/)([^\s/\"'>)?#&@]+(?:@|%40)[^\s/\"'>)?#&]+)",
                 self.message,
                 re.IGNORECASE,
             )
@@ -242,7 +244,13 @@ class CommitFeatures:
                 self.message,
                 re.IGNORECASE | re.MULTILINE,
             )
-            self.trailer_mids = list(dict.fromkeys(m.strip("<> \t\r\n") for m in (link_mids + msgid_mids)))
+            self.trailer_mids = list(
+                dict.fromkeys(
+                    cleaned
+                    for m in (link_mids + msgid_mids)
+                    if (cleaned := unquote(m).strip("<> \t\r\n")) and not cleaned.startswith("@")
+                )
+            )
 
         # Auto-detect merge commit and merge_branch / merge_tag if not provided
         if not self.is_merge and self.subject:

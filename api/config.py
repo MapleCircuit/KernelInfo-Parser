@@ -11,6 +11,7 @@ from typing import Any
 
 from core.config import (
     DEFAULT_OAUTH_REDIRECT_URIS,
+    LINUX_PROJECT,
     _coerce_bool,
     _get_user_env,
     get_api_config,
@@ -494,37 +495,141 @@ def apply_config_file(path: str | os.PathLike[str]) -> Path:
 
 
 def resolve_default_version() -> str:
-    """Resolve the default revision: explicit config/env pin if set, else latest indexed mainline release."""
-    env_ver = _get_user_env("API_DEFAULT_VERSION")
-    if env_ver is not None:
-        cleaned_env = str(env_ver).strip()
-        if cleaned_env and cleaned_env.lower() not in ("auto", "latest"):
-            return safe_rev(cleaned_env, "version")
+    """Resolve the active repository's default revision: explicit pin if set, else latest release/ref."""
+    active = get_active_repository()
+    is_linux = (not is_manpages_entry(active)) and (repository_project_slug(active) == LINUX_PROJECT)
+
+    repo_default = str(active.get("default_version") or "").strip()
+    if repo_default and repo_default.lower() not in ("auto", "latest"):
+        return safe_rev(repo_default, "version")
 
     cfg_default = get_api_server_config()["default_version"]
-    if is_api_default_version_pinned() or (cfg_default and cfg_default != "v3.0"):
-        return cfg_default
+    if is_linux:
+        env_ver = _get_user_env("API_DEFAULT_VERSION")
+        if env_ver is not None:
+            cleaned_env = str(env_ver).strip()
+            if cleaned_env and cleaned_env.lower() not in ("auto", "latest"):
+                return safe_rev(cleaned_env, "version")
+
+        if is_api_default_version_pinned() or (cfg_default and cfg_default != "v3.0"):
+            return cfg_default
 
     try:
         from parser.git_ast.release_order import parse_tag, release_key
         from webapp.backend.routers.versions import get_versions
 
         versions = get_versions(include_rc=False).get("versions") or []
-        mainline: list[str] = []
+        indexed_mainline: list[str] = []
+        git_mainline: list[str] = []
+        git_other_tags: list[str] = []
         for entry in versions:
-            if not entry.get("indexed") or entry.get("ref_type") not in (None, 1):
+            if entry.get("ref_type") not in (None, 1):
                 continue
             vname = str(entry.get("vname") or "").strip()
             if not vname:
                 continue
             parsed = parse_tag(vname)
-            if parsed is not None and parsed.get("kind") == "mainline" and parsed.get("final"):
-                mainline.append(vname)
-        if mainline:
-            return max(mainline, key=release_key)
-    except Exception as exc:  # noqa: BLE001 - fall back to configured default when DB/Git unavailable
-        logger.debug("Default version resolution fell back to %s: %s", cfg_default, exc)
-    return cfg_default
+            is_final_mainline = parsed is not None and parsed.get("kind") == "mainline" and parsed.get("final")
+            if entry.get("indexed") and is_final_mainline:
+                indexed_mainline.append(vname)
+            elif not is_linux:
+                if is_final_mainline:
+                    git_mainline.append(vname)
+                elif not entry.get("is_prerelease"):
+                    git_other_tags.append(vname)
+        if indexed_mainline:
+            return max(indexed_mainline, key=release_key)
+        if not is_linux:
+            if git_mainline:
+                return max(git_mainline, key=release_key)
+            if git_other_tags:
+                return git_other_tags[-1]
+    except Exception as exc:  # noqa: BLE001 - fall back to Git/repo default when DB unavailable
+        logger.debug("Default version catalog lookup fell back: %s", exc)
+
+    if not is_linux:
+        try:
+            from parser.git_ast.release_order import parse_tag, release_key
+            from webapp.backend.services import release_service as rs
+
+            rs_tags = rs.releases("mainline")
+            finals = [t for t in rs_tags if (p := parse_tag(t)) is not None and p.get("final")]
+            if finals:
+                return max(finals, key=release_key)
+            if rs_tags:
+                return rs_tags[-1]
+            branch = rs.latest_branch()
+            if branch:
+                return safe_rev(branch, "version")
+        except Exception as exc:  # noqa: BLE001 - fall back to repo default_branch/HEAD
+            logger.debug("Git default version resolution fell back: %s", exc)
+
+    if is_linux:
+        return cfg_default
+    fallback = str(active.get("default_branch") or "HEAD").strip() or "HEAD"
+    return safe_rev(fallback, "version")
+
+
+def resolve_version_summary() -> dict[str, str | None]:
+    """Return `default_version`, `latest_indexed`, and `latest_rc` for the active repository."""
+    default_ver = resolve_default_version()
+    latest_indexed: str | None = None
+    latest_rc: str | None = None
+    try:
+        from parser.git_ast.release_order import parse_tag, release_key
+        from webapp.backend.routers.versions import get_versions
+
+        versions = get_versions(include_rc=True).get("versions") or []
+        indexed_tags: list[str] = []
+        all_finals: list[str] = []
+        all_rcs: list[str] = []
+        for entry in versions:
+            if entry.get("ref_type") not in (None, 1):
+                continue
+            vname = str(entry.get("vname") or "").strip()
+            if not vname:
+                continue
+            if entry.get("indexed"):
+                indexed_tags.append(vname)
+            parsed = parse_tag(vname)
+            if parsed is not None and parsed.get("kind") == "mainline":
+                if parsed.get("final"):
+                    all_finals.append(vname)
+                elif parsed.get("pre"):
+                    all_rcs.append(vname)
+
+        if indexed_tags:
+            parseable_idx = [t for t in indexed_tags if parse_tag(t) is not None]
+            latest_indexed = max(parseable_idx, key=release_key) if parseable_idx else indexed_tags[-1]
+
+        indexed_finals = [
+            t for t in indexed_tags if (p := parse_tag(t)) is not None and p.get("kind") == "mainline" and p.get("final")
+        ]
+        newest_indexed_final = max(indexed_finals, key=release_key) if indexed_finals else None
+        indexed_rcs = [
+            t
+            for t in indexed_tags
+            if (p := parse_tag(t)) is not None
+            and p.get("kind") == "mainline"
+            and p.get("pre")
+            and (newest_indexed_final is None or release_key(t) > release_key(newest_indexed_final))
+        ]
+        if indexed_rcs:
+            latest_rc = max(indexed_rcs, key=release_key)
+        else:
+            newest_final = max(all_finals, key=release_key) if all_finals else None
+            unreleased_rcs = [
+                t for t in all_rcs if newest_final is None or release_key(t) > release_key(newest_final)
+            ]
+            if unreleased_rcs:
+                latest_rc = max(unreleased_rcs, key=release_key)
+    except Exception as exc:  # noqa: BLE001 - best-effort summary when DB/Git unavailable
+        logger.debug("Version summary lookup skipped: %s", exc)
+    return {
+        "default_version": default_ver,
+        "latest_indexed": latest_indexed,
+        "latest_rc": latest_rc,
+    }
 
 
 def default_man_repo_name() -> str | None:
@@ -611,6 +716,7 @@ __all__ = [
     "resolve_default_version",
     "resolve_repo_path",
     "resolve_version",
+    "resolve_version_summary",
     "set_active_repository",
     "set_allow_writes_override",
 ]

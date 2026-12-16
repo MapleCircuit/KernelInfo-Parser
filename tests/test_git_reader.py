@@ -90,6 +90,55 @@ class TestGitReader(unittest.TestCase):
         # Concurrent demand grows the pool, never past its bound
         self.assertLessEqual(len(self.reader._group().readers), READERS_PER_REPO)
 
+    def test_cold_start_bootstrap_synchronizes_and_reuses_single_reader(self) -> None:
+        """Concurrent cold-start burst serializes bootstrap spawn and reuses one warm reader."""
+        import threading
+        import time
+        from pathlib import Path
+        from unittest.mock import patch
+        from webapp.backend.services.git_reader import GitReaderPool, _RepoReaders
+
+        spawn_calls = 0
+        spawn_lock = threading.Lock()
+
+        def fake_ensure(inner):
+            nonlocal spawn_calls
+            if inner._proc is not None:
+                return inner._proc
+            time.sleep(0.03)
+            with spawn_lock:
+                spawn_calls += 1
+            inner._proc = object()
+            return inner._proc
+
+        group = _RepoReaders(str(Path(".").resolve()), size=READERS_PER_REPO, scale_wait=0.05)
+        with patch.object(GitReader, "_ensure_process", fake_ensure), patch.object(GitReader, "close", lambda self: None):
+            try:
+                barrier = threading.Barrier(3)
+
+                def fast_read(_idx: int) -> None:
+                    barrier.wait(timeout=5)
+                    with group.checkout() as reader:
+                        reader._ensure_process()
+                        time.sleep(0.004)
+
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    list(pool.map(fast_read, range(3)))
+
+                self.assertEqual(spawn_calls, 1)
+                self.assertEqual(len(group.readers), 1)
+            finally:
+                group.close()
+
+        # Sustained contention scales up cleanly without exceeding `size`, and GitReaderPool canonicalizes paths
+        pool = GitReaderPool(size=2)
+        with patch("webapp.backend.services.git_reader.get_repo_dir", return_value=Path(".")):
+            g1 = pool._group()
+        with patch("webapp.backend.services.git_reader.get_repo_dir", return_value=Path("./")):
+            g2 = pool._group()
+        self.assertIs(g1, g2)
+        pool.close()
+
 
 class TestFilesystemServiceGetFile(unittest.TestCase):
     """Test suite for FilesystemService.get_file with version-specific Git reader."""

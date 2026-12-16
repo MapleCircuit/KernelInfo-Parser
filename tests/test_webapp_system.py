@@ -134,6 +134,21 @@ class TestIngestStatus(unittest.TestCase):
         self.assertFalse(out["available"])
         self.assertIn("no database", out["error"])
 
+    def test_ingest_status_include_tables_false_omits_db_tables(self) -> None:
+        from webapp.backend.routers import system
+
+        db = MockDB(use_global=False)
+        with (
+            patch_reader(db),
+            patch.object(system, "get_active_network_id", return_value=None),
+            patch.object(system, "get_active_repo_id", return_value=-1),
+            patch.object(system, "_git_tag_count", return_value=4),
+            patch.object(db, "table_stats", side_effect=AssertionError("table_stats should not be called")),
+        ):
+            out = system.ingest_status(1.0, include_tables=False)
+        self.assertTrue(out["available"])
+        self.assertNotIn("db", out)
+
 
 class TestSecurityAndCoreHardening(unittest.TestCase):
     """Regression and fault-injection coverage for BE-003, BE-005, BE-006, BE-018, BE-020, QUAL-003, QUAL-016."""
