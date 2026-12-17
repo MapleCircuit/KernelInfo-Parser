@@ -48,6 +48,13 @@ from api.config import (
     reset_active_repository,
     set_active_repository,
 )
+from api.mcp_sessions import (
+    McpSession,
+    McpSessionStore,
+    compute_auth_fingerprint,
+    mcp_session_store,
+    validate_session_id,
+)
 from api.mcp_tools import (
     CONSOLIDATED_SUBSUMED_ROUTES,
     CONSOLIDATED_TOOL_SPECS,
@@ -55,7 +62,7 @@ from api.mcp_tools import (
     validate_preview_with_structural_ops,
 )
 from api.routers import v1 as v1_module
-from api.security import has_write_scope
+from api.security import get_active_api_key_id, get_active_api_scopes, has_write_scope
 from db_engine.errors import QueryTimeoutError
 
 logger = logging.getLogger(__name__)
@@ -66,6 +73,8 @@ SERVER_VERSION = "1.0.0"
 MCP_PATH = "/api/mcp"
 MCP_CORE_PATH = "/api/mcp/core"
 MCP_NODEMAP_PATH = "/api/mcp/nodemap"
+SESSION_ID_HEADER = "Mcp-Session-Id"
+TOOLS_LIST_CHANGED_METHOD = "notifications/tools/list_changed"
 VALID_TOOLSETS: frozenset[str] = VALID_MCP_TOOLSETS
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
@@ -73,7 +82,11 @@ MAX_BODY_BYTES = 1 << 20
 MAX_BATCH_SIZE = 16
 MAX_REPO_NAME_LENGTH = 128
 PROGRESS_INTERVAL_SECONDS = 5.0
-_SINGLEFLIGHT_BYPASS_TOOLS: frozenset[str] = frozenset({"preview_nodemap_canvas"})
+_SSE_POLL_INTERVAL_SECONDS = 1.0
+_SSE_KEEPALIVE_SECONDS = 25.0
+_SINGLEFLIGHT_BYPASS_TOOLS: frozenset[str] = frozenset(
+    {"preview_nodemap_canvas", "manage_toolset", "invoke_tool"}
+)
 
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
@@ -82,7 +95,27 @@ INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 _ENVELOPE_ERRORS = (PARSE_ERROR, INVALID_REQUEST)
 
+
+@dataclass
+class _ActiveSessionContext:
+    """Mutable per-session state bound across tool calls and worker threads via `_ACTIVE_MCP_SESSION`."""
+
+    mode: Literal["http", "stdio"]
+    session_id: str | None = None
+    toolset: str = DEFAULT_MCP_TOOLSET
+    fixed_toolset: str | None = None
+    auth_fingerprint: str = ""
+    read_only: bool = True
+    allow_writes: bool = False
+    store: McpSessionStore | None = None
+    on_toolset_changed: Callable[[str], None] | None = None
+    pending_notifications: list[dict[str, Any]] = field(default_factory=list)
+
+
 _ACTIVE_MCP_TOOLSET: ContextVar[str | None] = ContextVar("kip_mcp_toolset", default=None)
+_ACTIVE_MCP_SESSION: ContextVar[_ActiveSessionContext | None] = ContextVar("kip_mcp_session", default=None)
+_ACTIVE_FIXED_TOOLSET: ContextVar[str | None] = ContextVar("kip_mcp_fixed_toolset", default=None)
+_IN_MCP_REQUEST: ContextVar[bool] = ContextVar("kip_in_mcp_request", default=False)
 _ACTIVE_PROGRESS_EMITTER: ContextVar[Callable[[dict[str, Any]], None] | None] = ContextVar(
     "kip_mcp_progress_emitter", default=None
 )
@@ -101,6 +134,8 @@ SERVER_INSTRUCTIONS = (
     "first for repos, features, limits, and timeouts. Optional `repo` overrides active repo "
     "(`lookup_man` defaults to `man-pages` when configured); `version` defaults to the active "
     "repository's latest release/ref; `arch` defaults to `x86_64`.\n"
+    "Toolsets: default is `core`; call `manage_toolset` to switch to `nodemap`/`all` or inspect "
+    "schemas on demand, or `invoke_tool` to run non-loaded tools directly.\n"
     "NodeMap: call `preview_nodemap_canvas` to build/edit/nest/group/export (`hydrate=true` resolves "
     "identifiers server-side). Pass `draft_id` + `include_canvas=false` for multi-step edits, then "
     "fetch with `include_canvas=true` or `export_format` (`mermaid`/`dot`/`json`) and `verbose=false`."
@@ -327,16 +362,152 @@ _EMPTY_EDGE_UI_KEYS: frozenset[str] = frozenset({
 })
 
 
+class _SessionSubscriberRegistry:
+    """Per-process subscriber table for instant `GET /api/mcp` SSE delivery on toolset change or delete."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subs: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]]] = {}
+
+    def subscribe(
+        self,
+        session_id: str,
+        loop: asyncio.AbstractEventLoop,
+        queue: asyncio.Queue[dict[str, Any] | None],
+    ) -> None:
+        with self._lock:
+            self._subs.setdefault(session_id, set()).add((loop, queue))
+
+    def unsubscribe(
+        self,
+        session_id: str,
+        loop: asyncio.AbstractEventLoop,
+        queue: asyncio.Queue[dict[str, Any] | None],
+    ) -> None:
+        with self._lock:
+            entries = self._subs.get(session_id)
+            if not entries:
+                return
+            entries.discard((loop, queue))
+            if not entries:
+                self._subs.pop(session_id, None)
+
+    def notify(self, session_id: str, frame: dict[str, Any]) -> None:
+        with self._lock:
+            targets = list(self._subs.get(session_id, ()))
+        for loop, queue in targets:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(queue.put_nowait, frame)
+
+    def close_session(self, session_id: str) -> None:
+        with self._lock:
+            targets = list(self._subs.pop(session_id, ()))
+        for loop, queue in targets:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+
+
+_SESSION_SUBSCRIBERS = _SessionSubscriberRegistry()
+
+
+def current_auth_fingerprint() -> str:
+    """Hash the current caller's principal ID, effective scopes, and write ceiling."""
+    srv_cfg = get_api_server_config()
+    return compute_auth_fingerprint(
+        principal_id=get_active_api_key_id(),
+        scopes=get_active_api_scopes(),
+        allow_writes=bool(srv_cfg.get("allow_writes", False)),
+    )
+
+
+def get_active_mcp_session() -> _ActiveSessionContext | None:
+    """Return the active stateful MCP session context (HTTP or stdio), or None if stateless."""
+    return _ACTIVE_MCP_SESSION.get()
+
+
+def is_in_mcp_request() -> bool:
+    """True while executing inside an MCP transport dispatch (HTTP or stdio)."""
+    return bool(_IN_MCP_REQUEST.get())
+
+
+def is_list_changed_supported() -> bool:
+    """True when dynamic toolset switching and `notifications/tools/list_changed` are supported."""
+    if _ACTIVE_FIXED_TOOLSET.get() is not None:
+        return False
+    sess = _ACTIVE_MCP_SESSION.get()
+    if sess is not None:
+        if sess.fixed_toolset is not None:
+            return False
+        if sess.mode == "stdio":
+            return True
+    sess_cfg = get_api_server_config().get("mcp_sessions") or {}
+    return bool(sess_cfg.get("enabled", True))
+
+
+@contextlib.contextmanager
+def mcp_session_context(
+    *,
+    mode: Literal["http", "stdio"],
+    session_id: str | None = None,
+    toolset: str = DEFAULT_MCP_TOOLSET,
+    fixed_toolset: str | None = None,
+    auth_fingerprint: str = "",
+    read_only: bool = True,
+    allow_writes: bool = False,
+    store: McpSessionStore | None = None,
+    on_toolset_changed: Callable[[str], None] | None = None,
+) -> Iterator[_ActiveSessionContext]:
+    """Bind a mutable stateful MCP session context for the current request or stdio process."""
+    ctx_obj = _ActiveSessionContext(
+        mode=mode,
+        session_id=session_id,
+        toolset=toolset,
+        fixed_toolset=fixed_toolset,
+        auth_fingerprint=auth_fingerprint,
+        read_only=read_only,
+        allow_writes=allow_writes,
+        store=store,
+        on_toolset_changed=on_toolset_changed,
+    )
+    tok_sess = _ACTIVE_MCP_SESSION.set(ctx_obj)
+    tok_in = _IN_MCP_REQUEST.set(True)
+    tok_fixed = _ACTIVE_FIXED_TOOLSET.set(fixed_toolset)
+    try:
+        yield ctx_obj
+    finally:
+        _ACTIVE_FIXED_TOOLSET.reset(tok_fixed)
+        _IN_MCP_REQUEST.reset(tok_in)
+        _ACTIVE_MCP_SESSION.reset(tok_sess)
+
+
+def _caller_has_tool_write_access(
+    required_scope: str | None,
+    scopes: frozenset[str] | None = None,
+) -> bool:
+    """Check write-scope access while strictly respecting any session-level read_only/allow_writes ceiling."""
+    if required_scope is None:
+        return True
+    if not has_write_scope(required_scope, scopes):
+        return False
+    sess = _ACTIVE_MCP_SESSION.get()
+    return not (sess is not None and (sess.read_only or not sess.allow_writes))
+
+
 def get_active_mcp_toolset() -> str:
     """Return the active MCP toolset profile (`all`, `core`, or `nodemap`)."""
     active = _ACTIVE_MCP_TOOLSET.get()
     if active is not None:
         return active
+    sess = _ACTIVE_MCP_SESSION.get()
+    if sess is not None and sess.toolset:
+        return sess.toolset
     return get_default_mcp_toolset()
 
 
-def set_active_mcp_toolset(toolset: str | None) -> Token[str | None]:
-    """Bind the active MCP toolset profile for the current request/session."""
+def set_active_mcp_toolset(toolset: str | None, *, clear: bool = False) -> Token[str | None]:
+    """Bind the active MCP toolset profile for the current request/session (pass `clear=True` to defer to session)."""
+    if clear and toolset is None:
+        return _ACTIVE_MCP_TOOLSET.set(None)
     norm = get_default_mcp_toolset() if toolset is None else (toolset or DEFAULT_MCP_TOOLSET).strip().lower()
     if norm not in VALID_TOOLSETS:
         raise ValueError(f"Invalid MCP toolset {toolset!r}; expected one of: all, core, nodemap.")
@@ -1216,6 +1387,7 @@ def _project_mcp_result(
             mcp_meta = dict(out["mcp"])
             mcp_meta["toolset"] = get_active_mcp_toolset()
             mcp_meta["toolsets"] = sorted(VALID_TOOLSETS)
+            mcp_meta["tools"] = len(visible_tools())
             if not verbose:
                 mcp_meta.pop("read_only", None)
             out["mcp"] = mcp_meta
@@ -1505,17 +1677,186 @@ def _project_mcp_result(
     return result
 
 
-def call_tool(name: Any, arguments: Any) -> dict[str, Any]:
-    """Validate `arguments`, enforce toolset & repo feature gates, and run one tool."""
+def _execute_manage_toolset(
+    *,
+    toolset: str | None = None,
+    describe_toolset: str | None = None,
+    tools: list[str] | None = None,
+) -> dict[str, Any]:
+    """Inspect or switch the active session toolset, or return full schemas for non-loaded tools."""
+    sess = _ACTIVE_MCP_SESSION.get()
+    fixed_ts = sess.fixed_toolset if sess is not None else _ACTIVE_FIXED_TOOLSET.get()
+    prev_toolset = get_active_mcp_toolset()
+    before_names = {t.name for t in visible_tools()}
+    active_toolset = prev_toolset
+    changed = False
+    list_changed_sent = False
+
+    if toolset is not None:
+        target = toolset.strip().lower()
+        if target not in VALID_TOOLSETS:
+            raise StarletteHTTPException(
+                status_code=422,
+                detail=f"Invalid toolset {toolset!r}; expected one of: all, core, nodemap.",
+            )
+        if fixed_ts is not None and target != fixed_ts:
+            raise StarletteHTTPException(
+                status_code=400,
+                detail={
+                    "code": "fixed_toolset_endpoint",
+                    "fixed_toolset": fixed_ts,
+                    "message": (
+                        f"Endpoint is pinned to the {fixed_ts!r} toolset; connect to {MCP_PATH} to switch "
+                        "toolsets dynamically, or use invoke_tool."
+                    ),
+                },
+            )
+        if sess is None:
+            if target != prev_toolset:
+                raise StarletteHTTPException(
+                    status_code=400,
+                    detail={
+                        "code": "stateless_session",
+                        "active_toolset": prev_toolset,
+                        "requested_toolset": target,
+                        "message": (
+                            f"Dynamic toolset switching requires an active MCP session (send {SESSION_ID_HEADER} "
+                            f"from initialize). For stateless requests, connect with ?toolset={target} or use "
+                            f"manage_toolset(describe_toolset={target!r}) + invoke_tool(name=..., arguments=...)."
+                        ),
+                    },
+                )
+        elif sess.mode == "http":
+            store = sess.store or mcp_session_store
+            updated, changed, status = store.update_toolset(
+                sess.session_id or "",
+                target,
+                auth_fingerprint=sess.auth_fingerprint,
+            )
+            if status in ("not_found", "expired") or updated is None:
+                raise StarletteHTTPException(
+                    status_code=404,
+                    detail={
+                        "code": "session_not_found",
+                        "message": "MCP session not found or expired. Re-initialize to start a new session.",
+                    },
+                )
+            if status == "auth_mismatch":
+                raise StarletteHTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "session_auth_mismatch",
+                        "message": "Session does not match the authenticated caller or scope.",
+                    },
+                )
+            sess.toolset = updated.toolset
+            active_toolset = updated.toolset
+        else:
+            changed = sess.toolset != target
+            sess.toolset = target
+            active_toolset = target
+
+        if changed and sess is not None:
+            notif = {"jsonrpc": "2.0", "method": TOOLS_LIST_CHANGED_METHOD}
+            sess.pending_notifications.append(notif)
+            if sess.on_toolset_changed is not None:
+                try:
+                    sess.on_toolset_changed(active_toolset)
+                except Exception as exc:  # noqa: BLE001 - notification delivery is best-effort
+                    logger.debug("MCP tools/list_changed emitter error: %s", exc)
+            list_changed_sent = True
+
+    current_visible = visible_tools(toolset=active_toolset)
+    current_names = [t.name for t in current_visible]
+    current_name_set = set(current_names)
+    out: dict[str, Any] = {
+        "active_toolset": active_toolset,
+        "session_active": sess is not None,
+        "available_toolsets": sorted(VALID_TOOLSETS),
+        "tool_count": len(current_visible),
+        "tools": current_names,
+    }
+    if toolset is not None:
+        out["previous_toolset"] = prev_toolset
+        out["changed"] = changed
+        out["list_changed_sent"] = list_changed_sent
+        out["added_tools"] = [n for n in current_names if n not in before_names]
+    else:
+        unloaded: dict[str, list[str]] = {}
+        for ts_name in ("core", "nodemap"):
+            extra = [t.name for t in visible_tools(toolset=ts_name) if t.name not in current_name_set]
+            if extra:
+                unloaded[ts_name] = extra
+        out["unloaded_toolsets"] = unloaded
+
+    if describe_toolset is not None or tools is not None:
+        schemas: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+        if describe_toolset is not None:
+            norm_desc = describe_toolset.strip().lower()
+            if norm_desc not in VALID_TOOLSETS:
+                raise StarletteHTTPException(
+                    status_code=422,
+                    detail=f"Invalid describe_toolset {describe_toolset!r}; expected one of: all, core, nodemap.",
+                )
+            for t in visible_tools(toolset=norm_desc):
+                if t.name not in seen_names:
+                    schemas.append(t.describe())
+                    seen_names.add(t.name)
+        if tools is not None:
+            req_names = [str(n).strip() for n in tools if str(n).strip()]
+            unknown = [n for n in req_names if n not in TOOLS]
+            if unknown:
+                raise StarletteHTTPException(
+                    status_code=404,
+                    detail={
+                        "code": "unknown_tool",
+                        "unknown_tools": unknown,
+                        "message": f"Unknown tool(s): {', '.join(unknown[:10])}",
+                    },
+                )
+            active_features = get_active_features()
+            active_repo = get_active_repo_name()
+            for n in req_names:
+                if n in seen_names:
+                    continue
+                t = TOOLS[n]
+                if not _caller_has_tool_write_access(t.required_scope):
+                    raise StarletteHTTPException(
+                        status_code=403,
+                        detail=f"Tool {n!r} requires write scope {t.required_scope!r} and api.allow_writes=true.",
+                    )
+                if (
+                    t.required_features
+                    and not all(active_features.get(feat, False) for feat in t.required_features)
+                    and not (t.name == "lookup_man" and default_man_repo_name() is not None)
+                ):
+                    missing = [feat for feat in t.required_features if not active_features.get(feat, False)]
+                    raise StarletteHTTPException(
+                        status_code=403,
+                        detail=f"Feature(s) {', '.join(missing)} disabled for repository {active_repo!r}.",
+                    )
+                schemas.append(t.describe())
+                seen_names.add(n)
+        out["schemas"] = schemas
+
+    return out
+
+
+def call_tool(name: Any, arguments: Any, *, bypass_toolset_gate: bool = False) -> dict[str, Any]:
+    """Validate `arguments`, enforce toolset, scope, & repo feature gates, and run one tool."""
     if not isinstance(name, str) or name not in TOOLS:
         raise McpError(INVALID_PARAMS, f"Unknown tool: {str(name)[:128]!r}")
     tool = TOOLS[name]
-    active_toolset = get_active_mcp_toolset()
-    if active_toolset != "all" and active_toolset not in tool.toolsets:
-        raise McpError(
-            INVALID_PARAMS,
-            f"Tool {name!r} is not available in the {active_toolset!r} toolset.",
-        )
+    if not bypass_toolset_gate:
+        active_toolset = get_active_mcp_toolset()
+        if active_toolset != "all" and active_toolset not in tool.toolsets:
+            raise McpError(
+                INVALID_PARAMS,
+                f"Tool {name!r} is not available in the {active_toolset!r} toolset.",
+            )
+    if not _caller_has_tool_write_access(tool.required_scope):
+        return _tool_error(403, f"Tool {name!r} requires write scope {tool.required_scope!r} and api.allow_writes=true.")
     if arguments is None:
         arguments = {}
     if not isinstance(arguments, dict):
@@ -1543,6 +1884,23 @@ def call_tool(name: Any, arguments: Any) -> dict[str, Any]:
         validated = tool.model.model_validate(args)
     except ValidationError as exc:
         return _tool_error(422, _validation_detail(exc))
+
+    if name == "invoke_tool":
+        target_name = str(getattr(validated, "name", "")).strip()
+        target_args = dict(getattr(validated, "arguments", {}) or {})
+        if target_name == "invoke_tool":
+            return _tool_error(400, "Cannot invoke 'invoke_tool' recursively.")
+        if target_name not in TOOLS:
+            return _tool_error(404, f"Unknown tool: {target_name[:128]!r}")
+        target_tool = TOOLS[target_name]
+        if not _caller_has_tool_write_access(target_tool.required_scope):
+            return _tool_error(
+                403,
+                f"Tool {target_name!r} requires write scope {target_tool.required_scope!r} and api.allow_writes=true.",
+            )
+        if repo is not None and "repo" not in target_args:
+            target_args["repo"] = repo
+        return call_tool(target_name, target_args, bypass_toolset_gate=True)
 
     proj_opts = {
         key: getattr(validated, key)
@@ -1737,7 +2095,7 @@ def _initialize(params: dict[str, Any]) -> dict[str, Any]:
         raise McpError(INVALID_PARAMS, "protocolVersion must be a string.")
     return {
         "protocolVersion": negotiate_protocol_version(requested),
-        "capabilities": {"tools": {"listChanged": False}},
+        "capabilities": {"tools": {"listChanged": is_list_changed_supported()}},
         "serverInfo": {"name": SERVER_NAME, "title": SERVER_TITLE, "version": SERVER_VERSION},
         "instructions": SERVER_INSTRUCTIONS,
     }
@@ -1754,7 +2112,7 @@ def visible_tools(
     active_features = get_active_features() if filter_features else None
     visible: list[McpTool] = []
     for tool in TOOLS.values():
-        if tool.required_scope is not None and not has_write_scope(tool.required_scope, scopes):
+        if not _caller_has_tool_write_access(tool.required_scope, scopes):
             continue
         if eff_toolset != "all" and eff_toolset not in tool.toolsets:
             continue
@@ -1877,7 +2235,11 @@ def is_envelope_error(response: Any) -> bool:
 # ------------------------------------------------------------------ Streamable HTTP transport
 
 router = APIRouter()
-_NOT_ALLOWED_METHODS = ["GET", "DELETE", "PUT", "PATCH", "HEAD", "OPTIONS"]
+_NOT_ALLOWED_METHODS = ["PUT", "PATCH", "HEAD", "OPTIONS"]
+
+
+def _sessions_enabled() -> bool:
+    return bool((get_api_server_config().get("mcp_sessions") or {}).get("enabled", True))
 
 
 async def _read_body(request: Request) -> bytes | None:
@@ -1909,11 +2271,24 @@ def _summarize_mcp_call(payload: Any) -> str:
     return "invalid"
 
 
+def _session_error_response(status: str) -> JSONResponse:
+    if status == "auth_mismatch":
+        return JSONResponse(
+            _error(None, -32000, "Session does not match the authenticated caller or scope."),
+            status_code=403,
+        )
+    return JSONResponse(
+        _error(None, -32000, "Session not found or expired. Re-initialize to start a new session."),
+        status_code=404,
+    )
+
+
 async def _mcp_post_impl(request: Request, *, fixed_toolset: str | None = None) -> Response:
-    """Stateless Streamable HTTP handler shared by `/api/mcp`, `/api/mcp/core`, and `/api/mcp/nodemap`."""
+    """Streamable HTTP handler (stateful with `Mcp-Session-Id`, plus stateless fallback) shared by `/api/mcp*`."""
     query_toolset = request.query_params.get("toolset")
     header_toolset = request.headers.get("x-ki-toolset")
     raw_toolset = query_toolset if query_toolset is not None else header_toolset
+    explicit_toolset: str | None = None
     if raw_toolset is not None:
         norm_q = raw_toolset.strip().lower()
         if norm_q not in VALID_TOOLSETS:
@@ -1936,21 +2311,65 @@ async def _mcp_post_impl(request: Request, *, fixed_toolset: str | None = None) 
                 ),
                 status_code=400,
             )
-        active_toolset = norm_q
-    else:
-        active_toolset = fixed_toolset or get_default_mcp_toolset()
+        explicit_toolset = norm_q
 
     header_version = request.headers.get("mcp-protocol-version")
     if header_version and header_version not in SUPPORTED_PROTOCOL_VERSIONS:
         logger.warning(
             "MCP[%s] 400 unsupported MCP-Protocol-Version %r",
-            active_toolset,
+            explicit_toolset or fixed_toolset or get_default_mcp_toolset(),
             header_version[:32],
         )
         return JSONResponse(
             _error(None, INVALID_REQUEST, f"Unsupported MCP-Protocol-Version: {header_version[:32]}"),
             status_code=400,
         )
+
+    sessions_enabled = _sessions_enabled()
+    raw_session_id = request.headers.get("mcp-session-id")
+    caller_fingerprint = current_auth_fingerprint()
+    active_session: McpSession | None = None
+
+    if raw_session_id is not None:
+        if not validate_session_id(raw_session_id):
+            logger.warning("MCP 400 malformed Mcp-Session-Id header")
+            return JSONResponse(
+                _error(None, INVALID_REQUEST, f"Invalid {SESSION_ID_HEADER} header."),
+                status_code=400,
+            )
+        if not sessions_enabled:
+            return JSONResponse(
+                _error(None, -32000, "MCP sessions are disabled; omit Mcp-Session-Id for stateless requests."),
+                status_code=404,
+            )
+        active_session, sess_status = await run_in_threadpool(
+            mcp_session_store.verify_and_touch,
+            raw_session_id,
+            auth_fingerprint=caller_fingerprint,
+        )
+        if sess_status != "ok" or active_session is None:
+            logger.warning("MCP session rejected (%s)", sess_status)
+            return _session_error_response(sess_status)
+        if fixed_toolset is not None and active_session.toolset != fixed_toolset:
+            return JSONResponse(
+                _error(
+                    None,
+                    INVALID_REQUEST,
+                    f"Session toolset {active_session.toolset!r} conflicts with fixed {fixed_toolset!r} endpoint.",
+                ),
+                status_code=400,
+            )
+
+    # Toolset precedence: fixed endpoint > explicit ?toolset= > X-KI-Toolset > active session > configured default.
+    if fixed_toolset is not None:
+        active_toolset = fixed_toolset
+    elif explicit_toolset is not None:
+        active_toolset = explicit_toolset
+    elif active_session is not None:
+        active_toolset = active_session.toolset
+    else:
+        active_toolset = get_default_mcp_toolset()
+
     body = await _read_body(request)
     if body is None:
         logger.warning("MCP[%s] 413 request body too large", active_toolset)
@@ -1964,10 +2383,17 @@ async def _mcp_post_impl(request: Request, *, fixed_toolset: str | None = None) 
             (request.headers.get("content-type") or "")[:64],
         )
         return JSONResponse(_error(None, PARSE_ERROR, "Parse error: invalid JSON."), status_code=400)
+
     summary = _summarize_mcp_call(payload)
     started = time.monotonic()
     accept_header = (request.headers.get("accept") or "").lower()
-    wants_sse = (
+    is_init_request = (
+        isinstance(payload, dict)
+        and payload.get("method") == "initialize"
+        and "id" in payload
+        and _valid_id(payload.get("id"))
+    )
+    wants_progress_sse = (
         "text/event-stream" in accept_header
         and isinstance(payload, dict)
         and payload.get("method") == "tools/call"
@@ -1975,35 +2401,72 @@ async def _mcp_post_impl(request: Request, *, fixed_toolset: str | None = None) 
         and isinstance(payload["params"].get("_meta"), dict)
         and _valid_progress_token(payload["params"]["_meta"].get("progressToken")) is not None
     )
-    if wants_sse:
+
+    resp_headers: dict[str, str] = {}
+    if active_session is not None:
+        resp_headers[SESSION_ID_HEADER] = active_session.session_id
+
+    if wants_progress_sse:
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
         def _push_event(frame: dict[str, Any]) -> None:
-            loop.call_soon_threadsafe(queue.put_nowait, frame)
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(queue.put_nowait, frame)
+
+        def _on_sse_toolset_changed(_new_ts: str) -> None:
+            notif = {"jsonrpc": "2.0", "method": TOOLS_LIST_CHANGED_METHOD}
+            _push_event(notif)
+            if active_session is not None:
+                _SESSION_SUBSCRIBERS.notify(active_session.session_id, notif)
+
+        eff_fixed = fixed_toolset or (active_session.fixed_toolset or None if active_session is not None else None)
 
         async def _sse_stream():
-            toolset_tok = set_active_mcp_toolset(active_toolset)
+            if active_session is not None and explicit_toolset is None and fixed_toolset is None:
+                toolset_tok = set_active_mcp_toolset(None, clear=True)
+            else:
+                toolset_tok = set_active_mcp_toolset(active_toolset)
+            tok_in = _IN_MCP_REQUEST.set(True)
+            tok_fixed = _ACTIVE_FIXED_TOOLSET.set(eff_fixed)
             try:
-                ctx = contextvars.copy_context()
+                with (
+                    mcp_session_context(
+                        mode="http",
+                        session_id=active_session.session_id,
+                        toolset=active_session.toolset,
+                        fixed_toolset=eff_fixed,
+                        auth_fingerprint=caller_fingerprint,
+                        read_only=active_session.read_only,
+                        allow_writes=active_session.allow_writes,
+                        store=mcp_session_store,
+                        on_toolset_changed=_on_sse_toolset_changed,
+                    )
+                    if active_session is not None
+                    else contextlib.nullcontext()
+                ):
+                    ctx = contextvars.copy_context()
 
-                def _run_sse() -> None:
-                    try:
-                        with progress_emitter_context(_push_event):
-                            resp_obj = handle_payload(payload)
-                        if resp_obj is not None:
-                            _push_event(resp_obj)
-                    finally:
-                        loop.call_soon_threadsafe(queue.put_nowait, None)
+                    def _run_sse() -> None:
+                        try:
+                            with progress_emitter_context(_push_event):
+                                resp_obj = handle_payload(payload)
+                            if resp_obj is not None:
+                                _push_event(resp_obj)
+                        finally:
+                            with contextlib.suppress(RuntimeError):
+                                loop.call_soon_threadsafe(queue.put_nowait, None)
 
-                fut = loop.run_in_executor(None, ctx.run, _run_sse)
-                while True:
-                    item = await queue.get()
-                    if item is None:
-                        break
-                    yield f"data: {_dump(item)}\n\n".encode()
-                await fut
+                    fut = loop.run_in_executor(None, ctx.run, _run_sse)
+                    while True:
+                        item = await queue.get()
+                        if item is None:
+                            break
+                        yield f"data: {_dump(item)}\n\n".encode()
+                    await fut
             finally:
+                _ACTIVE_FIXED_TOOLSET.reset(tok_fixed)
+                _IN_MCP_REQUEST.reset(tok_in)
                 reset_active_mcp_toolset(toolset_tok)
                 elapsed_ms = (time.monotonic() - started) * 1000.0
                 logger.info("MCP[%s] %s -> sse (%.1f ms)", active_toolset, summary, elapsed_ms)
@@ -2011,18 +2474,85 @@ async def _mcp_post_impl(request: Request, *, fixed_toolset: str | None = None) 
         return StreamingResponse(
             _sse_stream(),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", **resp_headers},
         )
 
-    toolset_token = set_active_mcp_toolset(active_toolset)
+    def _on_http_toolset_changed(_new_ts: str) -> None:
+        if active_session is not None:
+            _SESSION_SUBSCRIBERS.notify(
+                active_session.session_id,
+                {"jsonrpc": "2.0", "method": TOOLS_LIST_CHANGED_METHOD},
+            )
+
+    eff_fixed = fixed_toolset or (active_session.fixed_toolset or None if active_session is not None else None)
+    if active_session is not None and explicit_toolset is None and fixed_toolset is None:
+        toolset_token = set_active_mcp_toolset(None, clear=True)
+    else:
+        toolset_token = set_active_mcp_toolset(active_toolset)
+    tok_in = _IN_MCP_REQUEST.set(True)
+    tok_fixed = _ACTIVE_FIXED_TOOLSET.set(eff_fixed)
+    pending_notifications: list[dict[str, Any]] = []
     try:
-        response = await run_in_threadpool(handle_payload, payload)
+        if active_session is not None:
+            with mcp_session_context(
+                mode="http",
+                session_id=active_session.session_id,
+                toolset=active_session.toolset,
+                fixed_toolset=eff_fixed,
+                auth_fingerprint=caller_fingerprint,
+                read_only=active_session.read_only,
+                allow_writes=active_session.allow_writes,
+                store=mcp_session_store,
+                on_toolset_changed=_on_http_toolset_changed,
+            ) as sess_ctx:
+                response = await run_in_threadpool(handle_payload, payload)
+                pending_notifications = list(sess_ctx.pending_notifications)
+        else:
+            response = await run_in_threadpool(handle_payload, payload)
     finally:
+        _ACTIVE_FIXED_TOOLSET.reset(tok_fixed)
+        _IN_MCP_REQUEST.reset(tok_in)
         reset_active_mcp_toolset(toolset_token)
+
+    # Create a persistent session on successful `initialize` when sessions are enabled and none was supplied.
+    if (
+        is_init_request
+        and active_session is None
+        and sessions_enabled
+        and isinstance(response, dict)
+        and isinstance(response.get("result"), dict)
+    ):
+        srv_cfg = get_api_server_config()
+        eff_allow_writes = bool(srv_cfg.get("allow_writes", False))
+        active_scopes = get_active_api_scopes()
+        eff_read_only = not (eff_allow_writes and any(s in active_scopes for s in ("write", "nodemap:write")))
+        created_session = await run_in_threadpool(
+            mcp_session_store.create,
+            toolset=active_toolset,
+            repo=get_active_repo_name(),
+            protocol_version=str(response["result"].get("protocolVersion") or LATEST_PROTOCOL_VERSION),
+            auth_fingerprint=caller_fingerprint,
+            read_only=eff_read_only,
+            allow_writes=eff_allow_writes,
+            fixed_toolset=fixed_toolset,
+        )
+        resp_headers[SESSION_ID_HEADER] = created_session.session_id
+
     elapsed_ms = (time.monotonic() - started) * 1000.0
     if response is None:
         logger.info("MCP[%s] %s -> 202 (%.1f ms)", active_toolset, summary, elapsed_ms)
-        return Response(status_code=202)
+        return Response(status_code=202, headers=resp_headers)
+
+    if pending_notifications and "text/event-stream" in accept_header:
+        frames = [f"data: {_dump(note)}\n\n" for note in pending_notifications]
+        frames.append(f"data: {_dump(response)}\n\n")
+        logger.info("MCP[%s] %s -> sse+list_changed (%.1f ms)", active_toolset, summary, elapsed_ms)
+        return Response(
+            content="".join(frames).encode("utf-8"),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", **resp_headers},
+        )
+
     is_err = (
         isinstance(response, dict)
         and (
@@ -2031,36 +2561,200 @@ async def _mcp_post_impl(request: Request, *, fixed_toolset: str | None = None) 
         )
     )
     logger.info("MCP[%s] %s -> %s (%.1f ms)", active_toolset, summary, "error" if is_err else "ok", elapsed_ms)
-    return JSONResponse(response, status_code=400 if is_envelope_error(response) else 200)
+    return JSONResponse(
+        response,
+        status_code=400 if is_envelope_error(response) else 200,
+        headers=resp_headers,
+    )
+
+
+async def _mcp_get_impl(request: Request, *, fixed_toolset: str | None = None) -> Response:
+    """Server-to-client SSE notification stream (`GET /api/mcp*`) for stateful sessions."""
+    if not _sessions_enabled():
+        return JSONResponse(
+            _error(None, -32000, "Method not allowed: stateless MCP server, use POST."),
+            status_code=405,
+            headers={"Allow": "POST"},
+        )
+    accept_header = (request.headers.get("accept") or "").lower()
+    if "text/event-stream" not in accept_header:
+        return JSONResponse(
+            _error(None, INVALID_REQUEST, "GET /api/mcp requires Accept: text/event-stream."),
+            status_code=406,
+        )
+    raw_session_id = request.headers.get("mcp-session-id")
+    if not raw_session_id or not validate_session_id(raw_session_id):
+        return JSONResponse(
+            _error(None, INVALID_REQUEST, f"Missing or invalid {SESSION_ID_HEADER} header."),
+            status_code=400,
+        )
+    caller_fingerprint = current_auth_fingerprint()
+    session, sess_status = await run_in_threadpool(
+        mcp_session_store.verify_and_touch,
+        raw_session_id,
+        auth_fingerprint=caller_fingerprint,
+    )
+    if sess_status != "ok" or session is None:
+        return _session_error_response(sess_status)
+    if fixed_toolset is not None and session.toolset != fixed_toolset:
+        return JSONResponse(
+            _error(
+                None,
+                INVALID_REQUEST,
+                f"Session toolset {session.toolset!r} conflicts with fixed {fixed_toolset!r} endpoint.",
+            ),
+            status_code=400,
+        )
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    _SESSION_SUBSCRIBERS.subscribe(session.session_id, loop, queue)
+
+    async def _stream():
+        seen_version = session.toolset_version
+        last_write = time.monotonic()
+        try:
+            # Flush an immediate SSE priming comment so GZipMiddleware/proxies deliver 200 OK headers right away.
+            yield b": connected\n\n"
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=_SSE_POLL_INTERVAL_SECONDS)
+                except TimeoutError:
+                    if await request.is_disconnected():
+                        break
+                    cur = await run_in_threadpool(mcp_session_store.get, session.session_id, touch=False)
+                    if cur is None:
+                        break
+                    if cur.toolset_version > seen_version:
+                        seen_version = cur.toolset_version
+                        last_write = time.monotonic()
+                        yield f"data: {_dump({'jsonrpc': '2.0', 'method': TOOLS_LIST_CHANGED_METHOD})}\n\n".encode()
+                    elif (time.monotonic() - last_write) >= _SSE_KEEPALIVE_SECONDS:
+                        last_write = time.monotonic()
+                        yield b": keepalive\n\n"
+                    continue
+                if item is None:
+                    break
+                cur = await run_in_threadpool(mcp_session_store.get, session.session_id, touch=False)
+                if cur is not None:
+                    seen_version = max(seen_version, cur.toolset_version)
+                last_write = time.monotonic()
+                yield f"data: {_dump(item)}\n\n".encode()
+        finally:
+            _SESSION_SUBSCRIBERS.unsubscribe(session.session_id, loop, queue)
+
+    return StreamingResponse(
+        _stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            SESSION_ID_HEADER: session.session_id,
+        },
+    )
+
+
+async def _mcp_delete_impl(request: Request, *, fixed_toolset: str | None = None) -> Response:
+    """Explicitly terminate and remove a stateful MCP session (`DELETE /api/mcp*`)."""
+    if not _sessions_enabled():
+        return JSONResponse(
+            _error(None, -32000, "Method not allowed: stateless MCP server, use POST."),
+            status_code=405,
+            headers={"Allow": "POST"},
+        )
+    raw_session_id = request.headers.get("mcp-session-id")
+    if not raw_session_id or not validate_session_id(raw_session_id):
+        return JSONResponse(
+            _error(None, INVALID_REQUEST, f"Missing or invalid {SESSION_ID_HEADER} header."),
+            status_code=400,
+        )
+    caller_fingerprint = current_auth_fingerprint()
+    if fixed_toolset is not None:
+        existing = await run_in_threadpool(mcp_session_store.get, raw_session_id, touch=False)
+        if existing is not None and existing.toolset != fixed_toolset:
+            return JSONResponse(
+                _error(
+                    None,
+                    INVALID_REQUEST,
+                    f"Session toolset {existing.toolset!r} conflicts with fixed {fixed_toolset!r} endpoint.",
+                ),
+                status_code=400,
+            )
+    status = await run_in_threadpool(
+        mcp_session_store.delete,
+        raw_session_id,
+        auth_fingerprint=caller_fingerprint,
+    )
+    if status == "deleted":
+        _SESSION_SUBSCRIBERS.close_session(raw_session_id)
+        return Response(status_code=204)
+    return _session_error_response(status)
 
 
 @router.post(MCP_PATH, include_in_schema=False)
 async def mcp_post(request: Request) -> Response:
-    """Stateless Streamable HTTP (`?toolset=all|core|nodemap` or `X-KI-Toolset`, default `core`)."""
+    """Streamable HTTP (`?toolset=all|core|nodemap` or `X-KI-Toolset`, stateful via `Mcp-Session-Id` or stateless)."""
     return await _mcp_post_impl(request)
 
 
 @router.post(MCP_CORE_PATH, include_in_schema=False)
 async def mcp_post_core(request: Request) -> Response:
-    """Stateless Streamable HTTP filtered to the `core` (non-NodeMap) toolset."""
+    """Streamable HTTP pinned to the `core` (non-NodeMap) toolset."""
     return await _mcp_post_impl(request, fixed_toolset="core")
 
 
 @router.post(MCP_NODEMAP_PATH, include_in_schema=False)
 async def mcp_post_nodemap(request: Request) -> Response:
-    """Stateless Streamable HTTP filtered to the `nodemap` toolset."""
+    """Streamable HTTP pinned to the `nodemap` toolset."""
     return await _mcp_post_impl(request, fixed_toolset="nodemap")
+
+
+@router.get(MCP_PATH, include_in_schema=False)
+async def mcp_get(request: Request) -> Response:
+    """SSE notification stream for stateful MCP sessions."""
+    return await _mcp_get_impl(request)
+
+
+@router.get(MCP_CORE_PATH, include_in_schema=False)
+async def mcp_get_core(request: Request) -> Response:
+    """SSE notification stream for stateful sessions pinned to `core`."""
+    return await _mcp_get_impl(request, fixed_toolset="core")
+
+
+@router.get(MCP_NODEMAP_PATH, include_in_schema=False)
+async def mcp_get_nodemap(request: Request) -> Response:
+    """SSE notification stream for stateful sessions pinned to `nodemap`."""
+    return await _mcp_get_impl(request, fixed_toolset="nodemap")
+
+
+@router.delete(MCP_PATH, include_in_schema=False)
+async def mcp_delete(request: Request) -> Response:
+    """Terminate an active MCP session by `Mcp-Session-Id`."""
+    return await _mcp_delete_impl(request)
+
+
+@router.delete(MCP_CORE_PATH, include_in_schema=False)
+async def mcp_delete_core(request: Request) -> Response:
+    """Terminate an active `core`-pinned MCP session by `Mcp-Session-Id`."""
+    return await _mcp_delete_impl(request, fixed_toolset="core")
+
+
+@router.delete(MCP_NODEMAP_PATH, include_in_schema=False)
+async def mcp_delete_nodemap(request: Request) -> Response:
+    """Terminate an active `nodemap`-pinned MCP session by `Mcp-Session-Id`."""
+    return await _mcp_delete_impl(request, fixed_toolset="nodemap")
 
 
 @router.api_route(MCP_PATH, methods=_NOT_ALLOWED_METHODS, include_in_schema=False)
 @router.api_route(MCP_CORE_PATH, methods=_NOT_ALLOWED_METHODS, include_in_schema=False)
 @router.api_route(MCP_NODEMAP_PATH, methods=_NOT_ALLOWED_METHODS, include_in_schema=False)
 async def mcp_method_not_allowed() -> Response:
-    """No SSE stream and no sessions: only POST is served."""
+    """Reject unsupported HTTP methods on `/api/mcp*`."""
+    allow = "GET, POST, DELETE" if _sessions_enabled() else "POST"
     return JSONResponse(
-        _error(None, -32000, "Method not allowed: stateless MCP server, use POST."),
+        _error(None, -32000, f"Method not allowed: use {allow}."),
         status_code=405,
-        headers={"Allow": "POST"},
+        headers={"Allow": allow},
     )
 
 
@@ -2070,19 +2764,26 @@ __all__ = [
     "MCP_NODEMAP_PATH",
     "MCP_PATH",
     "PROGRESS_INTERVAL_SECONDS",
+    "SESSION_ID_HEADER",
     "SUPPORTED_PROTOCOL_VERSIONS",
     "TOOLS",
+    "TOOLS_LIST_CHANGED_METHOD",
     "VALID_TOOLSETS",
     "McpError",
     "McpTool",
     "build_tool_registry",
     "call_tool",
     "clear_singleflight",
+    "current_auth_fingerprint",
+    "get_active_mcp_session",
     "get_active_mcp_toolset",
     "handle_message",
     "handle_payload",
     "handle_raw",
     "is_envelope_error",
+    "is_in_mcp_request",
+    "is_list_changed_supported",
+    "mcp_session_context",
     "negotiate_protocol_version",
     "progress_emitter_context",
     "reset_active_mcp_toolset",

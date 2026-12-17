@@ -17,6 +17,7 @@ from core.config import (
     get_api_config,
     get_db_config,
     get_logging_config,
+    get_mcp_session_store_dir,
     get_nodemap_canvas_dir,
     get_oauth_data_dir,
     get_request_deadline,
@@ -54,6 +55,9 @@ DEFAULT_CLIENT_TIMEOUT_SECONDS = 95
 DEFAULT_MAIL_MAX_BYTES = 32768
 DEFAULT_MAIL_THREAD_MAX_TOTAL_BYTES = 49152
 DEFAULT_MCP_TOOLSET = "core"
+DEFAULT_MCP_SESSION_TTL_SECONDS = 3600
+DEFAULT_MCP_MAX_SESSIONS = 4096
+DEFAULT_MCP_SESSION_CLEANUP_INTERVAL_SECONDS = 60
 VALID_MCP_TOOLSETS: frozenset[str] = frozenset({"all", "core", "nodemap"})
 DEFAULT_API_SCOPES: frozenset[str] = frozenset({"read"})
 VALID_API_SCOPES: frozenset[str] = frozenset({"read", "nodemap:write", "write"})
@@ -359,6 +363,61 @@ def normalize_oauth_config(raw_oauth: Any) -> dict[str, Any]:
     }
 
 
+def normalize_mcp_sessions_config(raw_sessions: Any) -> dict[str, Any]:
+    """Normalize the `api.mcp_sessions` configuration block with env-var precedence."""
+    sec = raw_sessions if isinstance(raw_sessions, dict) else {}
+    env_en = _get_user_env("API_MCP_SESSIONS_ENABLED")
+    if env_en is None:
+        env_en = _get_user_env("KIP_API_MCP_SESSIONS_ENABLED")
+    enabled = (
+        _coerce_bool(env_en, _coerce_bool(sec.get("enabled"), True))
+        if env_en is not None
+        else _coerce_bool(sec.get("enabled"), True)
+    )
+    env_ttl = _get_user_env("API_MCP_SESSION_TTL_SECONDS") or _get_user_env("KIP_API_MCP_SESSION_TTL_SECONDS")
+    ttl_seconds = max(
+        1,
+        min(
+            604800,
+            _coerce_positive_int(
+                env_ttl if env_ttl is not None else sec.get("ttl_seconds"),
+                DEFAULT_MCP_SESSION_TTL_SECONDS,
+            ),
+        ),
+    )
+    env_max = _get_user_env("API_MCP_MAX_SESSIONS") or _get_user_env("KIP_API_MAX_SESSIONS")
+    max_sessions = max(
+        1,
+        min(
+            100000,
+            _coerce_positive_int(
+                env_max if env_max is not None else sec.get("max_sessions"),
+                DEFAULT_MCP_MAX_SESSIONS,
+            ),
+        ),
+    )
+    env_cleanup = _get_user_env("API_MCP_SESSION_CLEANUP_INTERVAL_SECONDS") or _get_user_env(
+        "KIP_API_MCP_SESSION_CLEANUP_INTERVAL_SECONDS"
+    )
+    cleanup_interval_seconds = max(
+        1,
+        min(
+            3600,
+            _coerce_positive_int(
+                env_cleanup if env_cleanup is not None else sec.get("cleanup_interval_seconds"),
+                DEFAULT_MCP_SESSION_CLEANUP_INTERVAL_SECONDS,
+            ),
+        ),
+    )
+    return {
+        "enabled": enabled,
+        "ttl_seconds": ttl_seconds,
+        "max_sessions": max_sessions,
+        "cleanup_interval_seconds": cleanup_interval_seconds,
+        "store_dir": str(get_mcp_session_store_dir()),
+    }
+
+
 def get_api_server_config() -> dict[str, Any]:
     """Retrieve normalized configuration for the standalone AI API service."""
     raw = dict(get_api_config() or {})
@@ -416,6 +475,7 @@ def get_api_server_config() -> dict[str, Any]:
             allow_writes = _coerce_bool(raw.get("allow_writes"), False)
     nodemap_canvas_dir = str(get_nodemap_canvas_dir())
     oauth = normalize_oauth_config(raw.get("oauth"))
+    mcp_sessions = normalize_mcp_sessions_config(raw.get("mcp_sessions"))
 
     env_qtimeout = _get_user_env("API_QUERY_TIMEOUT_SECONDS") or _get_user_env("KIP_API_QUERY_TIMEOUT_SECONDS")
     query_timeout_seconds = max(
@@ -462,6 +522,7 @@ def get_api_server_config() -> dict[str, Any]:
         "reload": reload_flag,
         "default_version": default_version,
         "mcp_toolset": mcp_toolset,
+        "mcp_sessions": mcp_sessions,
         "query_timeout_seconds": query_timeout_seconds,
         "client_timeout_seconds": client_timeout_seconds,
         "mail_max_bytes": mail_max_bytes,
@@ -682,6 +743,9 @@ __all__ = [
     "DEFAULT_API_SCOPES",
     "DEFAULT_CLIENT_TIMEOUT_SECONDS",
     "DEFAULT_MAIL_MAX_BYTES",
+    "DEFAULT_MCP_MAX_SESSIONS",
+    "DEFAULT_MCP_SESSION_CLEANUP_INTERVAL_SECONDS",
+    "DEFAULT_MCP_SESSION_TTL_SECONDS",
     "DEFAULT_OAUTH_REDIRECT_URIS",
     "DEFAULT_QUERY_TIMEOUT_SECONDS",
     "VALID_API_SCOPES",
@@ -696,6 +760,7 @@ __all__ = [
     "get_api_server_config",
     "get_db_config",
     "get_logging_config",
+    "get_mcp_session_store_dir",
     "get_nodemap_canvas_dir",
     "get_oauth_data_dir",
     "get_repo_dir",
@@ -704,6 +769,7 @@ __all__ = [
     "list_repositories",
     "normalize_api_keys",
     "normalize_api_scopes",
+    "normalize_mcp_sessions_config",
     "normalize_oauth_clients",
     "normalize_oauth_config",
     "paginate_items",

@@ -1587,6 +1587,16 @@ class TestServiceConfigIsolation(unittest.TestCase):
         )
         self.assertEqual(api_cfg["trusted_proxies"], ["127.0.0.1", "::1"])
         self.assertEqual(api_cfg["client_ip_header"], "X-Forwarded-For")
+        self.assertEqual(
+            api_cfg["mcp_sessions"],
+            {
+                "enabled": True,
+                "ttl_seconds": 3600,
+                "max_sessions": 4096,
+                "cleanup_interval_seconds": 60,
+                "store_dir": "",
+            },
+        )
 
         # Key normalization supports list[str] and {name: key}, rejecting blanks/non-strings
         self.assertEqual(normalize_api_keys([" k1 ", "", 123]), [("key_0", "k1")])
@@ -1641,6 +1651,25 @@ class TestServiceConfigIsolation(unittest.TestCase):
             self.assertEqual(loaded_api["trusted_proxies"], ["10.0.0.0/8"])
             srv = get_api_server_config()
             self.assertEqual(srv["normalized_keys"], [("key_0", "env-key-1"), ("key_1", "env-key-2")])
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "API_MCP_SESSIONS_ENABLED": "0",
+                "API_MCP_SESSION_TTL_SECONDS": "120",
+                "API_MCP_MAX_SESSIONS": "64",
+                "API_MCP_SESSION_CLEANUP_INTERVAL_SECONDS": "15",
+                "API_MCP_SESSION_STORE_DIR": str(self.root / "custom-sessions"),
+            },
+            clear=False,
+        ):
+            init_config(custom_file)
+            sess_cfg = get_api_server_config()["mcp_sessions"]
+            self.assertFalse(sess_cfg["enabled"])
+            self.assertEqual(sess_cfg["ttl_seconds"], 120)
+            self.assertEqual(sess_cfg["max_sessions"], 64)
+            self.assertEqual(sess_cfg["cleanup_interval_seconds"], 15)
+            self.assertEqual(sess_cfg["store_dir"], str((self.root / "custom-sessions").resolve()))
 
         args = api_main.parse_args(["-c", str(custom_file), "--host", "127.0.0.1", "--port", "8333", "--no-reload"])
         self.assertEqual(args.config, str(custom_file))

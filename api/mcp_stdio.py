@@ -92,6 +92,7 @@ def serve(
         INVALID_REQUEST,
         MAX_BODY_BYTES,
         handle_raw,
+        mcp_session_context,
         progress_emitter_context,
         reset_active_mcp_toolset,
         set_active_mcp_toolset,
@@ -107,8 +108,12 @@ def serve(
             out.write(encoded)
             out.flush()
 
+    def _emit_tools_list_changed(_new_toolset: str) -> None:
+        _write_frame({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+
     eff_toolset = toolset if toolset is not None else get_default_mcp_toolset()
-    toolset_token = set_active_mcp_toolset(eff_toolset)
+    # Clear any ambient static override so `get_active_mcp_toolset()` follows the mutable stdio session.
+    toolset_token = set_active_mcp_toolset(None, clear=True)
     override_token = set_allow_writes_override(bool(allow_writes)) if allow_writes is not None else None
     prev_cfg_allow: Any = None
     api_sec: dict[str, Any] | None = None
@@ -122,7 +127,16 @@ def serve(
     scope_token = set_active_api_scopes(active_scopes)
 
     try:
-        with progress_emitter_context(_write_frame):
+        with (
+            mcp_session_context(
+                mode="stdio",
+                toolset=eff_toolset,
+                read_only=not writes_enabled,
+                allow_writes=writes_enabled,
+                on_toolset_changed=_emit_tools_list_changed,
+            ),
+            progress_emitter_context(_write_frame),
+        ):
             for line in lines:
                 raw = line.rstrip(b"\r\n") if isinstance(line, (bytes, bytearray)) else line.rstrip("\r\n")
                 if len(raw) > MAX_BODY_BYTES:

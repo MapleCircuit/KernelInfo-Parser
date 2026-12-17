@@ -188,6 +188,50 @@ def _handle_get_capabilities(
     return out
 
 
+class ManageToolsetArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    toolset: Literal["core", "nodemap", "all"] | None = Field(
+        default=None,
+        description="Switch active session toolset (omit to inspect).",
+    )
+    describe_toolset: Literal["core", "nodemap", "all"] | None = Field(
+        default=None,
+        description="Return full schemas for this toolset.",
+    )
+    tools: list[str] | None = Field(
+        default=None,
+        description="Return full schemas for specific tool name(s).",
+    )
+
+
+def _handle_manage_toolset(
+    *,
+    toolset: Literal["core", "nodemap", "all"] | None = None,
+    describe_toolset: Literal["core", "nodemap", "all"] | None = None,
+    tools: list[str] | None = None,
+) -> dict[str, Any]:
+    from api import mcp as mcp_mod
+
+    return mcp_mod._execute_manage_toolset(
+        toolset=toolset,
+        describe_toolset=describe_toolset,
+        tools=tools,
+    )
+
+
+class InvokeToolArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=128, description="Registered tool name.")
+    arguments: dict[str, Any] = Field(default_factory=dict, description="Tool input arguments.")
+
+
+def _handle_invoke_tool(*, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    # Dispatched directly inside `api.mcp.call_tool()` to preserve exact inner tool result framing.
+    raise HTTPException(status_code=500, detail=f"invoke_tool must be dispatched via call_tool: {name}")
+
+
 class ListRefsArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1811,6 +1855,26 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
         handler=_handle_get_capabilities,
         required_features=(),
         toolsets=frozenset({"core"}),
+    ),
+    ConsolidatedToolSpec(
+        name="manage_toolset",
+        title="Manage toolset",
+        description="Inspect or switch active MCP toolset (core, nodemap, all), or fetch full schemas for non-loaded tools.",
+        rest_path="/api/mcp",
+        model=ManageToolsetArgs,
+        handler=_handle_manage_toolset,
+        required_features=(),
+        toolsets=frozenset({"core", "nodemap"}),
+    ),
+    ConsolidatedToolSpec(
+        name="invoke_tool",
+        title="Invoke tool",
+        description="Execute any registered MCP tool by name and arguments (fallback for non-loaded toolsets such as nodemap).",
+        rest_path="/api/mcp",
+        model=InvokeToolArgs,
+        handler=_handle_invoke_tool,
+        required_features=(),
+        toolsets=frozenset({"core", "nodemap"}),
     ),
     ConsolidatedToolSpec(
         name="list_refs",

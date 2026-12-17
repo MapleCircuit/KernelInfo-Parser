@@ -61,6 +61,12 @@ def shutdown_resources() -> None:
     except Exception as exc:  # noqa: BLE001 - shutdown best-effort cleanup
         logger.debug("Shutdown DB engine skipped: %s", exc)
     try:
+        from api.mcp_sessions import mcp_session_store
+
+        mcp_session_store.close()
+    except Exception as exc:  # noqa: BLE001 - shutdown best-effort cleanup
+        logger.debug("Shutdown MCP session store close skipped: %s", exc)
+    try:
         from core.ssh_tunnel import stop_ssh_tunnel
 
         stop_ssh_tunnel("database")

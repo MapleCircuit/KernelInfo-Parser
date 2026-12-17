@@ -116,10 +116,11 @@ class TestMcpProtocol(_McpFixture):
             self.assertEqual(r.headers["content-type"], "application/json")
             res = r.json()["result"]
             self.assertEqual(res["protocolVersion"], expected)
-            self.assertEqual(res["capabilities"], {"tools": {"listChanged": False}})
+            self.assertEqual(res["capabilities"], {"tools": {"listChanged": True}})
             self.assertEqual(res["serverInfo"]["name"], mcp.SERVER_NAME)
             self.assertIn("get_capabilities", res["instructions"])
-            self.assertNotIn("mcp-session-id", {k.lower() for k in r.headers})
+            self.assertIn("mcp-session-id", {k.lower() for k in r.headers})
+            self.assertTrue(r.headers["mcp-session-id"])
 
         bad = self.rpc("initialize", {"protocolVersion": 20250326})
         self.assertEqual(bad.json()["error"]["code"], mcp.INVALID_PARAMS)
@@ -229,13 +230,33 @@ class TestMcpProtocol(_McpFixture):
 
     def test_get_delete_and_other_methods_are_405(self) -> None:
         for path in (mcp.MCP_PATH, mcp.MCP_CORE_PATH, mcp.MCP_NODEMAP_PATH):
-            for method in ("GET", "DELETE", "PUT", "PATCH"):
+            for method in ("PUT", "PATCH"):
                 r = self.client.request(method, path, headers={**self.auth, "Accept": "text/event-stream"})
                 self.assertEqual(r.status_code, 405, (path, method))
-                self.assertEqual(r.headers["allow"], "POST")
+                self.assertEqual(r.headers["allow"], "GET, POST, DELETE")
+            # GET and DELETE require Mcp-Session-Id when sessions are enabled
+            r_get = self.client.get(path, headers={**self.auth, "Accept": "text/event-stream"})
+            self.assertEqual(r_get.status_code, 400, path)
+            r_get_no_sse = self.client.get(path, headers={**self.auth, "Accept": "application/json"})
+            self.assertEqual(r_get_no_sse.status_code, 406, path)
+            r_del = self.client.delete(path, headers=self.auth)
+            self.assertEqual(r_del.status_code, 400, path)
             # Auth still runs first
             self.assertEqual(self.client.get(path).status_code, 401)
             self.assertEqual(self.client.delete(path).status_code, 401)
+
+        # When sessions are disabled, GET and DELETE return 405 with Allow: POST
+        cfg = core_config.get_config()
+        orig = copy.deepcopy(cfg["api"].get("mcp_sessions"))
+        try:
+            cfg["api"].setdefault("mcp_sessions", {})["enabled"] = False
+            for path in (mcp.MCP_PATH, mcp.MCP_CORE_PATH, mcp.MCP_NODEMAP_PATH):
+                for method in ("GET", "DELETE", "PUT", "PATCH"):
+                    r = self.client.request(method, path, headers={**self.auth, "Accept": "text/event-stream"})
+                    self.assertEqual(r.status_code, 405, (path, method))
+                    self.assertEqual(r.headers["allow"], "POST")
+        finally:
+            cfg["api"]["mcp_sessions"] = orig
 
 
 class TestMcpTools(_McpFixture):
@@ -246,8 +267,8 @@ class TestMcpTools(_McpFixture):
         self.assertNotIn("nextCursor", r.json()["result"])
         names = [t["name"] for t in tools]
         self.assertEqual(len(names), len(set(names)))
-        # Consolidated MCP catalog sits in the 35..42 target range (42 total: 36 core + 6 nodemap)
-        self.assertTrue(35 <= len(mcp.TOOLS) <= 42, len(mcp.TOOLS))
+        # Consolidated MCP catalog (43 total: 36 core + 5 nodemap + 2 shared toolset/invoke)
+        self.assertTrue(35 <= len(mcp.TOOLS) <= 44, len(mcp.TOOLS))
         self.assertEqual(names, [t.name for t in mcp.visible_tools()])
 
         # REST catalog parity remains 100% intact
@@ -1466,16 +1487,18 @@ class TestMcpTools(_McpFixture):
 
         # Default /api/mcp resolves to `core`
         self.assertEqual(default_names, core_names)
-        self.assertEqual(len(all_names), 41)
-        self.assertEqual(len(core_names), 36)
-        self.assertEqual(len(nm_names), 5)
+        self.assertEqual(len(all_names), 43)
+        self.assertEqual(len(core_names), 38)
+        self.assertEqual(len(nm_names), 7)
 
-        # Clean disjoint partition; get_nodemap_source is consolidated into get_file_slice
-        self.assertEqual(core_names & nm_names, set())
+        # Shared toolset management + invoke bridge are available in both core and nodemap; all other tools are disjoint
+        self.assertEqual(core_names & nm_names, {"manage_toolset", "invoke_tool"})
         self.assertEqual(core_names | nm_names, all_names)
         self.assertEqual(
             nm_names,
             {
+                "manage_toolset",
+                "invoke_tool",
                 "get_nodemap_struct",
                 "list_nodemap_canvases",
                 "get_nodemap_canvas",
@@ -3077,6 +3100,653 @@ class TestMcpStdio(unittest.TestCase):
             self.assertIn("preview_nodemap_canvas", nm_names)
             self.assertNotIn("get_tree", nm_names)
             self.assertEqual(frames[1]["error"]["code"], mcp.INVALID_PARAMS)
+
+    def test_stdio_dynamic_toolset_switching_and_list_changed_notification(self) -> None:
+        """Stdio advertises listChanged:true, switches toolsets dynamically, and emits notifications/tools/list_changed."""
+        lines = [
+            b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}\n',
+            b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n',
+            b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"manage_toolset","arguments":{"toolset":"nodemap"}}}\n',
+            b'{"jsonrpc":"2.0","id":4,"method":"tools/list"}\n',
+            b'{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"manage_toolset","arguments":{"toolset":"all"}}}\n',
+            b'{"jsonrpc":"2.0","id":6,"method":"tools/list"}\n',
+        ]
+        out = io.BytesIO()
+        mcp_stdio.serve(lines, out, toolset="core")
+        frames = [json.loads(line) for line in out.getvalue().decode("utf-8").splitlines() if line]
+        # Expect 6 responses + 2 notifications/tools/list_changed frames = 8 frames
+        self.assertEqual(len(frames), 8, frames)
+        self.assertTrue(frames[0]["result"]["capabilities"]["tools"]["listChanged"])
+        core_names = {t["name"] for t in frames[1]["result"]["tools"]}
+        self.assertNotIn("preview_nodemap_canvas", core_names)
+        self.assertIn("manage_toolset", core_names)
+        self.assertIn("invoke_tool", core_names)
+
+        # Notification emitted on core -> nodemap switch
+        self.assertEqual(frames[2], {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        self.assertEqual(frames[3]["id"], 3)
+        sw1 = frames[3]["result"]["structuredContent"]
+        self.assertEqual(sw1["active_toolset"], "nodemap")
+        self.assertTrue(sw1["changed"])
+        self.assertTrue(sw1["list_changed_sent"])
+        self.assertIn("preview_nodemap_canvas", sw1["added_tools"])
+
+        nm_names = {t["name"] for t in frames[4]["result"]["tools"]}
+        self.assertIn("preview_nodemap_canvas", nm_names)
+        self.assertNotIn("get_tree", nm_names)
+
+        # Notification emitted on nodemap -> all switch
+        self.assertEqual(frames[5], {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        self.assertEqual(frames[6]["id"], 5)
+        self.assertEqual(frames[6]["result"]["structuredContent"]["active_toolset"], "all")
+
+        all_names = {t["name"] for t in frames[7]["result"]["tools"]}
+        self.assertIn("preview_nodemap_canvas", all_names)
+        self.assertIn("get_tree", all_names)
+        # Active toolset is cleanly restored after serve() exits
+        self.assertEqual(mcp.get_active_mcp_toolset(), "core")
+
+
+class TestMcpStatefulSessionsAndFallback(_McpFixture):
+    """Stateful Streamable HTTP sessions, multi-worker SQLite store, auth isolation, SSE, and on-demand fallback."""
+
+    def test_stateful_http_lifecycle_switching_sse_and_delete(self) -> None:
+        # 1. initialize creates a persistent session and advertises listChanged:true
+        r_init = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+        self.assertEqual(r_init.status_code, 200)
+        sid = r_init.headers.get("mcp-session-id")
+        self.assertTrue(sid)
+        self.assertTrue(r_init.json()["result"]["capabilities"]["tools"]["listChanged"])
+
+        sess_hdrs = {**self.auth, "Mcp-Session-Id": sid}
+
+        # 2. Initial tools/list in session uses default `core`
+        r_list1 = self.client.post(mcp.MCP_PATH, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=sess_hdrs)
+        self.assertEqual(r_list1.status_code, 200)
+        self.assertEqual(r_list1.headers.get("mcp-session-id"), sid)
+        names1 = {t["name"] for t in r_list1.json()["result"]["tools"]}
+        self.assertNotIn("preview_nodemap_canvas", names1)
+        self.assertIn("manage_toolset", names1)
+        self.assertIn("invoke_tool", names1)
+
+        # 3. Switching core -> nodemap with Accept: text/event-stream emits notifications/tools/list_changed + response
+        r_sw_sse = self.client.post(
+            mcp.MCP_PATH,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "manage_toolset", "arguments": {"toolset": "nodemap"}},
+            },
+            headers={**sess_hdrs, "Accept": "application/json, text/event-stream"},
+        )
+        self.assertEqual(r_sw_sse.status_code, 200)
+        self.assertTrue(r_sw_sse.headers["content-type"].startswith("text/event-stream"))
+        self.assertEqual(r_sw_sse.headers.get("mcp-session-id"), sid)
+        sse_frames = [
+            json.loads(line[len("data: "):])
+            for line in r_sw_sse.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        self.assertEqual(len(sse_frames), 2, sse_frames)
+        self.assertEqual(sse_frames[0], {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        sw_res = sse_frames[1]["result"]["structuredContent"]
+        self.assertEqual(sw_res["active_toolset"], "nodemap")
+        self.assertEqual(sw_res["previous_toolset"], "core")
+        self.assertTrue(sw_res["changed"])
+        self.assertTrue(sw_res["list_changed_sent"])
+        self.assertIn("preview_nodemap_canvas", sw_res["added_tools"])
+
+        # 4. Subsequent tools/list reflects nodemap toolset
+        r_list2 = self.client.post(mcp.MCP_PATH, json={"jsonrpc": "2.0", "id": 4, "method": "tools/list"}, headers=sess_hdrs)
+        names2 = {t["name"] for t in r_list2.json()["result"]["tools"]}
+        self.assertIn("preview_nodemap_canvas", names2)
+        self.assertNotIn("get_tree", names2)
+
+        # 5. Explicit per-request ?toolset=core overrides this request only without mutating session
+        r_override = self.client.post(
+            f"{mcp.MCP_PATH}?toolset=core",
+            json={"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
+            headers=sess_hdrs,
+        )
+        self.assertIn("get_tree", {t["name"] for t in r_override.json()["result"]["tools"]})
+        r_still_nm = self.client.post(mcp.MCP_PATH, json={"jsonrpc": "2.0", "id": 6, "method": "tools/list"}, headers=sess_hdrs)
+        self.assertNotIn("get_tree", {t["name"] for t in r_still_nm.json()["result"]["tools"]})
+
+        # 6. Switching nodemap -> all with Accept: application/json stays clean JSON
+        r_sw_json = self.client.post(
+            mcp.MCP_PATH,
+            json={
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "manage_toolset", "arguments": {"toolset": "all"}},
+            },
+            headers={**sess_hdrs, "Accept": "application/json"},
+        )
+        self.assertEqual(r_sw_json.status_code, 200)
+        self.assertTrue(r_sw_json.headers["content-type"].startswith("application/json"))
+        self.assertEqual(r_sw_json.json()["result"]["structuredContent"]["active_toolset"], "all")
+
+        # 7. Invalid toolset name returns structured 422 tool error
+        r_bad_ts = self.client.post(
+            mcp.MCP_PATH,
+            json={
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {"name": "manage_toolset", "arguments": {"toolset": "bogus"}},
+            },
+            headers=sess_hdrs,
+        )
+        self.assertEqual(r_bad_ts.status_code, 200)
+        self.assertTrue(r_bad_ts.json()["result"]["isError"])
+        self.assertEqual(r_bad_ts.json()["result"]["structuredContent"]["error"]["status"], 422)
+
+        # 8. Fixed endpoints advertise listChanged:false and reject switching away
+        r_fixed_init = self.client.post(
+            mcp.MCP_CORE_PATH,
+            json={"jsonrpc": "2.0", "id": 9, "method": "initialize", "params": {}},
+            headers=self.auth,
+        )
+        self.assertFalse(r_fixed_init.json()["result"]["capabilities"]["tools"]["listChanged"])
+        fixed_sid = r_fixed_init.headers.get("mcp-session-id")
+        r_fixed_sw = self.client.post(
+            mcp.MCP_CORE_PATH,
+            json={
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "manage_toolset", "arguments": {"toolset": "nodemap"}},
+            },
+            headers={**self.auth, "Mcp-Session-Id": fixed_sid},
+        )
+        self.assertTrue(r_fixed_sw.json()["result"]["isError"])
+        self.assertEqual(r_fixed_sw.json()["result"]["structuredContent"]["error"]["status"], 400)
+        # Pinned session stays pinned even if replayed on /api/mcp
+        r_fixed_replay = self.client.post(
+            mcp.MCP_PATH,
+            json={
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {"name": "manage_toolset", "arguments": {"toolset": "nodemap"}},
+            },
+            headers={**self.auth, "Mcp-Session-Id": fixed_sid},
+        )
+        self.assertTrue(r_fixed_replay.json()["result"]["isError"])
+        self.assertEqual(r_fixed_replay.json()["result"]["structuredContent"]["error"]["status"], 400)
+
+        # 9. Malformed and unknown session IDs
+        r_malformed = self.client.post(
+            mcp.MCP_PATH,
+            json={"jsonrpc": "2.0", "id": 11, "method": "ping"},
+            headers={**self.auth, "Mcp-Session-Id": "bad id with spaces"},
+        )
+        self.assertEqual(r_malformed.status_code, 400)
+        r_unknown = self.client.post(
+            mcp.MCP_PATH,
+            json={"jsonrpc": "2.0", "id": 12, "method": "ping"},
+            headers={**self.auth, "Mcp-Session-Id": "nonexistent-session-token"},
+        )
+        self.assertEqual(r_unknown.status_code, 404)
+
+        # 10. DELETE /api/mcp invalidates session (204), subsequent POST/DELETE return 404
+        r_del = self.client.delete(mcp.MCP_PATH, headers=sess_hdrs)
+        self.assertEqual(r_del.status_code, 204)
+        self.assertEqual(
+            self.client.post(mcp.MCP_PATH, json={"jsonrpc": "2.0", "id": 13, "method": "ping"}, headers=sess_hdrs).status_code,
+            404,
+        )
+        self.assertEqual(self.client.delete(mcp.MCP_PATH, headers=sess_hdrs).status_code, 404)
+
+    def test_get_sse_stream_delivers_list_changed_and_closes_on_delete(self) -> None:
+        r_init = self.rpc("initialize", {})
+        sid = r_init.headers["mcp-session-id"]
+        sess_hdrs = {**self.auth, "Mcp-Session-Id": sid}
+
+        received: list[dict] = []
+
+        def _trigger_switch_and_delete() -> None:
+            import time as _time
+
+            _time.sleep(0.08)
+            self.client.post(
+                mcp.MCP_PATH,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "manage_toolset", "arguments": {"toolset": "nodemap"}},
+                },
+                headers=sess_hdrs,
+            )
+            _time.sleep(0.08)
+            self.client.delete(mcp.MCP_PATH, headers=sess_hdrs)
+
+        t = threading.Thread(target=_trigger_switch_and_delete, daemon=True)
+        with patch.object(mcp, "_SSE_POLL_INTERVAL_SECONDS", 0.05):
+            t.start()
+            with self.client.stream("GET", mcp.MCP_PATH, headers={**sess_hdrs, "Accept": "text/event-stream"}) as resp:
+                self.assertEqual(resp.status_code, 200)
+                for line in resp.iter_lines():
+                    if line.startswith("data: "):
+                        received.append(json.loads(line[len("data: "):]))
+            t.join(timeout=5.0)
+        self.assertIn({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}, received)
+
+    def test_session_ttl_expiry_and_multi_worker_store_persistence(self) -> None:
+        from api.mcp_sessions import McpSessionStore, compute_auth_fingerprint
+
+        now = [1000.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            store_a = McpSessionStore(store_dir=tmp, clock=lambda: now[0])
+            store_b = McpSessionStore(store_dir=tmp, clock=lambda: now[0])
+            try:
+                fp = compute_auth_fingerprint(principal_id="worker-key", scopes={"read"}, allow_writes=False)
+                # Created in Worker A
+                created = store_a.create(
+                    toolset="core",
+                    repo="linux",
+                    protocol_version="2025-06-18",
+                    auth_fingerprint=fp,
+                    ttl_seconds=60,
+                    max_sessions=3,
+                )
+                # Readable and mutable in independent Worker B pointing at same SQLite store
+                loaded_b, st_b = store_b.verify_and_touch(created.session_id, auth_fingerprint=fp, ttl_seconds=60)
+                self.assertEqual(st_b, "ok")
+                assert loaded_b is not None
+                self.assertEqual(loaded_b.toolset, "core")
+                updated_b, changed, up_st = store_b.update_toolset(
+                    created.session_id, "nodemap", auth_fingerprint=fp, ttl_seconds=60
+                )
+                self.assertEqual((up_st, changed), ("ok", True))
+                assert updated_b is not None
+                self.assertEqual(updated_b.toolset_version, 1)
+
+                # Visible immediately back in Worker A
+                reloaded_a = store_a.get(created.session_id)
+                assert reloaded_a is not None
+                self.assertEqual(reloaded_a.toolset, "nodemap")
+                self.assertEqual(reloaded_a.toolset_version, 1)
+
+                # Sliding TTL refreshes expiration on touch
+                now[0] += 40.0
+                touched, st_t = store_a.verify_and_touch(created.session_id, auth_fingerprint=fp, ttl_seconds=60)
+                self.assertEqual(st_t, "ok")
+                assert touched is not None
+                self.assertAlmostEqual(touched.expires_at, 1100.0)
+
+                # Advance past expiry -> expired (returns None / "expired")
+                now[0] += 61.0
+                expired_sess, st_exp = store_b.verify_and_touch(created.session_id, auth_fingerprint=fp, ttl_seconds=60)
+                self.assertIsNone(expired_sess)
+                self.assertEqual(st_exp, "expired")
+
+                # Max sessions LRU eviction
+                s1 = store_a.create(toolset="core", repo="linux", protocol_version="2025-06-18", auth_fingerprint=fp, ttl_seconds=300, max_sessions=2)
+                now[0] += 1.0
+                s2 = store_a.create(toolset="core", repo="linux", protocol_version="2025-06-18", auth_fingerprint=fp, ttl_seconds=300, max_sessions=2)
+                now[0] += 1.0
+                s3 = store_a.create(toolset="core", repo="linux", protocol_version="2025-06-18", auth_fingerprint=fp, ttl_seconds=300, max_sessions=2)
+                self.assertIsNone(store_b.get(s1.session_id))
+                self.assertIsNotNone(store_b.get(s2.session_id))
+                self.assertIsNotNone(store_b.get(s3.session_id))
+
+                # Corrupt SQLite file is unlinked and recreated cleanly on next open
+                db_file = Path(store_a.location)
+                store_a.close()
+                store_b.close()
+                db_file.write_bytes(b"not a valid sqlite3 database file" * 16)
+                store_c = McpSessionStore(store_dir=tmp, clock=lambda: now[0])
+                try:
+                    recovered = store_c.create(
+                        toolset="core",
+                        repo="linux",
+                        protocol_version="2025-06-18",
+                        auth_fingerprint=fp,
+                        ttl_seconds=60,
+                    )
+                    self.assertIsNotNone(store_c.get(recovered.session_id))
+                finally:
+                    store_c.close()
+            finally:
+                store_a.close()
+                store_b.close()
+
+        # Also verify end-to-end HTTP TTL expiration returns 404
+        fake_now = [2000.0]
+        orig_clock = mcp.mcp_session_store._clock
+        orig_ttl = core_config.get_config()["api"]["mcp_sessions"]["ttl_seconds"]
+        try:
+            mcp.mcp_session_store._clock = lambda: fake_now[0]
+            core_config.get_config()["api"]["mcp_sessions"]["ttl_seconds"] = 10
+            r_init = self.rpc("initialize", {})
+            sid = r_init.headers["mcp-session-id"]
+            fake_now[0] += 15.0
+            r_exp = self.client.post(
+                mcp.MCP_PATH,
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                headers={**self.auth, "Mcp-Session-Id": sid},
+            )
+            self.assertEqual(r_exp.status_code, 404)
+        finally:
+            mcp.mcp_session_store._clock = orig_clock
+            core_config.get_config()["api"]["mcp_sessions"]["ttl_seconds"] = orig_ttl
+
+    def test_multi_app_worker_http_session_sharing(self) -> None:
+        """Two independent create_app() TestClient instances share MCP session state via SQLite."""
+        client_w1 = TestClient(create_app())
+        client_w2 = TestClient(create_app())
+        r_init = client_w1.post(
+            mcp.MCP_PATH,
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            headers=self.auth,
+        )
+        sid = r_init.headers["mcp-session-id"]
+        hdrs = {**self.auth, "Mcp-Session-Id": sid}
+        # Switch on Worker 2
+        r_sw = client_w2.post(
+            mcp.MCP_PATH,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "manage_toolset", "arguments": {"toolset": "nodemap"}}},
+            headers=hdrs,
+        )
+        self.assertEqual(r_sw.status_code, 200)
+        self.assertEqual(r_sw.json()["result"]["structuredContent"]["active_toolset"], "nodemap")
+        # Read on Worker 1 -> sees nodemap
+        r_list = client_w1.post(mcp.MCP_PATH, json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, headers=hdrs)
+        self.assertIn("preview_nodemap_canvas", {t["name"] for t in r_list.json()["result"]["tools"]})
+        # Delete on Worker 2 -> 404 on Worker 1
+        self.assertEqual(client_w2.delete(mcp.MCP_PATH, headers=hdrs).status_code, 204)
+        self.assertEqual(
+            client_w1.post(mcp.MCP_PATH, json={"jsonrpc": "2.0", "id": 4, "method": "ping"}, headers=hdrs).status_code,
+            404,
+        )
+
+    def test_auth_and_oauth_scope_isolation_and_write_ceiling(self) -> None:
+        from api.oauth import oauth_manager
+
+        cfg = core_config.get_config()
+        orig_keys = copy.deepcopy(cfg["api"].get("keys"))
+        orig_writes = cfg["api"].get("allow_writes")
+        try:
+            cfg["api"]["keys"] = {
+                "user_a": {"key": "secret-a", "scopes": ["read"]},
+                "user_b": {"key": "secret-b", "scopes": ["read"]},
+            }
+            client = TestClient(create_app())
+            hdr_a = {"Authorization": "Bearer secret-a"}
+            hdr_b = {"Authorization": "Bearer secret-b"}
+
+            sid_a = client.post(
+                mcp.MCP_PATH,
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                headers=hdr_a,
+            ).headers["mcp-session-id"]
+
+            # Principal B cannot POST, GET, or DELETE Principal A's session (403)
+            self.assertEqual(
+                client.post(
+                    mcp.MCP_PATH,
+                    json={"jsonrpc": "2.0", "id": 2, "method": "ping"},
+                    headers={**hdr_b, "Mcp-Session-Id": sid_a},
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.get(
+                    mcp.MCP_PATH,
+                    headers={**hdr_b, "Mcp-Session-Id": sid_a, "Accept": "text/event-stream"},
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.delete(mcp.MCP_PATH, headers={**hdr_b, "Mcp-Session-Id": sid_a}).status_code,
+                403,
+            )
+            # Session remains intact for Principal A
+            self.assertEqual(
+                client.post(
+                    mcp.MCP_PATH,
+                    json={"jsonrpc": "2.0", "id": 3, "method": "ping"},
+                    headers={**hdr_a, "Mcp-Session-Id": sid_a},
+                ).status_code,
+                200,
+            )
+
+            # Synthetic write-scoped tool cannot be discovered or invoked via manage_toolset / invoke_tool by read-only caller
+            fake_write_tool = copy.replace(mcp.TOOLS["get_tree"], name="_synthetic_write_tool", required_scope="nodemap:write", toolsets=frozenset({"nodemap"}))
+            with patch.dict(mcp.TOOLS, {"_synthetic_write_tool": fake_write_tool}):
+                r_desc = client.post(
+                    mcp.MCP_PATH,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": "manage_toolset", "arguments": {"tools": ["_synthetic_write_tool"]}},
+                    },
+                    headers={**hdr_a, "Mcp-Session-Id": sid_a},
+                )
+                self.assertTrue(r_desc.json()["result"]["isError"])
+                self.assertEqual(r_desc.json()["result"]["structuredContent"]["error"]["status"], 403)
+
+                r_inv = client.post(
+                    mcp.MCP_PATH,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {"name": "invoke_tool", "arguments": {"name": "_synthetic_write_tool", "arguments": {}}},
+                    },
+                    headers={**hdr_a, "Mcp-Session-Id": sid_a},
+                )
+                self.assertTrue(r_inv.json()["result"]["isError"])
+                self.assertEqual(r_inv.json()["result"]["structuredContent"]["error"]["status"], 403)
+        finally:
+            cfg["api"]["keys"] = orig_keys
+            cfg["api"]["allow_writes"] = orig_writes
+
+        # OAuth isolation across clients/scopes + seamless token refresh for same (sub, client_id, scopes)
+        with tempfile.TemporaryDirectory() as tmp:
+            oauth_dir = Path(tmp) / "oauth-data"
+            with patch.dict(
+                os.environ,
+                {
+                    "API_OAUTH_ENABLED": "1",
+                    "API_OAUTH_ISSUER": "https://kernelinfo.org",
+                    "API_OAUTH_DATA_DIR": str(oauth_dir),
+                    "API_ALLOW_WRITES": "1",
+                    "API_KEYS": json.dumps(
+                        {
+                            "alice": {"key": "alice-k", "scopes": ["read", "nodemap:write"]},
+                            "bob": {"key": "bob-k", "scopes": ["read"]},
+                        }
+                    ),
+                },
+            ):
+                core_config.reset_config()
+                core_config.init_config(self.cfg_path)
+                tok_alice_1, _ = oauth_manager.issue_access_token(
+                    issuer="https://kernelinfo.org", sub="alice", aud="https://kernelinfo.org/api/mcp",
+                    client_id="client-1", scopes=["read"], ttl=3600,
+                )
+                tok_alice_refreshed, _ = oauth_manager.issue_access_token(
+                    issuer="https://kernelinfo.org", sub="alice", aud="https://kernelinfo.org/api/mcp",
+                    client_id="client-1", scopes=["read"], ttl=3600,
+                )
+                tok_alice_rw, _ = oauth_manager.issue_access_token(
+                    issuer="https://kernelinfo.org", sub="alice", aud="https://kernelinfo.org/api/mcp",
+                    client_id="client-1", scopes=["read", "nodemap:write"], ttl=3600,
+                )
+                tok_bob, _ = oauth_manager.issue_access_token(
+                    issuer="https://kernelinfo.org", sub="bob", aud="https://kernelinfo.org/api/mcp",
+                    client_id="client-1", scopes=["read"], ttl=3600,
+                )
+                sid_alice = self.client.post(
+                    mcp.MCP_PATH,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                    headers={"Authorization": f"Bearer {tok_alice_1}"},
+                ).headers["mcp-session-id"]
+                # Refreshed token for same (sub, client_id, scopes) succeeds
+                self.assertEqual(
+                    self.client.post(
+                        mcp.MCP_PATH,
+                        json={"jsonrpc": "2.0", "id": 2, "method": "ping"},
+                        headers={"Authorization": f"Bearer {tok_alice_refreshed}", "Mcp-Session-Id": sid_alice},
+                    ).status_code,
+                    200,
+                )
+                # Different scopes or different subject are rejected with 403
+                self.assertEqual(
+                    self.client.post(
+                        mcp.MCP_PATH,
+                        json={"jsonrpc": "2.0", "id": 3, "method": "ping"},
+                        headers={"Authorization": f"Bearer {tok_alice_rw}", "Mcp-Session-Id": sid_alice},
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        mcp.MCP_PATH,
+                        json={"jsonrpc": "2.0", "id": 4, "method": "ping"},
+                        headers={"Authorization": f"Bearer {tok_bob}", "Mcp-Session-Id": sid_alice},
+                    ).status_code,
+                    403,
+                )
+            core_config.reset_config()
+            core_config.init_config(self.cfg_path)
+
+    def test_core_on_demand_schema_discovery_and_invoke_tool_fallback(self) -> None:
+        """From a default `core` connection (even stateless), inspect nodemap schemas and invoke nodemap tools directly."""
+        # 1. Inspect current core toolset + unloaded toolsets summary
+        info = self.assertToolOk(self.call("manage_toolset", {}))
+        self.assertEqual(info["active_toolset"], "core")
+        self.assertFalse(info["session_active"])
+        self.assertIn("nodemap", info["unloaded_toolsets"])
+        self.assertIn("preview_nodemap_canvas", info["unloaded_toolsets"]["nodemap"])
+
+        # 2. Stateless switching fails cleanly with 400 + actionable hint
+        err_sw = self.assertToolError(self.call("manage_toolset", {"toolset": "nodemap"}), 400)
+        self.assertEqual(err_sw["detail"]["code"], "stateless_session")
+
+        # 3. On-demand schema discovery for `nodemap` toolset and specific tools works from `core`
+        desc = self.assertToolOk(self.call("manage_toolset", {"describe_toolset": "nodemap"}))
+        schema_by_name = {s["name"]: s for s in desc["schemas"]}
+        self.assertIn("preview_nodemap_canvas", schema_by_name)
+        self.assertIn("get_nodemap_struct", schema_by_name)
+        self.assertIn("inputSchema", schema_by_name["preview_nodemap_canvas"])
+
+        desc_one = self.assertToolOk(self.call("manage_toolset", {"tools": "get_nodemap_struct"}))
+        self.assertEqual([s["name"] for s in desc_one["schemas"]], ["get_nodemap_struct"])
+
+        # 4. Invoke nodemap tools directly from `core` without switching toolsets or reloading tools/list
+        preview = self.assertToolOk(
+            self.call(
+                "invoke_tool",
+                {
+                    "name": "preview_nodemap_canvas",
+                    "arguments": {
+                        "name": "On-Demand Preview",
+                        "version": "v3.0",
+                        "ops": [
+                            {
+                                "op": "add_nodes",
+                                "hydrate": True,
+                                "nodes": [{"id": "n1", "type": "struct", "data": {"name": "foo", "hint": "include/linux/foo.h"}}],
+                            }
+                        ],
+                        "export_format": "dot",
+                    },
+                },
+            )
+        )
+        self.assertEqual(preview["node_count"], 1)
+        self.assertIn("digraph NodeMap", preview["export"])
+
+        struct_res = self.assertToolOk(
+            self.call(
+                "invoke_tool",
+                {
+                    "name": "get_nodemap_struct",
+                    "arguments": {"name": "foo", "path": "include/linux/foo.h"},
+                },
+            )
+        )
+        self.assertEqual(struct_res["name"], "foo")
+
+        # 5. Error handling: unknown tool (404), recursive invoke_tool (400), disabled repo feature (403), invalid args (422)
+        self.assertToolError(self.call("invoke_tool", {"name": "does_not_exist", "arguments": {}}), 404)
+        self.assertToolError(self.call("invoke_tool", {"name": "invoke_tool", "arguments": {"name": "get_tree"}}), 400)
+        self.assertToolError(
+            self.call("invoke_tool", {"name": "get_callgraph", "arguments": {"function": "a", "to": "b"}, "repo": "man-pages"}),
+            403,
+        )
+        self.assertToolError(
+            self.call("invoke_tool", {"name": "preview_nodemap_canvas", "arguments": {"export_format": "invalid_fmt"}}),
+            422,
+        )
+        self.assertToolError(self.call("manage_toolset", {"tools": ["does_not_exist"]}), 404)
+        self.assertToolError(self.call("manage_toolset", {"tools": ["get_callgraph"], "repo": "man-pages"}), 403)
+
+    def test_capabilities_metadata_stateful_vs_stateless_and_disabled(self) -> None:
+        # 1. REST /api/v1/capabilities reports stateful support + stateless_fallback
+        rest_caps = self.client.get("/api/v1/capabilities", headers=self.auth).json()
+        self.assertFalse(rest_caps["mcp"]["stateless"])
+        self.assertTrue(rest_caps["mcp"]["stateless_fallback"])
+        self.assertTrue(rest_caps["mcp"]["list_changed"])
+        self.assertEqual(rest_caps["mcp"]["session"]["header"], "Mcp-Session-Id")
+        self.assertTrue(rest_caps["mcp"]["session"]["enabled"])
+        self.assertFalse(rest_caps["mcp"]["session"]["active"])
+        self.assertTrue(rest_caps["mcp"]["session"]["delete_supported"])
+
+        # 2. Stateless MCP call (no Mcp-Session-Id) reports stateless=True, session.active=False
+        stateless_caps = self.assertToolOk(self.call("get_capabilities", {}))
+        self.assertTrue(stateless_caps["mcp"]["stateless"])
+        self.assertTrue(stateless_caps["mcp"]["stateless_fallback"])
+        self.assertFalse(stateless_caps["mcp"]["session"]["active"])
+
+        # 3. Stateful MCP session reports stateless=False, session.active=True, and reflects switched toolset/tools count
+        sid = self.rpc("initialize", {}).headers["mcp-session-id"]
+        hdrs = {**self.auth, "Mcp-Session-Id": sid}
+        stateful_caps = self.client.post(
+            mcp.MCP_PATH,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_capabilities", "arguments": {}}},
+            headers=hdrs,
+        ).json()["result"]["structuredContent"]
+        self.assertFalse(stateful_caps["mcp"]["stateless"])
+        self.assertTrue(stateful_caps["mcp"]["session"]["active"])
+        self.assertTrue(stateful_caps["mcp"]["list_changed"])
+        self.assertEqual(stateful_caps["mcp"]["toolset"], "core")
+        self.assertEqual(stateful_caps["mcp"]["tools"], len(mcp.visible_tools(toolset="core")))
+
+        self.client.post(
+            mcp.MCP_PATH,
+            json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "manage_toolset", "arguments": {"toolset": "all"}}},
+            headers=hdrs,
+        )
+        all_caps = self.client.post(
+            mcp.MCP_PATH,
+            json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "get_capabilities", "arguments": {}}},
+            headers=hdrs,
+        ).json()["result"]["structuredContent"]
+        self.assertEqual(all_caps["mcp"]["toolset"], "all")
+        self.assertEqual(all_caps["mcp"]["tools"], len(mcp.visible_tools(toolset="all")))
+
+        # 4. Sessions disabled: initialize omits Mcp-Session-Id and sets listChanged=False; REST reports stateless=True
+        cfg = core_config.get_config()
+        orig = copy.deepcopy(cfg["api"].get("mcp_sessions"))
+        try:
+            cfg["api"].setdefault("mcp_sessions", {})["enabled"] = False
+            r_dis = self.rpc("initialize", {})
+            self.assertFalse(r_dis.json()["result"]["capabilities"]["tools"]["listChanged"])
+            self.assertNotIn("mcp-session-id", {k.lower() for k in r_dis.headers})
+            rest_dis = self.client.get("/api/v1/capabilities", headers=self.auth).json()
+            self.assertTrue(rest_dis["mcp"]["stateless"])
+            self.assertFalse(rest_dis["mcp"]["list_changed"])
+            self.assertFalse(rest_dis["mcp"]["session"]["enabled"])
+        finally:
+            cfg["api"]["mcp_sessions"] = orig
 
 
 if __name__ == "__main__":

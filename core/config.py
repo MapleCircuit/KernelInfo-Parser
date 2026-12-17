@@ -181,6 +181,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "reload": False,
         "default_version": "v3.0",
         "mcp_toolset": "core",
+        "mcp_sessions": {
+            "enabled": True,
+            "ttl_seconds": 3600,
+            "max_sessions": 4096,
+            "cleanup_interval_seconds": 60,
+            "store_dir": "",
+        },
         "query_timeout_seconds": 75,
         "client_timeout_seconds": 95,
         "mail_max_bytes": 32768,
@@ -952,6 +959,57 @@ def load_config(config_path: str | Path | None = None) -> dict[str, dict[str, An
         "clients": oauth_clients,
     }
 
+    default_sess = DEFAULT_CONFIG["api"]["mcp_sessions"]
+    sess_sec = api_sec.get("mcp_sessions")
+    if not isinstance(sess_sec, dict):
+        sess_sec = copy.deepcopy(default_sess)
+    env_sess_en = _get_user_env("API_MCP_SESSIONS_ENABLED")
+    if env_sess_en is None:
+        env_sess_en = _get_user_env("KIP_API_MCP_SESSIONS_ENABLED")
+    sess_enabled = (
+        _coerce_bool(env_sess_en, _coerce_bool(sess_sec.get("enabled"), True))
+        if env_sess_en is not None
+        else _coerce_bool(sess_sec.get("enabled"), True)
+    )
+    env_sess_ttl = _get_user_env("API_MCP_SESSION_TTL_SECONDS") or _get_user_env("KIP_API_MCP_SESSION_TTL_SECONDS")
+    raw_sess_ttl = _coerce_int(
+        env_sess_ttl if env_sess_ttl is not None else sess_sec.get("ttl_seconds"),
+        default_sess["ttl_seconds"],
+    )
+    sess_ttl = min(604800, raw_sess_ttl if raw_sess_ttl > 0 else default_sess["ttl_seconds"])
+    env_sess_max = _get_user_env("API_MCP_MAX_SESSIONS") or _get_user_env("KIP_API_MAX_SESSIONS")
+    raw_sess_max = _coerce_int(
+        env_sess_max if env_sess_max is not None else sess_sec.get("max_sessions"),
+        default_sess["max_sessions"],
+    )
+    sess_max = min(100000, raw_sess_max if raw_sess_max > 0 else default_sess["max_sessions"])
+    env_sess_cleanup = _get_user_env("API_MCP_SESSION_CLEANUP_INTERVAL_SECONDS") or _get_user_env(
+        "KIP_API_MCP_SESSION_CLEANUP_INTERVAL_SECONDS"
+    )
+    raw_sess_cleanup = _coerce_int(
+        env_sess_cleanup if env_sess_cleanup is not None else sess_sec.get("cleanup_interval_seconds"),
+        default_sess["cleanup_interval_seconds"],
+    )
+    sess_cleanup = min(3600, raw_sess_cleanup if raw_sess_cleanup > 0 else default_sess["cleanup_interval_seconds"])
+    env_sess_dir = (
+        _get_user_env("API_MCP_SESSION_STORE_DIR")
+        or _get_user_env("KIP_API_MCP_SESSION_STORE_DIR")
+        or _get_user_env("API_MCP_SESSION_STORE_PATH")
+        or _get_user_env("KIP_API_MCP_SESSION_STORE_PATH")
+    )
+    sess_store_dir = (
+        str(env_sess_dir).strip()
+        if env_sess_dir is not None
+        else str(sess_sec.get("store_dir") or sess_sec.get("store_path") or "").strip()
+    )
+    api_sec["mcp_sessions"] = {
+        "enabled": sess_enabled,
+        "ttl_seconds": sess_ttl,
+        "max_sessions": sess_max,
+        "cleanup_interval_seconds": sess_cleanup,
+        "store_dir": sess_store_dir,
+    }
+
     parser_sec = merged["parser"]
     if env_p_te := _get_user_env("TABLE_ENGINE"):
         parser_sec["table_engine"] = env_p_te
@@ -1256,6 +1314,33 @@ def get_oauth_data_dir() -> Path:
         return (p if p.is_absolute() else REPO_ROOT / p).resolve()
     base = _LOADED_CONFIG_PATH.parent if _LOADED_CONFIG_PATH is not None else REPO_ROOT
     return (base / "oauth-data").resolve()
+
+
+def get_mcp_session_store_dir() -> Path:
+    """Resolve persistent directory for multi-worker MCP session storage (`api.mcp_sessions.store_dir`).
+
+    Relative paths resolve against `REPO_ROOT`. When empty, defaults to `<config_dir>/mcp-sessions`
+    if a config file is loaded, otherwise `<cache_root>/mcp-sessions`.
+    """
+    api_cfg = get_api_config()
+    sess_cfg = api_cfg.get("mcp_sessions") if isinstance(api_cfg.get("mcp_sessions"), dict) else {}
+    env_dir = (
+        _get_user_env("API_MCP_SESSION_STORE_DIR")
+        or _get_user_env("KIP_API_MCP_SESSION_STORE_DIR")
+        or _get_user_env("API_MCP_SESSION_STORE_PATH")
+        or _get_user_env("KIP_API_MCP_SESSION_STORE_PATH")
+    )
+    raw = str(
+        env_dir if env_dir is not None else (sess_cfg.get("store_dir") or sess_cfg.get("store_path") or "")
+    ).strip()
+    if raw:
+        p = Path(os.path.expanduser(raw))
+        return (p if p.is_absolute() else REPO_ROOT / p).resolve()
+    if _LOADED_CONFIG_PATH is not None:
+        return (_LOADED_CONFIG_PATH.parent / "mcp-sessions").resolve()
+    from cache_engine import cache_root
+
+    return (cache_root() / "mcp-sessions").resolve()
 
 
 def get_parser_config() -> dict[str, Any]:

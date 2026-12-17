@@ -478,6 +478,25 @@ class TestAiApiSecurity(unittest.TestCase):
         r_jwt = client_oauth.get("/api/v1/capabilities", headers={"Authorization": f"Bearer {access_token}"})
         self.assertEqual(r_jwt.status_code, 200)
 
+        # CORS preflight & response expose/allow Mcp-Session-Id when OAuth is enabled
+        pre = client_oauth.options(
+            "/api/mcp",
+            headers={"Origin": "https://claude.ai", "Access-Control-Request-Method": "POST"},
+        )
+        self.assertEqual(pre.status_code, 204)
+        self.assertIn("Mcp-Session-Id", pre.headers.get("Access-Control-Allow-Headers", ""))
+        self.assertIn("Mcp-Session-Id", pre.headers.get("Access-Control-Expose-Headers", ""))
+        self.assertIn("DELETE", pre.headers.get("Access-Control-Allow-Methods", ""))
+
+        r_init = client_oauth.post(
+            "/api/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            headers={"Authorization": f"Bearer {access_token}", "Origin": "https://claude.ai"},
+        )
+        self.assertEqual(r_init.status_code, 200)
+        self.assertTrue(r_init.headers.get("mcp-session-id"))
+        self.assertIn("Mcp-Session-Id", r_init.headers.get("access-control-expose-headers", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

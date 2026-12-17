@@ -64,9 +64,13 @@ def get_capabilities(
     """Compact machine-readable summary of available endpoints, repos, features, and limits."""
     from api.mcp import (  # lazy: api.mcp imports v1
         MCP_PATH,
+        SESSION_ID_HEADER,
         SUPPORTED_PROTOCOL_VERSIONS,
         VALID_TOOLSETS,
+        get_active_mcp_session,
         get_active_mcp_toolset,
+        is_in_mcp_request,
+        is_list_changed_supported,
         visible_tools,
     )
 
@@ -75,6 +79,15 @@ def get_capabilities(
     active_scopes = sorted(get_active_api_scopes())
     read_only = True  # no endpoint or MCP tool persists server state (canvas authoring is stateless)
     srv_cfg = get_api_server_config()
+    sess_cfg = srv_cfg.get("mcp_sessions") or {}
+    sessions_enabled = bool(sess_cfg.get("enabled", True))
+    active_sess = get_active_mcp_session()
+    if active_sess is not None:
+        is_stateless = False
+    elif is_in_mcp_request():
+        is_stateless = True
+    else:
+        is_stateless = not sessions_enabled
     timeouts = {
         "query_timeout_seconds": srv_cfg["query_timeout_seconds"],
         "client_timeout_seconds": srv_cfg["client_timeout_seconds"],
@@ -102,13 +115,22 @@ def get_capabilities(
         "mcp": {
             "endpoint": MCP_PATH,
             "transport": "streamable-http",
-            "stateless": True,
+            "stateless": is_stateless,
+            "stateless_fallback": True,
+            "list_changed": is_list_changed_supported(),
             "protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
             "stdio": "python3 api/mcp_stdio.py [-c config.json] [--repo NAME] [--toolset {core,nodemap,all}] [--allow-writes]",
             "read_only": read_only,
             "toolset": get_active_mcp_toolset(),
             "toolsets": sorted(VALID_TOOLSETS),
             "tools": len(exposed),
+            "session": {
+                "enabled": sessions_enabled,
+                "active": active_sess is not None,
+                "header": SESSION_ID_HEADER,
+                "ttl_seconds": int(sess_cfg.get("ttl_seconds", 3600)),
+                "delete_supported": sessions_enabled,
+            },
             "timeouts": timeouts,
         },
         "active_repo": active_repo,
