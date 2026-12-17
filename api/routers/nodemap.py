@@ -732,9 +732,14 @@ def export_nodemap_canvas(
     canvas_id: str,
     format: Annotated[str, Query(pattern="^(json|mermaid|dot)$")] = "json",
     direction: Annotated[str, Query(pattern="^(LR|RL|TB|TD|BT)$")] = "LR",
+    include_preview: Annotated[bool, Query(description="Keep computed `data.preview` geometry on nested nodes.")] = False,
 ) -> dict[str, Any]:
     """Export a pre-existing server NodeMap canvas in `"json"`, `"mermaid"`, or `"dot"` format."""
-    return _with_repo(nodemap_canvas_service.export_saved_canvas(canvas_id, fmt=format, direction=direction))
+    return _with_repo(
+        nodemap_canvas_service.export_saved_canvas(
+            canvas_id, fmt=format, direction=direction, include_preview=include_preview
+        )
+    )
 
 
 @router.post("/nodemap/preview", dependencies=[Depends(require_feature("nodemap"))])

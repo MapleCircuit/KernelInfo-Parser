@@ -137,8 +137,9 @@ SERVER_INSTRUCTIONS = (
     "Toolsets: default is `core`; call `manage_toolset` to switch to `nodemap`/`all` or inspect "
     "schemas on demand, or `invoke_tool` to run non-loaded tools directly.\n"
     "NodeMap: call `preview_nodemap_canvas` to build/edit/nest/group/export (`hydrate=true` resolves "
-    "identifiers server-side). Pass `draft_id` + `include_canvas=false` for multi-step edits, then "
-    "fetch with `include_canvas=true` or `export_format` (`mermaid`/`dot`/`json`) and `verbose=false`."
+    "identifiers server-side; defaults to `mermaid` export + `draft_id` + `webapp_url`, omitting raw JSON unless "
+    "`include_canvas=true` or `export_format=\"none\"`, and `verbose=false` strips default UI keys). Pass `draft_id` for "
+    "incremental edits, and `get_nodemap_canvas` to list server canvases or fetch/export a canvas/draft."
 )
 
 # Concise 2-4 word titles for direct v1 tools (used in both `title` and `annotations.title`).
@@ -163,7 +164,6 @@ _DIRECT_TOOL_TITLES: dict[str, str] = {
     "lookup_docs": "Lookup docs",
     "lookup_man": "Lookup man pages",
     "get_nodemap_struct": "NodeMap struct",
-    "list_nodemap_canvases": "List canvases",
 }
 
 # Tightened MCP tool descriptions for direct v1 tools (REST OpenAPI docstrings stay untouched).
@@ -191,7 +191,6 @@ _DIRECT_TOOL_DESCS: dict[str, str] = {
     "lookup_docs": "Kernel-doc for `path` or `Documentation/` RST label search.",
     "lookup_man": "Linux man-pages lookup (auto-routes to `man-pages`; returns full page directly on unique `name`/`section` match).",
     "get_nodemap_struct": "Struct/union AST members with preprocessor guards.",
-    "list_nodemap_canvases": "List server NodeMap canvases.",
 }
 
 # Multi-feature overrides for direct v1 routes whose runtime dependencies check more than one feature.
@@ -216,7 +215,6 @@ _MCP_DEFAULT_LIMIT_OVERRIDES: dict[str, int] = {
     "get_stable_backport_gaps": 50,
     "lookup_docs": 50,
     "lookup_man": 50,
-    "list_nodemap_canvases": 25,
 }
 
 # Fallback docs only for names that are ambiguous on their own.
@@ -1245,8 +1243,14 @@ def _compact_nodemap_edge(edge: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _default_nodemap_settings() -> dict[str, Any]:
+    from webapp.backend.services.nodemap_canvas_schema import normalize_settings
+
+    return normalize_settings({})
+
+
 def _compact_nodemap_canvas(canvas: dict[str, Any], keep_preview: bool = False) -> dict[str, Any]:
-    """Drop NodeMap node/edge keys equal to the webapp importer defaults, recursing into nested canvases."""
+    """Drop NodeMap node/edge/settings/viewport keys equal to webapp importer defaults, recursing into nested canvases."""
     out = dict(canvas)
     nodes = out.get("nodes")
     if isinstance(nodes, list):
@@ -1256,6 +1260,16 @@ def _compact_nodemap_canvas(canvas: dict[str, Any], keep_preview: bool = False) 
         out["edges"] = [_compact_nodemap_edge(e) if isinstance(e, dict) else e for e in edges]
     if out.get("tours") == []:
         out.pop("tours")
+    if out.get("viewport") == {"x": 0, "y": 0, "zoom": 1}:
+        out.pop("viewport")
+    settings = out.get("settings")
+    if isinstance(settings, dict):
+        defaults = _default_nodemap_settings()
+        trimmed = {k: v for k, v in settings.items() if k not in defaults or not _same(v, defaults[k])}
+        if trimmed:
+            out["settings"] = trimmed
+        else:
+            out.pop("settings")
     return out
 
 
@@ -1430,7 +1444,7 @@ def _project_mcp_result(
         out.pop("export_content", None)
         include_canvas = proj_opts.get("include_canvas")
         if include_canvas is None:
-            include_canvas = not bool(input_args.get("export_format"))
+            include_canvas = not bool(out.get("export_format"))
         compact = None
         if not verbose and isinstance(out.get("canvas"), dict):
             compact = _compact_nodemap_canvas(out["canvas"], bool(input_args.get("include_preview")))
@@ -1682,6 +1696,7 @@ def _execute_manage_toolset(
     toolset: str | None = None,
     describe_toolset: str | None = None,
     tools: list[str] | None = None,
+    include_loaded: bool = False,
 ) -> dict[str, Any]:
     """Inspect or switch the active session toolset, or return full schemas for non-loaded tools."""
     sess = _ACTIVE_MCP_SESSION.get()
@@ -1769,13 +1784,15 @@ def _execute_manage_toolset(
     current_visible = visible_tools(toolset=active_toolset)
     current_names = [t.name for t in current_visible]
     current_name_set = set(current_names)
+    describing_only = toolset is None and (describe_toolset is not None or tools is not None)
     out: dict[str, Any] = {
         "active_toolset": active_toolset,
         "session_active": sess is not None,
         "available_toolsets": sorted(VALID_TOOLSETS),
         "tool_count": len(current_visible),
-        "tools": current_names,
     }
+    if not describing_only:
+        out["tools"] = current_names
     if toolset is not None:
         out["previous_toolset"] = prev_toolset
         out["changed"] = changed
@@ -1800,6 +1817,8 @@ def _execute_manage_toolset(
                     detail=f"Invalid describe_toolset {describe_toolset!r}; expected one of: all, core, nodemap.",
                 )
             for t in visible_tools(toolset=norm_desc):
+                if not include_loaded and t.name in current_name_set:
+                    continue
                 if t.name not in seen_names:
                     schemas.append(t.describe())
                     seen_names.add(t.name)

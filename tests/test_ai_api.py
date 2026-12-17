@@ -165,12 +165,21 @@ class TestAiApiEndpoints(unittest.TestCase):
             [(1, 10, 2, 1700000500), (2, 20, 2, 1700000600)],
         )
 
+        self._draft_dir_patch = patch(
+            "api.nodemap_drafts.get_nodemap_draft_store_dir",
+            return_value=Path(self._tmp.name) / "nodemap-drafts",
+        )
+        self._draft_dir_patch.start()
         self._reader_patch = patch_reader(self.db)
         self._reader_patch.start()
         self.client = TestClient(create_app())
         self.auth = {"Authorization": "Bearer ai-secret-token"}
 
     def tearDown(self) -> None:
+        from api.nodemap_drafts import nodemap_draft_store
+
+        nodemap_draft_store.close()
+        self._draft_dir_patch.stop()
         self._reader_patch.stop()
         core_config.reset_config()
         os.environ.clear()
@@ -1818,7 +1827,8 @@ class TestVersionOrderingAndDefaultResolution(unittest.TestCase):
             ]
         }
 
-        # Unpinned config resolves to latest indexed final mainline release (v6.1)
+        # Unpinned config resolves to latest indexed mainline release including indexed -rc (v6.2-rc1),
+        # matching `latest_indexed` consistently across capabilities, maintainers, and nodemap tools.
         self.cfg_path.write_text(
             json.dumps(
                 {
@@ -1831,11 +1841,20 @@ class TestVersionOrderingAndDefaultResolution(unittest.TestCase):
         )
         core_config.init_config(self.cfg_path)
         with patch("webapp.backend.routers.versions.get_versions", return_value=sample_versions):
-            self.assertEqual(resolve_default_version(), "v6.1")
+            self.assertEqual(resolve_default_version(), "v6.2-rc1")
             client = TestClient(create_app())
             with patch.object(v1_router, "projects_catalog", return_value=[]):
                 caps = client.get("/api/v1/capabilities", headers={"Authorization": "Bearer tok"}).json()
-                self.assertEqual(caps["default_version"], "v6.1")
+                self.assertEqual(caps["default_version"], "v6.2-rc1")
+                self.assertEqual(caps["latest_indexed"], "v6.2-rc1")
+            with patch.object(
+                v1_router._maintainer_service,
+                "match_maintainers",
+                return_value={"version": "v6.2-rc1", "subsystems": [], "files": []},
+            ) as m_maint:
+                m_res = client.get("/api/v1/maintainers?path=README", headers={"Authorization": "Bearer tok"}).json()
+                self.assertEqual(m_res["version"], "v6.2-rc1")
+                self.assertEqual(m_maint.call_args.args[0], "v6.2-rc1")
 
         # Explicitly pinned api.default_version preserves the pin
         self.cfg_path.write_text(

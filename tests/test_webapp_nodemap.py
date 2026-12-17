@@ -763,5 +763,78 @@ class NestedNodeMapTests(unittest.TestCase):
         self.assertEqual([w["code"] for w in warn], ["nested_too_large"])
         self.assertEqual(tree_stats(host)["total_node_count"], 32)
 
+    def test_dag_multi_group_compact_layout_and_webapp_draft_endpoint(self) -> None:
+        from api.nodemap_drafts import nodemap_draft_store
+        from webapp.backend.services.nodemap_canvas_schema import bounds_of
+
+        # 13 nodes across 4 groups (mirrors vfs-7.4-rc1.sync_close shape): compact groups + high initial zoom
+        nodes = [
+            {"id": "g_merge", "type": "group", "title": "Merge Context"},
+            {"id": "g_vfs", "type": "group", "title": "VFS Core"},
+            {"id": "g_fd", "type": "group", "title": "FD Table"},
+            {"id": "g_maint", "type": "group", "title": "Maintainers"},
+            {"id": "c1", "type": "commit", "groupId": "g_merge", "data": {"commitHash": "11111111", "subject": "Merge tag"}},
+            {"id": "m1", "type": "mail", "groupId": "g_merge", "data": {"mid": "pr@lore", "subject": "PR"}},
+            {"id": "n1", "type": "note", "groupId": "g_merge", "data": {"text": "summary"}},
+            {"id": "src1", "type": "source", "groupId": "g_vfs", "data": {"path": "fs/open.c", "mode": "range", "start": 1, "end": 20}},
+            {"id": "sym1", "type": "symbol", "groupId": "g_vfs", "data": {"name": "filp_close", "kind": "func"}},
+            {"id": "st1", "type": "struct", "groupId": "g_vfs", "data": {"name": "file"}},
+            {"id": "src2", "type": "source", "groupId": "g_fd", "data": {"path": "fs/file.c", "mode": "range", "start": 1, "end": 20}},
+            {"id": "sym2", "type": "symbol", "groupId": "g_fd", "data": {"name": "close_fd", "kind": "func"}},
+            {"id": "st2", "type": "struct", "groupId": "g_fd", "data": {"name": "files_struct"}},
+            {"id": "mt1", "type": "maintainer", "groupId": "g_maint", "data": {"title": "VFS"}},
+            {"id": "mt2", "type": "maintainer", "groupId": "g_maint", "data": {"title": "FS"}},
+            {"id": "c2", "type": "commit", "groupId": "g_maint", "data": {"commitHash": "22222222", "subject": "Fix"}},
+            {"id": "n2", "type": "note", "groupId": "g_maint", "data": {"text": "notes"}},
+        ]
+        edges = [
+            {"id": "e1", "from": "c1", "to": "m1"},
+            {"id": "e2", "from": "m1", "to": "n1"},
+            {"id": "e3", "from": "src1", "to": "sym1"},
+            {"id": "e4", "from": "sym1", "to": "st1"},
+            {"id": "e5", "from": "src2", "to": "sym2"},
+            {"id": "e6", "from": "sym2", "to": "st2"},
+            {"id": "e7", "from": "mt1", "to": "mt2"},
+            {"id": "e8", "from": "mt2", "to": "c2"},
+            {"id": "e9", "from": "n1", "to": "src1"},
+            {"id": "e10", "from": "n1", "to": "src2"},
+            {"id": "e11", "from": "st1", "to": "mt1"},
+            {"id": "e12", "from": "st2", "to": "mt1"},
+        ]
+        res = self.svc.preview_canvas({"nodes": nodes, "edges": edges, "hydrate": False, "auto_layout": "dag", "direction": "LR"})
+        canvas = res["canvas"]
+        b = bounds_of(canvas["nodes"])
+        self.assertIsNotNone(b)
+        g_merge = next(n for n in canvas["nodes"] if n["id"] == "g_merge")
+        # Intra-group orthogonal layout prevents horizontal strip sprawl (was ~1,568px wide -> ~528px)
+        self.assertLess(g_merge["w"], 700)
+        # Overall canvas width stays compact (was ~4,600px -> ~2,628px) and zoom stays readable (>= 0.45 vs 0.266)
+        self.assertLess(b["w"], 2800)
+        self.assertGreaterEqual(canvas["viewport"]["zoom"], 0.45)
+
+        # Read-only webapp draft endpoint serves active-repo drafts and rejects missing/wrong-repo drafts
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as draft_tmp, patch(
+            "api.nodemap_drafts.get_nodemap_draft_store_dir", return_value=Path(draft_tmp)
+        ):
+            nodemap_draft_store.clear()
+            try:
+                stored = nodemap_draft_store.create(canvas, repo="linux", version="v7.4-rc1", name="Sync Close")
+                with patch("webapp.backend.config.get_active_repo_name", return_value="linux"):
+                    r_ok = self.client.get(f"/webapi/nodemap/drafts/{stored.draft_id}")
+                    self.assertEqual(r_ok.status_code, 200, r_ok.text)
+                    body = r_ok.json()
+                    self.assertEqual(body["draft_id"], stored.draft_id)
+                    self.assertEqual(body["name"], "Sync Close")
+                    self.assertEqual(len(body["canvas"]["nodes"]), len(canvas["nodes"]))
+                    self.assertEqual(self.client.get("/webapi/nodemap/drafts/draft_missing").status_code, 404)
+                with patch("webapp.backend.config.get_active_repo_name", return_value="other-repo"):
+                    self.assertEqual(self.client.get(f"/webapi/nodemap/drafts/{stored.draft_id}").status_code, 404)
+            finally:
+                nodemap_draft_store.clear()
+                nodemap_draft_store.close()
+
 if __name__ == "__main__":
     unittest.main()

@@ -750,6 +750,7 @@ class MaintainerService:
             }
 
             return {
+                "version": vname,
                 "person": p_dict,
                 "person_id": person_id,
                 "name": p_dict["name"],

@@ -665,6 +665,12 @@ export class NodeMapController {
     } else if (tab.canvasId && tab.canvasId === this._loadedServerCanvasId && tab.tourId && this.tourPlayer?.tourId !== tab.tourId) {
       this.tourPlayer?.start?.(tab.tourId);
     }
+    if (tab.draftId && tab.draftId !== this._loadedDraftId) {
+      seeded = true;
+      this.loadDraftCanvas(tab.draftId, { tourId: tab.tourId || "" });
+    } else if (tab.draftId && tab.draftId === this._loadedDraftId && tab.tourId && this.tourPlayer?.tourId !== tab.tourId) {
+      this.tourPlayer?.start?.(tab.tourId);
+    }
     if (tab.initialCanvas && typeof tab.initialCanvas === "object") {
       const imported = M.normalizeCanvas(tab.initialCanvas);
       if (imported) {
@@ -2347,6 +2353,8 @@ export class NodeMapController {
 
   /** Read-only server canvas -> local copy in this tab (`nodemap_nested.js: loadServerCanvas`). */
   loadServerCanvas(canvasId, opts = {}) { return Nested.loadServerCanvas(this, canvasId, opts); }
+  /** Ephemeral MCP draft -> local copy in this tab (`nodemap_nested.js: loadDraftCanvas`). */
+  loadDraftCanvas(draftId, opts = {}) { return Nested.loadDraftCanvas(this, draftId, opts); }
 
   svgOptions({ foreign = true } = {}) {
     return {

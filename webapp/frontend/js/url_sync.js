@@ -459,12 +459,14 @@ class UrlSynchronizer {
         });
       } else if (tabType === "nodemap") {
         const canvasId = (params.get("canvas") || "").trim();
+        const draftId = (params.get("draft") || "").trim();
         const tourId = (params.get("tour") || "").trim();
         open({
           type: "nodemap",
           title: "NodeMap Canvas",
           version: ver,
           ...(canvasId ? { canvasId } : { canvasId: "" }),
+          ...(draftId ? { draftId } : { draftId: "" }),
           ...(tourId ? { tourId } : { tourId: "" }),
         });
       } else if (tabType === "mail") {
@@ -684,6 +686,7 @@ class UrlSynchronizer {
       if (activeTab.pathTo) params.set("to", activeTab.pathTo);
     } else if (activeTab.type === "nodemap") {
       if (activeTab.canvasId) params.set("canvas", activeTab.canvasId);
+      if (activeTab.draftId) params.set("draft", activeTab.draftId);
       if (activeTab.tourId) params.set("tour", activeTab.tourId);
     }
     return params;

@@ -342,7 +342,7 @@ class NodeMapCanvasService:
         node: dict[str, Any],
         default_version: str,
         default_repo: str,
-        struct_cache: dict[tuple[str, str, str], dict[str, Any] | None],
+        struct_cache: dict[tuple[Any, ...], dict[str, Any] | None],
         raw: dict[str, Any] | None = None,
     ) -> None:
         """Fill what the card would otherwise fetch (paths, astId, subjects, sizes) into a normalized node.
@@ -366,15 +366,17 @@ class NodeMapCanvasService:
         if ntype == "struct" and data.get("name"):
             name = str(data["name"]).strip()
             hint = str(data.get("path") or data.get("hint") or "").strip()
-            cache_key = (ver, name, hint)
+            req_kind = str(data.get("kind") or "")
+            req_line = data.get("line") if isinstance(data.get("line"), int) else None
+            cache_key = (ver, name, hint, req_kind, req_line)
             if cache_key not in struct_cache:
                 try:
                     struct_cache[cache_key] = nodemap_service.get_struct(
                         ver,
                         name,
                         path=hint or None,
-                        kind=data.get("kind") or None,
-                        line=data.get("line"),
+                        kind=req_kind or None,
+                        line=req_line,
                     )
                 except Exception:  # noqa: BLE001
                     struct_cache[cache_key] = None
@@ -388,93 +390,155 @@ class NodeMapCanvasService:
                     data["line"] = st_res["line_s"]
                 flat = _flatten_struct_items(st_res.get("items") or [])
                 hydrated_meta["member_count"] = len(flat)
-                struct_cache[(ver, name, "")] = st_res
+                if not req_kind and req_line is None:
+                    struct_cache[(ver, name, "", "", None)] = st_res
 
         elif ntype == "source" and (data.get("path") or data.get("symbol")):
-            try:
-                src_res = nodemap_service.get_source(
-                    ver,
-                    path=data.get("path") or None,
-                    start=data.get("start"),
-                    end=data.get("end"),
-                    symbol=data.get("symbol") or None,
-                    kind=data.get("symbolKind") or None,
-                    context=int(data.get("context") or 0),
-                )
-            except Exception:  # noqa: BLE001
-                src_res = None
-            if isinstance(src_res, dict):
-                if src_res.get("path"):
-                    data["path"] = src_res["path"]
-                if data.get("symbol") and not data.get("start"):
-                    data["mode"] = "symbol"
-                if isinstance(src_res.get("start_line"), int) and data.get("mode") == "range" and not data.get("start"):
-                    data["start"] = src_res["start_line"]
-                if isinstance(src_res.get("end_line"), int) and data.get("mode") == "range" and not data.get("end"):
-                    data["end"] = src_res["end_line"]
-                lines = src_res.get("lines")
-                if isinstance(lines, list):
-                    hydrated_meta["line_count"] = len(lines)
+            has_explicit_range = (
+                bool(data.get("path"))
+                and not data.get("symbol")
+                and isinstance(data.get("start"), int)
+                and not isinstance(data.get("start"), bool)
+                and isinstance(data.get("end"), int)
+                and not isinstance(data.get("end"), bool)
+            )
+            if has_explicit_range:
+                if data.get("mode") in (None, "", "file"):
+                    data["mode"] = "range"
+            else:
+                try:
+                    src_res = nodemap_service.get_source(
+                        ver,
+                        path=data.get("path") or None,
+                        start=data.get("start"),
+                        end=data.get("end"),
+                        symbol=data.get("symbol") or None,
+                        kind=data.get("symbolKind") or None,
+                        context=int(data.get("context") or 0),
+                    )
+                except Exception:  # noqa: BLE001
+                    src_res = None
+                if isinstance(src_res, dict):
+                    if src_res.get("path"):
+                        data["path"] = src_res["path"]
+                    if data.get("symbol") and not data.get("start"):
+                        data["mode"] = "symbol"
+                    if isinstance(src_res.get("start_line"), int) and data.get("mode") == "range" and not data.get("start"):
+                        data["start"] = src_res["start_line"]
+                    if isinstance(src_res.get("end_line"), int) and data.get("mode") == "range" and not data.get("end"):
+                        data["end"] = src_res["end_line"]
+                    lines = src_res.get("lines")
+                    if isinstance(lines, list):
+                        hydrated_meta["line_count"] = len(lines)
 
         elif ntype == "symbol" and data.get("name"):
             raw_data = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else {}
             def_path = str(data.get("path") or raw_data.get("path") or "").strip().lstrip("/")
-            try:
-                sym_res = _symbol_service.get_symbol_detail(
-                    ver, str(data["name"]).strip(), from_file=def_path or None
-                )
-            except Exception:  # noqa: BLE001
-                sym_res = None
-            if isinstance(sym_res, dict):
-                defn = sym_res.get("definition") if isinstance(sym_res.get("definition"), dict) else sym_res
-                if def_path:
-                    # A caller-named definition file selects that definition among the ranked ones.
-                    for cand in sym_res.get("definitions") or ():
-                        if isinstance(cand, dict) and cand.get("file") == def_path:
-                            defn = cand
-                            break
-                tname = str(defn.get("type_name") or "").lower()
-                if data.get("kind") in (None, "", "symbol") and "func" in tname:
-                    data["kind"] = "func"
-                ast_id = defn.get("ast_id")
-                if not isinstance(data.get("astId"), int) and isinstance(ast_id, int) and ast_id > 0:
-                    data["astId"] = ast_id
-                if defn.get("file"):
-                    hydrated_meta["definition_file"] = defn["file"]
+            already_resolved = (
+                isinstance(data.get("astId"), int)
+                and not isinstance(data.get("astId"), bool)
+                and int(data["astId"]) > 0
+                and data.get("kind") not in (None, "", "symbol")
+            )
+            if not already_resolved:
+                try:
+                    sym_res = _symbol_service.get_symbol_detail(
+                        ver, str(data["name"]).strip(), from_file=def_path or None
+                    )
+                except Exception:  # noqa: BLE001
+                    sym_res = None
+                if isinstance(sym_res, dict):
+                    defn = sym_res.get("definition") if isinstance(sym_res.get("definition"), dict) else sym_res
+                    if def_path:
+                        # A caller-named definition file selects that definition among the ranked ones.
+                        for cand in sym_res.get("definitions") or ():
+                            if isinstance(cand, dict) and cand.get("file") == def_path:
+                                defn = cand
+                                break
+                    tname = str(defn.get("type_name") or "").lower()
+                    if data.get("kind") in (None, "", "symbol") and "func" in tname:
+                        data["kind"] = "func"
+                    ast_id = defn.get("ast_id")
+                    if not isinstance(data.get("astId"), int) and isinstance(ast_id, int) and ast_id > 0:
+                        data["astId"] = ast_id
 
-        elif ntype == "mail" and (data.get("mid") or data.get("tid")) and not data.get("subject"):
+        elif ntype == "mail" and (data.get("mid") or data.get("tid")):
             from webapp.backend.services.mailing_list_service import (
                 mailing_list_service,
             )
 
             mid = str(data.get("mid") or "").strip().strip("<>")
             tid = data.get("tid") if isinstance(data.get("tid"), int) and not isinstance(data.get("tid"), bool) else 0
-            m_res: dict[str, Any] | None = None
-            try:
-                if mid:
-                    m_res = mailing_list_service.get_message(mid)
-                if (not isinstance(m_res, dict) or not m_res.get("subject")) and (tid > 0 or mid):
-                    m_res = mailing_list_service.get_thread(tid, mid_hint=mid)
-            except Exception:  # noqa: BLE001
-                m_res = None
-            if isinstance(m_res, dict):
-                subject = m_res.get("subject")
-                msgs = m_res.get("messages")
-                if not subject and isinstance(msgs, list) and msgs and isinstance(msgs[0], dict):
-                    subject = msgs[0].get("subject")
-                if subject:
-                    data["subject"] = str(subject).strip()[:512]
-                res_tid = m_res.get("tid")
-                if tid <= 0 and isinstance(res_tid, int) and not isinstance(res_tid, bool) and res_tid > 0:
+            if not data.get("subject"):
+                m_res: dict[str, Any] | None = None
+                try:
+                    if mid:
+                        m_res = mailing_list_service.get_message(mid)
+                    if (not isinstance(m_res, dict) or not m_res.get("subject")) and (tid > 0 or mid):
+                        m_res = mailing_list_service.get_thread(tid, mid_hint=mid)
+                except Exception:  # noqa: BLE001
+                    m_res = None
+                if isinstance(m_res, dict):
+                    subject = m_res.get("subject")
+                    msgs = m_res.get("messages")
+                    if not subject and isinstance(msgs, list) and msgs and isinstance(msgs[0], dict):
+                        subject = msgs[0].get("subject")
+                    if subject:
+                        data["subject"] = str(subject).strip()[:512]
+                    res_tid = m_res.get("tid")
+                    if tid <= 0 and isinstance(res_tid, int) and not isinstance(res_tid, bool) and res_tid > 0:
+                        data["tid"] = res_tid
+            elif mid and tid <= 0:
+                try:
+                    res_tid = mailing_list_service.resolve_tid(mid)
+                except Exception:  # noqa: BLE001
+                    res_tid = 0
+                if isinstance(res_tid, int) and not isinstance(res_tid, bool) and res_tid > 0:
                     data["tid"] = res_tid
 
         elif ntype == "commit" and data.get("commitHash") and not data.get("subject"):
             try:
-                c_res = _git_service.get_commit_detail(str(data["commitHash"]))
+                subj = _git_service.get_commit_subject(str(data["commitHash"]))
             except Exception:  # noqa: BLE001
-                c_res = None
-            if isinstance(c_res, dict) and c_res.get("subject"):
-                data["subject"] = str(c_res["subject"]).strip()[:512]
+                subj = None
+            if subj:
+                data["subject"] = str(subj).strip()[:512]
+
+        elif ntype == "maintainer" and (data.get("secId") or data.get("path") or data.get("query")):
+            sec_id = data.get("secId") if isinstance(data.get("secId"), int) and not isinstance(data.get("secId"), bool) else None
+            if sec_id and sec_id > 0 and not data.get("title"):
+                try:
+                    sec_res = _maintainer_service.get_section_detail(ver, str(sec_id))
+                except Exception:  # noqa: BLE001
+                    sec_res = None
+                if isinstance(sec_res, dict) and sec_res.get("name"):
+                    data["title"] = str(sec_res["name"]).strip()[:512]
+            elif not sec_id and data.get("path"):
+                clean_p = str(data["path"]).strip().lstrip("/")
+                try:
+                    subs = _maintainer_service.resolve_subsystems_for_file(ver, clean_p)
+                except Exception:  # noqa: BLE001
+                    subs = []
+                if subs:
+                    first = subs[0]
+                    if isinstance(first.get("sec_id"), int) and first["sec_id"] > 0:
+                        data["secId"] = first["sec_id"]
+                    if first.get("name") and not data.get("title"):
+                        data["title"] = str(first["name"]).strip()[:512]
+            elif not sec_id and data.get("query"):
+                q_str = str(data["query"]).strip()
+                try:
+                    ov = _maintainer_service.get_overview(ver, q_str)
+                except Exception:  # noqa: BLE001
+                    ov = None
+                secs = ov.get("sections") if isinstance(ov, dict) else None
+                if isinstance(secs, list) and secs:
+                    q_low = q_str.lower()
+                    chosen = next((s for s in secs if str(s.get("name") or "").lower() == q_low), secs[0])
+                    if isinstance(chosen.get("sec_id"), int) and chosen["sec_id"] > 0:
+                        data["secId"] = chosen["sec_id"]
+                    if chosen.get("name") and not data.get("title"):
+                        data["title"] = str(chosen["name"]).strip()[:512]
 
         if not node.get("customTitle") and (not node.get("title") or node.get("title") == old_default):
             node["title"] = default_title(ntype, data)
@@ -485,7 +549,7 @@ class NodeMapCanvasService:
         node: dict[str, Any] | None,
         field_spec: str | None,
         default_version: str,
-        struct_cache: dict[tuple[str, str, str], dict[str, Any] | None],
+        struct_cache: dict[tuple[Any, ...], dict[str, Any] | None],
     ) -> str | None:
         if not field_spec or not isinstance(field_spec, str):
             return None
@@ -534,7 +598,7 @@ class NodeMapCanvasService:
         default_version: str = "v3.0",
         default_repo: str = "linux",
         default_hydrate: bool = True,
-        struct_cache: dict[tuple[str, str, str], dict[str, Any] | None] | None = None,
+        struct_cache: dict[tuple[Any, ...], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         """Apply an ordered batch of declarative operations to `canvas` in place."""
         scache = struct_cache if struct_cache is not None else {}
@@ -876,7 +940,7 @@ class NodeMapCanvasService:
         *,
         default_version: str = "v3.0",
         default_repo: str = "linux",
-        struct_cache: dict[tuple[str, str, str], dict[str, Any] | None] | None = None,
+        struct_cache: dict[tuple[Any, ...], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         """Execute a server-side expansion (`struct_types`, `callgraph`, `callpath`, `kconfig`, `commit`, `impact_map`)."""
         scache = struct_cache if struct_cache is not None else {}
@@ -1335,7 +1399,7 @@ class NodeMapCanvasService:
         commit_hash: str,
         files: list[Any],
         diff_text: str,
-        scache: dict[tuple[str, str, str], dict[str, Any] | None],
+        scache: dict[tuple[Any, ...], dict[str, Any] | None],
     ) -> dict[str, Any]:
         """Server-side port of `impact_map.js:generateImpactMap` + `buildImpactMap`."""
         effective_files = list(files or [])
@@ -1634,7 +1698,7 @@ class NodeMapCanvasService:
         ver = str(payload.get("version") or default_version or "v3.0").strip() or "v3.0"
         repo = str(payload.get("repo") or default_repo or get_active_repo_name()).strip() or "linux"
         hydrate = bool(payload.get("hydrate", True))
-        scache: dict[tuple[str, str, str], dict[str, Any] | None] = {}
+        scache: dict[tuple[Any, ...], dict[str, Any] | None] = {}
 
         raw_canvas = payload.get("canvas") if isinstance(payload.get("canvas"), dict) else {}
         base = normalize_canvas(
@@ -1682,10 +1746,13 @@ class NodeMapCanvasService:
 
         auto_layout = payload.get("auto_layout")
         raw_layout = payload.get("layout")
+        layout_opts: dict[str, Any] = dict(raw_layout) if isinstance(raw_layout, dict) else {}
         if isinstance(raw_layout, dict):
             auto_layout = raw_layout.get("mode") or auto_layout or "dag"
         elif isinstance(raw_layout, str) and raw_layout.strip():
             auto_layout = raw_layout.strip()
+        if "direction" not in layout_opts and isinstance(payload.get("direction"), str) and payload["direction"].strip():
+            layout_opts["direction"] = payload["direction"].strip()
         if hydrate:
             for path, cur in iter_inline(base):
                 if path:
@@ -1694,7 +1761,7 @@ class NodeMapCanvasService:
         if auto_layout:
             lmode = "force" if str(auto_layout).strip().lower() == "force" else "dag"
             for _path, cur in iter_inline(base):
-                apply_canvas_layout(cur, mode=lmode)
+                apply_canvas_layout(cur, mode=lmode, options=layout_opts)
                 if cur["nodes"]:
                     cur["viewport"] = fit_viewport(bounds_of(cur["nodes"]))
 
@@ -1948,9 +2015,10 @@ class NodeMapCanvasService:
         fmt: str = "json",
         direction: str = "LR",
         repo: str | None = None,
+        include_preview: bool = False,
     ) -> dict[str, Any]:
         """Export a stored canvas (`json`: the self-contained inline document; `mermaid` / `dot`: its root level)."""
-        rec = self.get_canvas(canvas_id, repo=repo)
+        rec = self.get_canvas(canvas_id, repo=repo, include_preview=include_preview)
         exported = export_canvas(rec["canvas"], fmt, direction=direction)
         return {
             "repo": rec["repo"],

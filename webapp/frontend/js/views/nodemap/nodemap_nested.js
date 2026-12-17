@@ -575,6 +575,33 @@ export async function unpackInPlace(ctrl) {
   return true;
 }
 
+async function _mountRemoteCanvas(ctrl, res, label, { tourId = "", clearTabKey = "" } = {}) {
+  const doc = await importDocument(storeOf(ctrl), res?.canvas, { repo: ctrl.repo || "" });
+  if (!doc) {
+    toast.error?.(`${label} is empty or invalid`);
+    return false;
+  }
+  if (Array.isArray(res?.warnings) && res.warnings.length) toast.warning?.(`${res.warnings.length} nested reference warning${res.warnings.length === 1 ? "" : "s"} in ${label}: unresolved nested nodes were left unset`);
+  if (ctrl.tab && res?.name) {
+    ctrl.tab.title = String(res.name);
+    state.updateTabState?.(ctrl.tab.id, { title: ctrl.tab.title });
+  }
+  resetNav(ctrl);
+  const ok = ctrl.loadCanvasDocument(doc, { record: false, fit: true });
+  if (ok) {
+    ctrl.renderBreadcrumbs?.();
+    if (clearTabKey && ctrl.tab?.[clearTabKey]) {
+      ctrl.tab[clearTabKey] = "";
+      state.updateTabState?.(ctrl.tab.id, { [clearTabKey]: "" });
+    }
+  }
+  const targetTour = String(tourId || ctrl.tab?.tourId || "").trim();
+  if (ok && targetTour && Array.isArray(ctrl.canvas?.tours) && ctrl.canvas.tours.some((t) => t.id === targetTour)) {
+    ctrl.tourPlayer?.start?.(targetTour);
+  }
+  return ok;
+}
+
 /**
  * Load a read-only server canvas (`GET`, inline document) into the tab as a LOCAL copy: every inline
  * nested canvas is unpacked into local storage; later edits never reach the server.
@@ -587,34 +614,31 @@ export async function loadServerCanvas(ctrl, canvasId, { tourId = "" } = {}) {
   try {
     const res = await clientOf(ctrl).getNodemapCanvas(cid);
     if (ctrl._loadedServerCanvasId !== cid) return false;
-    const doc = await importDocument(storeOf(ctrl), res?.canvas, { repo: ctrl.repo || "" });
-    if (!doc) {
-      toast.error?.(`Canvas "${cid}" is empty or invalid`);
-      return false;
-    }
-    if (Array.isArray(res?.warnings) && res.warnings.length) toast.warning?.(`${res.warnings.length} nested reference warning${res.warnings.length === 1 ? "" : "s"} in "${cid}": unresolved nested nodes were left unset`);
-    if (ctrl.tab && res?.name) {
-      ctrl.tab.title = String(res.name);
-      state.updateTabState?.(ctrl.tab.id, { title: ctrl.tab.title });
-    }
-    resetNav(ctrl);
-    const ok = ctrl.loadCanvasDocument(doc, { record: false, fit: true });
-    if (ok) {
-      ctrl.renderBreadcrumbs?.();
-      // the tab now owns a local copy: the deep link must not reload (and overwrite) it
-      if (ctrl.tab?.canvasId) {
-        ctrl.tab.canvasId = "";
-        state.updateTabState?.(ctrl.tab.id, { canvasId: "" });
-      }
-    }
-    const targetTour = String(tourId || ctrl.tab?.tourId || "").trim();
-    if (ok && targetTour && Array.isArray(ctrl.canvas?.tours) && ctrl.canvas.tours.some((t) => t.id === targetTour)) {
-      ctrl.tourPlayer?.start?.(targetTour);
-    }
-    return ok;
+    return await _mountRemoteCanvas(ctrl, res, `Canvas "${cid}"`, { tourId, clearTabKey: "canvasId" });
   } catch (err) {
     if (ctrl._loadedServerCanvasId === cid) ctrl._loadedServerCanvasId = "";
     toast.error?.(`Failed to load canvas "${cid}": ${err?.message || err}`);
+    return false;
+  } finally {
+    ctrl._storeLoading = false;
+  }
+}
+
+/**
+ * Load an ephemeral MCP NodeMap draft (`GET /webapi/nodemap/drafts/{draft_id}`) into the tab as a LOCAL copy.
+ */
+export async function loadDraftCanvas(ctrl, draftId, { tourId = "" } = {}) {
+  const did = String(draftId || "").trim();
+  if (!did) return false;
+  ctrl._loadedDraftId = did;
+  ctrl._storeLoading = true;
+  try {
+    const res = await clientOf(ctrl).getNodemapDraft(did);
+    if (ctrl._loadedDraftId !== did) return false;
+    return await _mountRemoteCanvas(ctrl, res, `Draft "${did}"`, { tourId, clearTabKey: "draftId" });
+  } catch (err) {
+    if (ctrl._loadedDraftId === did) ctrl._loadedDraftId = "";
+    toast.error?.(`Failed to load draft "${did}": ${err?.message || err}`);
     return false;
   } finally {
     ctrl._storeLoading = false;

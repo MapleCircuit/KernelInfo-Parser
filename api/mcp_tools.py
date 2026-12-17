@@ -16,7 +16,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from api.config import get_active_repo_name, require_feature, resolve_version
-from api.nodemap_drafts import NodemapDraft, nodemap_draft_store
+from api.nodemap_drafts import NodemapDraft, nodemap_draft_store, webapp_draft_url
 from api.routers import v1 as v1_module
 from api.routers.common import (
     DEFAULT_ARCH,
@@ -98,6 +98,7 @@ CONSOLIDATED_SUBSUMED_ROUTES: frozenset[str] = frozenset(
         "get_cve_record",
         "get_release_cve_report",
         "get_nodemap_canvas",
+        "list_nodemap_canvases",
         "export_nodemap_canvas",
         "get_nodemap_hierarchy",
         "preview_nodemap_canvas",
@@ -197,11 +198,15 @@ class ManageToolsetArgs(BaseModel):
     )
     describe_toolset: Literal["core", "nodemap", "all"] | None = Field(
         default=None,
-        description="Return full schemas for this toolset.",
+        description="Return schemas for unloaded tools in this toolset.",
     )
     tools: list[str] | None = Field(
         default=None,
         description="Return full schemas for specific tool name(s).",
+    )
+    include_loaded: bool = Field(
+        default=False,
+        description="Also include already-loaded tool schemas when using `describe_toolset`.",
     )
 
 
@@ -210,6 +215,7 @@ def _handle_manage_toolset(
     toolset: Literal["core", "nodemap", "all"] | None = None,
     describe_toolset: Literal["core", "nodemap", "all"] | None = None,
     tools: list[str] | None = None,
+    include_loaded: bool = False,
 ) -> dict[str, Any]:
     from api import mcp as mcp_mod
 
@@ -217,6 +223,7 @@ def _handle_manage_toolset(
         toolset=toolset,
         describe_toolset=describe_toolset,
         tools=tools,
+        include_loaded=include_loaded,
     )
 
 
@@ -421,7 +428,7 @@ def _handle_get_symbol_definition(
                 if "hover" in inc and out.get("name"):
                     hov = v1_module.get_symbol_hover(
                         name=out["name"],
-                        version=version,
+                        version=ver,
                         arch=arch,
                         from_file=from_file,
                         line=line,
@@ -437,7 +444,7 @@ def _handle_get_symbol_definition(
                     try:
                         ctx = v1_module.get_file_slice(
                             path=def_path,
-                            version=version,
+                            version=ver,
                             start_line=start_l,
                             end_line=end_l,
                             limit=span_limit,
@@ -1394,8 +1401,16 @@ def _handle_query_cves(
 class GetNodemapCanvasArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    canvas_id: str | None = Field(default=None, min_length=1, max_length=64, description="Server canvas ID (xor draft_id).")
+    canvas_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="Server canvas ID (xor draft_id; omit both to list server canvases).",
+    )
     draft_id: str | None = Field(default=None, min_length=1, max_length=64, description="Draft ID (xor canvas_id).")
+    q: str = Field(default="", max_length=256, description="List filter (when omitting canvas_id and draft_id).")
+    limit: int = Field(default=25, ge=1, le=500, description="List page size.")
+    offset: int = Field(default=0, ge=0, description="List offset.")
     format: Literal["json", "mermaid", "dot"] | None = Field(
         default=None,
         description="Export format; omit for metadata + JSON.",
@@ -1409,20 +1424,33 @@ def _handle_get_nodemap_canvas(
     *,
     canvas_id: str | None = None,
     draft_id: str | None = None,
+    q: str = "",
+    limit: int = 25,
+    offset: int = 0,
     format: str | None = None,
     direction: str = "LR",
     include_preview: bool = False,
 ) -> dict[str, Any]:
-    if (canvas_id is None) == (draft_id is None):
-        raise HTTPException(status_code=422, detail="Provide exactly one of `canvas_id` or `draft_id`.")
+    if canvas_id is not None and draft_id is not None:
+        raise HTTPException(status_code=422, detail="Provide at most one of `canvas_id` or `draft_id`.")
+    if canvas_id is None and draft_id is None:
+        if format is not None:
+            raise HTTPException(status_code=422, detail="`format` requires `canvas_id` or `draft_id`.")
+        return v1_module.list_nodemap_canvases(q=q, limit=limit, offset=offset)
     if draft_id is not None:
+        from webapp.backend.services.nodemap_nesting import annotate_nested
+
         draft = _load_draft_for_active_repo(draft_id)
+        canvas = draft.canvas
+        annotate_nested(canvas, include_preview=include_preview)
+        url = webapp_draft_url(draft.version, draft.draft_id)
         if format:
-            exported = export_canvas(draft.canvas, format, direction=direction)
+            exported = export_canvas(canvas, format, direction=direction)
             return {
                 "repo": draft.repo,
                 "draft_id": draft.draft_id,
                 "name": draft.name,
+                "webapp_url": url,
                 "format": exported["format"],
                 "content": exported["content"],
             }
@@ -1431,14 +1459,17 @@ def _handle_get_nodemap_canvas(
             "draft_id": draft.draft_id,
             "version": draft.version,
             "name": draft.name,
-            "node_count": len(draft.canvas.get("nodes") or []),
-            "edge_count": len(draft.canvas.get("edges") or []),
-            "canvas": draft.canvas,
+            "webapp_url": url,
+            "node_count": len(canvas.get("nodes") or []),
+            "edge_count": len(canvas.get("edges") or []),
+            "canvas": canvas,
             "warnings": [],
         }
     assert canvas_id is not None
     if format:
-        return v1_module.export_nodemap_canvas(canvas_id=canvas_id, format=format, direction=direction)
+        return v1_module.export_nodemap_canvas(
+            canvas_id=canvas_id, format=format, direction=direction, include_preview=include_preview
+        )
     return v1_module.get_nodemap_canvas(canvas_id=canvas_id, include_preview=include_preview)
 
 
@@ -1473,13 +1504,19 @@ def _handle_inspect_nodemap_hierarchy(
         out = {"repo": get_active_repo_name(), **res}
         out["source"] = {"kind": "draft", "draft_id": draft.draft_id, "name": draft.name}
         return out
-    return {
-        "repo": get_active_repo_name(),
-        **nodemap_canvas_service.inline_hierarchy(
-            {"canvas": canvas, "canvas_id": canvas_id, "depth": depth},
-            default_repo=get_active_repo_name(),
-        ),
-    }
+    active_repo = get_active_repo_name()
+    res = nodemap_canvas_service.inline_hierarchy(
+        {"canvas": canvas, "canvas_id": canvas_id, "depth": depth},
+        default_repo=active_repo,
+    )
+    out = {"repo": active_repo, **res}
+    if canvas_id is not None:
+        saved_h = nodemap_canvas_service.canvas_hierarchy(canvas_id, depth=depth, repo=active_repo)
+        if saved_h.get("parents") is not None:
+            out["parents"] = saved_h["parents"]
+        if saved_h.get("ancestors") is not None:
+            out["ancestors"] = saved_h["ancestors"]
+    return out
 
 
 _STRUCTURAL_NODEMAP_OPS = frozenset({"nest", "group"})
@@ -1591,7 +1628,6 @@ class PreviewNodemapCanvasArgs(BaseModel):
             "upsert_group, assign_group, add_note, upsert_tour, remove_tour, expand, nest, group."
         ),
     )
-    expansions: list[dict[str, Any]] = Field(default_factory=list)
     settings: dict[str, Any] | None = None
     tours: list[NodemapTourInput] = Field(default_factory=list)
     canvas: dict[str, Any] | None = Field(
@@ -1600,12 +1636,15 @@ class PreviewNodemapCanvasArgs(BaseModel):
     )
     hydrate: bool = True
     auto_layout: str | None = Field(default="dag")
-    export_format: Literal["json", "mermaid", "dot"] | None = None
+    export_format: Literal["mermaid", "dot", "json", "none"] = Field(
+        default="mermaid",
+        description="Inline export (`mermaid` default, `dot`, `json`, or `none`).",
+    )
     direction: Literal["LR", "RL", "TB", "TD", "BT"] = "LR"
     include_preview: bool = Field(default=False, description="Keep nested preview geometry.")
     include_canvas: bool | None = Field(
         default=None,
-        description="Return canvas JSON (default false with export_format).",
+        description="Return canvas JSON (default false when export_format != none).",
     )
     verbose: bool = Field(default=False, description="Keep default UI keys.")
 
@@ -1626,13 +1665,12 @@ def _handle_preview_nodemap_canvas(
     edges: list[NodemapEdgeInput] | None = None,
     groups: list[NodemapGroupInput] | None = None,
     ops: list[dict[str, Any]] | None = None,
-    expansions: list[dict[str, Any]] | None = None,
     settings: dict[str, Any] | None = None,
     tours: list[NodemapTourInput] | None = None,
     canvas: dict[str, Any] | None = None,
     hydrate: bool = True,
     auto_layout: str | None = "dag",
-    export_format: str | None = None,
+    export_format: str | None = "mermaid",
     direction: str = "LR",
     include_preview: bool = False,
     _fields_set: set[str] | None = None,
@@ -1663,7 +1701,6 @@ def _handle_preview_nodemap_canvas(
     raw_edges = [e.model_dump(by_alias=True, exclude_none=True) for e in (edges or ())]
     raw_groups = [g.model_dump(by_alias=True, exclude_none=True) for g in (groups or ())]
     raw_tours = [t.model_dump(by_alias=True, exclude_none=True) for t in (tours or ())]
-    raw_expansions = list(expansions or ())
 
     # Preserve existing node coordinates on incremental draft calls unless caller adds nodes or requests layout.
     eff_auto_layout: str | None = auto_layout
@@ -1673,8 +1710,46 @@ def _handle_preview_nodemap_canvas(
         has_adding_ops = any(
             isinstance(op, dict) and _op_name(op) in _ADDING_STANDARD_OPS for op in raw_ops
         )
-        if not (raw_nodes or raw_groups or raw_expansions or has_adding_ops):
+        if not (raw_nodes or raw_groups or has_adding_ops):
             eff_auto_layout = None
+
+    eff_export_fmt = str(export_format or "").strip().lower()
+    if eff_export_fmt in ("", "none"):
+        eff_export_fmt = ""
+
+    # No-op draft read/export fast-path: skip re-hydration and layout when no edits were passed.
+    if (
+        existing_draft is not None
+        and working_canvas is not None
+        and not (raw_nodes or raw_edges or raw_groups or raw_ops or raw_tours or settings is not None)
+        and eff_auto_layout is None
+        and "hydrate" not in fields_set
+        and "name" not in fields_set
+        and "version" not in fields_set
+    ):
+        done = nodemap_canvas_service._finish(working_canvas, include_preview=include_preview)
+        working_canvas = done["canvas"]
+        out_fast: dict[str, Any] = {
+            "repo": active_repo,
+            "version": ver,
+            "name": final_name,
+            "draft_id": existing_draft.draft_id,
+            "webapp_url": webapp_draft_url(ver, existing_draft.draft_id),
+            "node_count": len(working_canvas.get("nodes") or []),
+            "edge_count": len(working_canvas.get("edges") or []),
+            "group_count": _count_groups(working_canvas),
+            "tour_count": len(working_canvas.get("tours") or []),
+            "nested_count": int(done.get("nested_count") or 0),
+            "nested_depth": int(done.get("nested_depth") or 0),
+            "total_node_count": int(done.get("total_node_count") or len(working_canvas.get("nodes") or [])),
+            "canvas": working_canvas,
+            "warnings": [],
+        }
+        if eff_export_fmt:
+            exported = export_canvas(working_canvas, eff_export_fmt, direction=direction)
+            out_fast["export_format"] = exported["format"]
+            out_fast["export"] = exported["content"]
+        return out_fast
 
     # Split ops into ordered segments separated by structural `nest` / `group` ops.
     segments: list[tuple[str, Any]] = []
@@ -1706,6 +1781,7 @@ def _handle_preview_nodemap_canvas(
             "version": ver,
             "hydrate": hydrate,
             "auto_layout": step_auto_layout,
+            "direction": direction,
             "include_preview": include_preview,
         }
         if working_canvas is not None:
@@ -1717,8 +1793,6 @@ def _handle_preview_nodemap_canvas(
                 payload["edges"] = raw_edges
             if raw_groups:
                 payload["groups"] = raw_groups
-            if raw_expansions:
-                payload["expansions"] = raw_expansions
             if settings is not None:
                 payload["settings"] = settings
             if raw_tours:
@@ -1728,7 +1802,7 @@ def _handle_preview_nodemap_canvas(
         return nodemap_canvas_service.preview_canvas(payload, default_version=ver, default_repo=active_repo)
 
     # Always run an initial build step if there are top-level inputs, leading standard ops, or no structural ops at all.
-    has_top_inputs = bool(raw_nodes or raw_edges or raw_groups or raw_expansions or raw_tours or settings is not None)
+    has_top_inputs = bool(raw_nodes or raw_edges or raw_groups or raw_tours or settings is not None)
     idx = 0
     if not segments:
         preview_done = _run_preview_step([], first_step=True, step_auto_layout=eff_auto_layout)
@@ -1823,6 +1897,7 @@ def _handle_preview_nodemap_canvas(
         "version": ver,
         "name": final_name,
         "draft_id": stored.draft_id,
+        "webapp_url": webapp_draft_url(ver, stored.draft_id),
         "node_count": len(working_canvas.get("nodes") or []),
         "edge_count": len(working_canvas.get("edges") or []),
         "group_count": _count_groups(working_canvas),
@@ -1835,8 +1910,8 @@ def _handle_preview_nodemap_canvas(
     }
     if nest_results:
         out["nest_ops"] = nest_results
-    if export_format:
-        exported = export_canvas(working_canvas, export_format, direction=direction)
+    if eff_export_fmt:
+        exported = export_canvas(working_canvas, eff_export_fmt, direction=direction)
         out["export_format"] = exported["format"]
         out["export"] = exported["content"]
     return out
@@ -2038,8 +2113,8 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ),
     ConsolidatedToolSpec(
         name="get_nodemap_canvas",
-        title="Get canvas",
-        description="Read or export (json/mermaid/dot) a server NodeMap canvas or draft.",
+        title="Get/list canvases",
+        description="List server canvases (omit IDs), or read/export (json/mermaid/dot) a canvas or draft.",
         rest_path="/api/v1/nodemap/canvases/{canvas_id}",
         model=GetNodemapCanvasArgs,
         handler=_handle_get_nodemap_canvas,

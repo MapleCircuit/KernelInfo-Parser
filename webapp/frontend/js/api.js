@@ -1326,6 +1326,11 @@ class ApiClient {
     return this.request(`/webapi/nodemap/canvases/${encodeURIComponent(String(canvasId || "").trim())}`, { networkFirst: true });
   }
 
+  /** `GET /webapi/nodemap/drafts/{draft_id}`: fetch an ephemeral MCP NodeMap draft (read-only) so deep-links load it locally (§4.14). */
+  async getNodemapDraft(draftId) {
+    return this.request(`/webapi/nodemap/drafts/${encodeURIComponent(String(draftId || "").trim())}`, { networkFirst: true });
+  }
+
   async getCallgraph(version, functionName) {
     const ver = this._sanitizeVer(version);
     return this.request(`/webapi/tools/${encodeURIComponent(ver)}/callgraph/${encodeURIComponent(functionName)}`, { timeoutMs: CALLGRAPH_TIMEOUT_MS }, "tools", `callgraph_${this._vk(ver)}_${functionName}`);

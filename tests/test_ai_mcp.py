@@ -629,8 +629,9 @@ class TestMcpTools(_McpFixture):
         self.assertNotIn("export_content", prev)
         self.assertNotIn("canvas", prev)
 
-        # Opt-in include_canvas=True returns canvas with empty UI defaults stripped unless verbose=True
-        prev_c = self.assertToolOk(
+        # Opt-in include_canvas=True returns canvas with empty UI defaults stripped unless verbose=True;
+        # omitting export_format defaults to Mermaid preview + draft_id + webapp_url in one call.
+        prev_default = self.assertToolOk(
             self.call(
                 "preview_nodemap_canvas",
                 {
@@ -641,11 +642,31 @@ class TestMcpTools(_McpFixture):
                 toolset="nodemap",
             )
         )
+        self.assertEqual(prev_default["export_format"], "mermaid")
+        self.assertTrue(prev_default["export"].startswith(("flowchart", "graph")))
+        self.assertTrue(prev_default["draft_id"].startswith("draft_"))
+        self.assertIn(prev_default["draft_id"], prev_default["webapp_url"])
+        self.assertNotIn("canvas", prev_default)
+
+        prev_c = self.assertToolOk(
+            self.call(
+                "preview_nodemap_canvas",
+                {
+                    "name": "MCP Preview",
+                    "version": "v3.0",
+                    "nodes": [{"id": "n1", "type": "struct", "data": {"name": "foo", "hint": "include/linux/foo.h"}}],
+                    "include_canvas": True,
+                },
+                toolset="nodemap",
+            )
+        )
+        self.assertEqual(prev_c["export_format"], "mermaid")
         n0 = prev_c["canvas"]["nodes"][0]
         for ui_key in ("color", "bgColor", "customTitle", "locks", "layerId"):
             self.assertNotIn(ui_key, n0)
         for data_ui_key in ("collapsed", "hiddenItems", "fieldLocks", "typeOverrides", "collapsedGuards"):
             self.assertNotIn(data_ui_key, n0["data"])
+        self.assertNotIn("settings", prev_c["canvas"])
 
         prev_v = self.assertToolOk(
             self.call(
@@ -696,11 +717,11 @@ class TestMcpTools(_McpFixture):
             r = rpc_with("mcp-write-token", "tools/call", {"name": name, "arguments": {}})
             self.assertEqual(r["error"]["code"], mcp.INVALID_PARAMS)
         for name in ("preview_nodemap_canvas", "inspect_nodemap_hierarchy",
-                     "get_nodemap_canvas", "list_nodemap_canvases", "get_nodemap_struct"):
+                     "get_nodemap_canvas", "get_nodemap_struct"):
             self.assertIn(name, read_tools)
-        for removed_nm in ("nest_nodemap_canvas", "group_nodemap_canvas", "get_nodemap_hierarchy", "export_nodemap_canvas", "get_nodemap_source"):
+        for removed_nm in ("list_nodemap_canvases", "nest_nodemap_canvas", "group_nodemap_canvas",
+                           "get_nodemap_hierarchy", "export_nodemap_canvas", "get_nodemap_source"):
             self.assertNotIn(removed_nm, read_tools)
-        self.assertNotIn("insertable_into", read_tools["list_nodemap_canvases"]["inputSchema"]["properties"])
 
         for token in ("mcp-read-token", "mcp-write-token"):
             caps = rpc_with(token, "tools/call", {"name": "get_capabilities", "arguments": {}})["result"]["structuredContent"]
@@ -740,6 +761,7 @@ class TestMcpTools(_McpFixture):
             "canvas": doc([note("a")]),
             "ops": [{"op": "nest", "name": "Kid", "node": {"id": "sub"}}],
             "hydrate": False,
+            "include_canvas": True,
         }))
         self.assertEqual(nested["nest_ops"][0]["node_id"], "sub")
         sub = {n["id"]: n for n in nested["canvas"]["nodes"]}["sub"]["data"]
@@ -750,6 +772,7 @@ class TestMcpTools(_McpFixture):
             "canvas": nested["canvas"],
             "ops": [{"op": "nest", "path": ["sub"], "child": doc([note("leaf")]), "node": {"id": "sub2"}}],
             "hydrate": False,
+            "include_canvas": True,
         }))
         self.assertEqual(second["nested_depth"], 2)
         with_prev = self.assertToolOk(call("preview_nodemap_canvas", {
@@ -757,6 +780,7 @@ class TestMcpTools(_McpFixture):
             "ops": [{"op": "nest", "node": {"id": "s"}}],
             "hydrate": False,
             "include_preview": True,
+            "include_canvas": True,
         }))
         self.assertIn("preview", {n["id"]: n for n in with_prev["canvas"]["nodes"]}["s"]["data"])
 
@@ -765,6 +789,7 @@ class TestMcpTools(_McpFixture):
             "canvas": doc([note("a"), note("b"), note("c")], [{"id": "ab", "from": "a", "to": "b"}, {"id": "bc", "from": "b", "to": "c"}]),
             "ops": [{"op": "group", "node_ids": ["a", "b"], "node": {"id": "grp"}}],
             "hydrate": False,
+            "include_canvas": True,
         }))
         self.assertEqual(sorted(grouped["nest_ops"][0]["moved_node_ids"]), ["a", "b"])
         self.assertEqual(grouped["nest_ops"][0]["rewired_edge_ids"], ["bc"])
@@ -782,12 +807,12 @@ class TestMcpTools(_McpFixture):
 
         # preview: nested summaries kept, preview geometry only with include_preview (also in compact output)
         chain = doc([{"id": "n1", "type": "nodemap", "x": 0, "y": 0, "w": 300, "h": 200, "data": {"canvas": doc([note("x")])}}])
-        prev = self.assertToolOk(call("preview_nodemap_canvas", {"canvas": chain, "hydrate": False}))
+        prev = self.assertToolOk(call("preview_nodemap_canvas", {"canvas": chain, "hydrate": False, "include_canvas": True}))
         pdata = prev["canvas"]["nodes"][0]["data"]
         self.assertEqual(pdata["canvas"]["nodes"][0]["id"], "x")
         self.assertEqual(pdata["summary"]["nodes"], 1)
         self.assertNotIn("preview", pdata)
-        prev2 = self.assertToolOk(call("preview_nodemap_canvas", {"canvas": chain, "hydrate": False, "include_preview": True}))
+        prev2 = self.assertToolOk(call("preview_nodemap_canvas", {"canvas": chain, "hydrate": False, "include_preview": True, "include_canvas": True}))
         self.assertIn("preview", prev2["canvas"]["nodes"][0]["data"])
 
         # inline hierarchy
@@ -806,7 +831,7 @@ class TestMcpTools(_McpFixture):
         ]
         (canvas_dir / "linux" / "p.json").write_text(json.dumps({"id": "p", "name": "P", "canvas": doc(p_nodes)}), encoding="utf-8")
         snapshot = {f.name: f.read_text() for f in (canvas_dir / "linux").iterdir()}
-        listed = self.assertToolOk(call("list_nodemap_canvases", {}))
+        listed = self.assertToolOk(call("get_nodemap_canvas", {}))
         self.assertEqual(sorted(i["id"] for i in listed["items"]), ["p", "q"])
         got = self.assertToolOk(call("get_nodemap_canvas", {"canvas_id": "p"}))
         gdata = {n["id"]: n for n in got["canvas"]["nodes"]}
@@ -824,6 +849,8 @@ class TestMcpTools(_McpFixture):
         self.assertIn("content", exported)
         exported_mmd = self.assertToolOk(call("get_nodemap_canvas", {"canvas_id": "p", "format": "mermaid", "direction": "TB"}))
         self.assertEqual(exported_mmd["format"], "mermaid")
+        exported_p = self.assertToolOk(call("get_nodemap_canvas", {"canvas_id": "p", "format": "json", "include_preview": True}))
+        self.assertIn("preview", {n["id"]: n for n in json.loads(exported_p["content"])["nodes"]}["rq"]["data"])
         self.assertEqual({f.name: f.read_text() for f in (canvas_dir / "linux").iterdir()}, snapshot)
 
     def test_p1_p2_mcp_tools_readonly_posts_and_p3_exclusion(self) -> None:
@@ -1197,6 +1224,7 @@ class TestMcpTools(_McpFixture):
                     {"id": "m1", "type": "mail", "data": {"mid": "<x@y>"}},
                     {"id": "m2", "type": "mail", "data": {"tid": 7}},
                 ],
+                "include_canvas": True,
                 "verbose": True,
             }, toolset="nodemap"))
             self.assertIn("fs/ext3/super.c", [c.kwargs.get("from_file") for c in sym.call_args_list])
@@ -1235,8 +1263,11 @@ class TestMcpTools(_McpFixture):
             {"id": "e3", "from": "m1", "to": "c1", "arrow": "both", "curve": "straight", "fromSide": "left"},
         ]
         args = {"nodes": nodes, "edges": edges, "hydrate": False}
-        full = self.assertToolOk(self.call("preview_nodemap_canvas", {**args, "verbose": True}, toolset="nodemap"))["canvas"]
-        compact = self.assertToolOk(self.call("preview_nodemap_canvas", args, toolset="nodemap"))["canvas"]
+        full = self.assertToolOk(self.call("preview_nodemap_canvas", {**args, "include_canvas": True, "verbose": True}, toolset="nodemap"))["canvas"]
+        compact = self.assertToolOk(self.call("preview_nodemap_canvas", {**args, "include_canvas": True}, toolset="nodemap"))["canvas"]
+        self.assertNotIn("settings", compact)
+        no_layout = self.assertToolOk(self.call("preview_nodemap_canvas", {**args, "auto_layout": "none", "include_canvas": True}, toolset="nodemap"))["canvas"]
+        self.assertNotIn("viewport", no_layout)
         full_b = len(json.dumps(full, separators=(",", ":")))
         compact_b = len(json.dumps(compact, separators=(",", ":")))
         self.assertLess(compact_b, full_b * 0.45)
@@ -1273,6 +1304,49 @@ class TestMcpTools(_McpFixture):
                               capture_output=True, text=True, timeout=60, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
         self.assertIn(f"ok {len(nodes)}", proc.stdout)
+
+    def test_nodemap_hydration_maintainer_commit_source_mail_fast_paths(self) -> None:
+        from webapp.backend.services import nodemap_canvas_service as ncs
+
+        with (
+            patch.object(ncs._maintainer_service, "resolve_subsystems_for_file", return_value=[{"sec_id": 77, "name": "VFS"}]) as m_sub,
+            patch.object(ncs._maintainer_service, "get_overview", return_value={"sections": [{"sec_id": 88, "name": "EXT2 FILESYSTEM"}]}),
+            patch.object(ncs._git_service, "get_commit_subject", return_value="vfs: close fd safely") as m_subj,
+            patch.object(ncs._git_service, "get_commit_detail", side_effect=AssertionError("should not call get_commit_detail")),
+            patch.object(ncs.nodemap_service, "get_source", side_effect=AssertionError("should not read range source")),
+            patch("webapp.backend.services.mailing_list_service.mailing_list_service.resolve_tid", return_value=99) as m_tid,
+            patch.object(ncs._symbol_service, "get_symbol_detail", side_effect=AssertionError("should skip already-resolved symbol")),
+        ):
+            res = self.assertToolOk(
+                self.call(
+                    "preview_nodemap_canvas",
+                    {
+                        "nodes": [
+                            {"id": "mt1", "type": "maintainer", "data": {"path": "fs/open.c"}},
+                            {"id": "mt2", "type": "maintainer", "data": {"query": "EXT2"}},
+                            {"id": "c1", "type": "commit", "data": {"commitHash": "abcdef123456"}},
+                            {"id": "src1", "type": "source", "data": {"path": "fs/open.c", "mode": "range", "start": 10, "end": 30}},
+                            {"id": "m1", "type": "mail", "data": {"mid": "<msg@lore>", "subject": "Already known"}},
+                            {"id": "y1", "type": "symbol", "data": {"name": "filp_close", "kind": "func", "astId": 123}},
+                        ],
+                        "include_canvas": True,
+                        "verbose": True,
+                    },
+                    toolset="nodemap",
+                )
+            )
+            m_sub.assert_called_once()
+            m_subj.assert_called_once_with("abcdef123456")
+            m_tid.assert_called_once_with("msg@lore")
+
+        by_id = {n["id"]: n for n in res["canvas"]["nodes"]}
+        self.assertEqual(by_id["mt1"]["data"]["secId"], 77)
+        self.assertEqual(by_id["mt1"]["data"]["title"], "VFS")
+        self.assertEqual(by_id["mt1"]["title"], "VFS")
+        self.assertEqual(by_id["mt2"]["data"]["secId"], 88)
+        self.assertEqual(by_id["mt2"]["title"], "EXT2 FILESYSTEM")
+        self.assertEqual(by_id["c1"]["data"]["subject"], "vfs: close fd safely")
+        self.assertEqual(by_id["m1"]["data"]["tid"], 99)
 
     def test_mcp_http_with_oauth_access_token_and_scope_visibility(self) -> None:
         from api.oauth import oauth_manager
@@ -1487,9 +1561,9 @@ class TestMcpTools(_McpFixture):
 
         # Default /api/mcp resolves to `core`
         self.assertEqual(default_names, core_names)
-        self.assertEqual(len(all_names), 43)
+        self.assertEqual(len(all_names), 42)
         self.assertEqual(len(core_names), 38)
-        self.assertEqual(len(nm_names), 7)
+        self.assertEqual(len(nm_names), 6)
 
         # Shared toolset management + invoke bridge are available in both core and nodemap; all other tools are disjoint
         self.assertEqual(core_names & nm_names, {"manage_toolset", "invoke_tool"})
@@ -1500,7 +1574,6 @@ class TestMcpTools(_McpFixture):
                 "manage_toolset",
                 "invoke_tool",
                 "get_nodemap_struct",
-                "list_nodemap_canvases",
                 "get_nodemap_canvas",
                 "preview_nodemap_canvas",
                 "inspect_nodemap_hierarchy",
@@ -1816,7 +1889,7 @@ class TestMcpTools(_McpFixture):
         nodemap_draft_store.clear()
         self.addCleanup(nodemap_draft_store.clear)
 
-        # 1. Create draft with include_canvas=False -> returns draft_id + compact counts, no canvas JSON
+        # 1. Create draft with include_canvas=False -> returns draft_id + webapp_url + mermaid export + counts, no canvas JSON
         step1 = self.assertToolOk(
             self.call(
                 "preview_nodemap_canvas",
@@ -1835,6 +1908,8 @@ class TestMcpTools(_McpFixture):
         )
         draft_id = step1["draft_id"]
         self.assertTrue(draft_id.startswith("draft_"))
+        self.assertEqual(step1["export_format"], "mermaid")
+        self.assertIn(draft_id, step1["webapp_url"])
         self.assertNotIn("canvas", step1)
         self.assertEqual((step1["node_count"], step1["edge_count"], step1["group_count"]), (3, 0, 0))
 
@@ -2049,7 +2124,7 @@ class TestMcpTools(_McpFixture):
             "search_mail": 25,
             "lookup_maintainers": 25,
             "query_cves": 25,
-            "list_nodemap_canvases": 25,
+            "get_nodemap_canvas": 25,
         }
         for tname, expected_lim in expected_defaults.items():
             self.assertEqual(linux_tools[tname]["limit"]["default"], expected_lim, tname)
@@ -3630,12 +3705,23 @@ class TestMcpStatefulSessionsAndFallback(_McpFixture):
         err_sw = self.assertToolError(self.call("manage_toolset", {"toolset": "nodemap"}), 400)
         self.assertEqual(err_sw["detail"]["code"], "stateless_session")
 
-        # 3. On-demand schema discovery for `nodemap` toolset and specific tools works from `core`
+        # 3. On-demand schema discovery for `nodemap` toolset from `core` excludes already-loaded core tools unless include_loaded=True
         desc = self.assertToolOk(self.call("manage_toolset", {"describe_toolset": "nodemap"}))
         schema_by_name = {s["name"]: s for s in desc["schemas"]}
-        self.assertIn("preview_nodemap_canvas", schema_by_name)
-        self.assertIn("get_nodemap_struct", schema_by_name)
+        self.assertEqual(
+            set(schema_by_name),
+            {"get_nodemap_struct", "get_nodemap_canvas", "preview_nodemap_canvas", "inspect_nodemap_hierarchy"},
+        )
+        self.assertNotIn("manage_toolset", schema_by_name)
+        self.assertNotIn("invoke_tool", schema_by_name)
+        self.assertNotIn("tools", desc)
         self.assertIn("inputSchema", schema_by_name["preview_nodemap_canvas"])
+
+        desc_with_loaded = self.assertToolOk(
+            self.call("manage_toolset", {"describe_toolset": "nodemap", "include_loaded": True})
+        )
+        self.assertIn("manage_toolset", {s["name"] for s in desc_with_loaded["schemas"]})
+        self.assertIn("invoke_tool", {s["name"] for s in desc_with_loaded["schemas"]})
 
         desc_one = self.assertToolOk(self.call("manage_toolset", {"tools": "get_nodemap_struct"}))
         self.assertEqual([s["name"] for s in desc_one["schemas"]], ["get_nodemap_struct"])

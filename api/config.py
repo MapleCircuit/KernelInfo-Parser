@@ -580,7 +580,7 @@ def resolve_default_version() -> str:
         from parser.git_ast.release_order import parse_tag, release_key
         from webapp.backend.routers.versions import get_versions
 
-        versions = get_versions(include_rc=False).get("versions") or []
+        versions = get_versions(include_rc=True).get("versions") or []
         indexed_mainline: list[str] = []
         git_mainline: list[str] = []
         git_other_tags: list[str] = []
@@ -591,8 +591,9 @@ def resolve_default_version() -> str:
             if not vname:
                 continue
             parsed = parse_tag(vname)
-            is_final_mainline = parsed is not None and parsed.get("kind") == "mainline" and parsed.get("final")
-            if entry.get("indexed") and is_final_mainline:
+            is_mainline = parsed is not None and parsed.get("kind") == "mainline"
+            is_final_mainline = is_mainline and parsed.get("final")
+            if entry.get("indexed") and is_mainline:
                 indexed_mainline.append(vname)
             elif not is_linux:
                 if is_final_mainline:
@@ -717,6 +718,14 @@ def default_man_repo_name() -> str | None:
     return None
 
 
+def get_nodemap_draft_store_dir() -> Path:
+    """Resolve persistent directory for cross-process NodeMap drafts outside `cache_root()`'s code-fingerprint wipe zone."""
+    from cache_engine import cache_root
+
+    root = cache_root()
+    return (root.parent / f"{root.name}-nodemap-drafts").resolve()
+
+
 def resolve_version(version: str | None = None) -> str:
     """Resolve and validate a caller-supplied version or fall back to the resolved default."""
     candidate = (version or "").strip() or resolve_default_version()
@@ -762,6 +771,7 @@ __all__ = [
     "get_logging_config",
     "get_mcp_session_store_dir",
     "get_nodemap_canvas_dir",
+    "get_nodemap_draft_store_dir",
     "get_oauth_data_dir",
     "get_repo_dir",
     "get_request_deadline",

@@ -45,6 +45,28 @@ def get_canvas_hierarchy(
     return nodemap_canvas_service.canvas_hierarchy(canvas_id, depth=depth)
 
 
+@router.get("/drafts/{draft_id}")
+def get_draft(draft_id: str) -> dict[str, Any]:
+    """Fetch an ephemeral MCP NodeMap draft (read-only) so deep-links load it as a local copy."""
+    from api.nodemap_drafts import nodemap_draft_store
+    from webapp.backend.config import get_active_repo_name
+    from webapp.backend.services.nodemap_canvas_service import validate_safe_segment
+
+    safe_id = validate_safe_segment(draft_id, "draft_id")
+    draft = nodemap_draft_store.get(safe_id, repo=get_active_repo_name())
+    if draft is None:
+        raise HTTPException(status_code=404, detail=f"NodeMap draft '{safe_id}' not found or expired.")
+    return {
+        "repo": draft.repo,
+        "id": draft.draft_id,
+        "draft_id": draft.draft_id,
+        "version": draft.version,
+        "name": draft.name,
+        "canvas": draft.canvas,
+        "warnings": [],
+    }
+
+
 @router.get("/{version_name}/struct/{name}")
 def get_struct(
     version_name: str,

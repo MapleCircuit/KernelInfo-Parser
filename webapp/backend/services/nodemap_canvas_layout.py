@@ -68,7 +68,7 @@ def estimate_node_dimensions(node: dict[str, Any], hydrated_meta: dict[str, Any]
         if line_count is None and isinstance(data.get("start"), int) and isinstance(data.get("end"), int):
             line_count = max(1, data["end"] - data["start"] + 1)
         if isinstance(line_count, int) and line_count > 0:
-            h = int(_clamp(64 + min(line_count, 45) * 18, lim["minH"], min(960, lim["maxH"])))
+            h = int(_clamp(56 + min(line_count, 32) * 14, lim["minH"], min(800, lim["maxH"])))
     elif ntype == "note" and h == default_h:
         text = str(data.get("text") or "")
         if text:
@@ -78,6 +78,10 @@ def estimate_node_dimensions(node: dict[str, Any], hydrated_meta: dict[str, Any]
         count = len(data["constituents"])
         if count > 0:
             h = int(_clamp(84 + min(count, 25) * 22, lim["minH"], min(720, lim["maxH"])))
+    elif ntype in ("commit", "mail") and h == default_h:
+        h = int(_clamp(220, lim["minH"], lim["maxH"]))
+    elif ntype == "maintainer" and h == default_h:
+        h = int(_clamp(200, lim["minH"], lim["maxH"]))
 
     node["w"] = w
     node["h"] = h
@@ -208,24 +212,75 @@ def layout_dag(
             for lvl in range(max_layer - 1, -1, -1):
                 sort_layer(lvl, lvl + 1, False)
 
-    # 4. Left-to-right column placement starting at (80, 80)
-    gap_x = float(opts["gapX"]) if isinstance(opts.get("gapX"), (int, float)) and not isinstance(opts.get("gapX"), bool) else 100.0
-    gap_y = float(opts["gapY"]) if isinstance(opts.get("gapY"), (int, float)) and not isinstance(opts.get("gapY"), bool) else 40.0
+    # 4. Directional placement starting at (80, 80) with balanced layer wrapping
+    gap_x = float(opts["gapX"]) if isinstance(opts.get("gapX"), (int, float)) and not isinstance(opts.get("gapX"), bool) else 80.0
+    gap_y = float(opts["gapY"]) if isinstance(opts.get("gapY"), (int, float)) and not isinstance(opts.get("gapY"), bool) else 36.0
+    direction = str(opts.get("direction") or "LR").strip().upper()
+    if direction not in ("LR", "RL", "TB", "TD", "BT"):
+        direction = "LR"
+    vertical_flow = direction in ("TB", "TD", "BT")
+
+    non_empty = [col for col in layers if col]
+    if direction in ("RL", "BT"):
+        non_empty = list(reversed(non_empty))
+
+    # Wrap oversized single layers (disconnected nodes or wide fan-out) into balanced slices
+    slices: list[list[int]] = []
+    if len(non_empty) == 1 and len(non_empty[0]) >= 4:
+        col = non_empty[0]
+        per_slice = max(2, math.ceil(math.sqrt(len(col))))
+        for i in range(0, len(col), per_slice):
+            slices.append(col[i : i + per_slice])
+    else:
+        for col in non_empty:
+            if len(col) <= 2:
+                slices.append(col)
+                continue
+            if vertical_flow:
+                # Cap horizontal row span (~1050px) so TB layers wrap cleanly instead of sprawling wide
+                cur_row: list[int] = []
+                cur_w = 0.0
+                for idx in col:
+                    nw = _node_width(active[idx])
+                    if cur_row and (len(cur_row) >= 3 or cur_w + gap_x + nw > 1050.0):
+                        slices.append(cur_row)
+                        cur_row = [idx]
+                        cur_w = nw
+                    else:
+                        cur_w = nw if not cur_row else (cur_w + gap_x + nw)
+                        cur_row.append(idx)
+                if cur_row:
+                    slices.append(cur_row)
+            else:
+                # Cap vertical column stack to 3 nodes per sub-column
+                for i in range(0, len(col), 3):
+                    slices.append(col[i : i + 3])
+
     pos_map: list[dict[str, Any]] = [{} for _ in range(n)]
-    x = 80.0
-    for col in layers:
-        if not col:
-            continue
+    if vertical_flow:
         y = 80.0
-        max_w = 0.0
-        for idx in col:
-            w = _node_width(active[idx])
-            h = _node_height(active[idx])
-            pos_map[idx] = {"id": active[idx]["id"], "x": _js_round(x), "y": _js_round(y)}
-            y += h + gap_y
-            if w > max_w:
-                max_w = w
-        x += max_w + gap_x
+        for row in slices:
+            x = 80.0
+            max_h = 0.0
+            for idx in row:
+                w = _node_width(active[idx])
+                h = _node_height(active[idx])
+                pos_map[idx] = {"id": active[idx]["id"], "x": _js_round(x), "y": _js_round(y)}
+                x += w + gap_x
+                max_h = max(max_h, h)
+            y += max_h + gap_y
+    else:
+        x = 80.0
+        for col in slices:
+            y = 80.0
+            max_w = 0.0
+            for idx in col:
+                w = _node_width(active[idx])
+                h = _node_height(active[idx])
+                pos_map[idx] = {"id": active[idx]["id"], "x": _js_round(x), "y": _js_round(y)}
+                y += h + gap_y
+                max_w = max(max_w, w)
+            x += max_w + gap_x
     return pos_map
 
 
@@ -470,6 +525,23 @@ def apply_canvas_layout(
     nodes: list[dict[str, Any]] = canvas.get("nodes") or []
     edges: list[dict[str, Any]] = canvas.get("edges") or []
     by_id = {n["id"]: n for n in nodes if isinstance(n, dict) and "id" in n}
+    base_opts = dict(options or {})
+    top_dir = str(base_opts.get("direction") or "LR").strip().upper()
+    if top_dir not in ("LR", "RL", "TB", "TD", "BT"):
+        top_dir = "LR"
+    intra_dir = str(base_opts.get("intraGroupDirection") or ("LR" if top_dir in ("TB", "TD", "BT") else "TB")).strip().upper()
+    intra_opts = {
+        **base_opts,
+        "direction": intra_dir,
+        "gapX": base_opts.get("intraGapX", base_opts.get("gapX", 48.0)),
+        "gapY": base_opts.get("intraGapY", base_opts.get("gapY", 28.0)),
+    }
+    top_opts = {
+        **base_opts,
+        "direction": top_dir,
+        "gapX": base_opts.get("gapX", 80.0),
+        "gapY": base_opts.get("gapY", 36.0),
+    }
 
     if group_id:
         group = by_id.get(group_id)
@@ -480,7 +552,7 @@ def apply_canvas_layout(
             return canvas
         member_ids = {n["id"] for n in members}
         sub_edges = [e for e in edges if e.get("from") in member_ids and e.get("to") in member_ids]
-        raw_pos = layout_graph_job(members, sub_edges, mode=mode, options=options)["positions"]
+        raw_pos = layout_graph_job(members, sub_edges, mode=mode, options=intra_opts)["positions"]
         origin = {"x": int(group["x"]) + GROUP_LAYOUT_PAD["x"], "y": int(group["y"]) + GROUP_LAYOUT_PAD["top"]}
         anchored = anchor_positions(raw_pos, members, origin)
         for p in anchored:
@@ -500,7 +572,7 @@ def apply_canvas_layout(
         origin = {"x": orig_bounds["x"], "y": orig_bounds["y"]} if orig_bounds else {"x": 80, "y": 80}
         sub_ids = {n["id"] for n in subset}
         sub_edges = [e for e in edges if e.get("from") in sub_ids and e.get("to") in sub_ids]
-        raw_pos = layout_graph_job(subset, sub_edges, mode=mode, options=options)["positions"]
+        raw_pos = layout_graph_job(subset, sub_edges, mode=mode, options=top_opts)["positions"]
         anchored = anchor_positions(raw_pos, subset, origin)
         for p in anchored:
             target = by_id.get(p["id"])
@@ -520,7 +592,7 @@ def apply_canvas_layout(
     groups = [n for n in nodes if n.get("type") == "group"]
     non_groups = [n for n in nodes if n.get("type") != "group"]
     if not groups:
-        raw_pos = layout_graph_job(non_groups, edges, mode=mode, options=options)["positions"]
+        raw_pos = layout_graph_job(non_groups, edges, mode=mode, options=top_opts)["positions"]
         for p in raw_pos:
             target = by_id.get(p["id"])
             if target:
@@ -528,14 +600,54 @@ def apply_canvas_layout(
                 target["y"] = p["y"]
         return canvas
 
-    # When groups exist: lay out members inside each group first, then arrange top-level units (groups + ungrouped nodes)
+    # When groups exist: determine top-level group stacking so groups sharing a vertical column lay out
+    # horizontally when appropriate instead of creating a tall vertical tower.
+    top_groups = [g for g in groups if not g.get("groupId")]
+    top_ungrouped = [n for n in non_groups if not n.get("groupId")]
+    top_group_of: dict[str, str] = {}
+    proxy_nodes: list[dict[str, Any]] = []
+    proxy_edges: list[dict[str, str]] = []
+    stacked_groups: set[str] = set()
+    if top_groups:
+        for g in top_groups:
+            proxy_nodes.append({"id": g["id"], "type": "note", "x": g["x"], "y": g["y"], "w": g["w"], "h": g["h"]})
+            top_group_of[g["id"]] = g["id"]
+            for n in nodes:
+                cur = n
+                seen_g: set[str] = set()
+                while cur and cur.get("groupId") and cur["groupId"] not in seen_g:
+                    seen_g.add(cur["groupId"])
+                    if cur["groupId"] == g["id"]:
+                        top_group_of[n["id"]] = g["id"]
+                        break
+                    cur = by_id.get(cur["groupId"])
+        for u in top_ungrouped:
+            proxy_nodes.append({"id": u["id"], "type": u["type"], "x": u["x"], "y": u["y"], "w": u["w"], "h": u["h"]})
+            top_group_of[u["id"]] = u["id"]
+        for e in edges:
+            pu = top_group_of.get(str(e.get("from") or ""))
+            pv = top_group_of.get(str(e.get("to") or ""))
+            if pu and pv and pu != pv:
+                proxy_edges.append({"from": pu, "to": pv})
+        if mode == "dag" and not base_opts.get("intraGroupDirection") and top_dir in ("LR", "RL") and len(proxy_nodes) > 1:
+            probe_pos = layout_dag(proxy_nodes, proxy_edges, options=top_opts)
+            by_x: dict[int, list[str]] = {}
+            for p in probe_pos:
+                if p.get("id"):
+                    by_x.setdefault(int(p["x"]), []).append(p["id"])
+            for col_ids in by_x.values():
+                if len(col_ids) >= 2:
+                    stacked_groups.update(col_ids)
+
+    # Lay out members inside each group first, then arrange top-level units (groups + ungrouped nodes).
     for grp in reversed(paint_order(groups)):
         gid = grp["id"]
         direct_non_groups = [n for n in nodes if n.get("groupId") == gid and n.get("type") != "group"]
         if direct_non_groups:
             m_ids = {n["id"] for n in direct_non_groups}
             m_edges = [e for e in edges if e.get("from") in m_ids and e.get("to") in m_ids]
-            raw_pos = layout_graph_job(direct_non_groups, m_edges, mode=mode, options=options)["positions"]
+            g_opts = {**intra_opts, "direction": top_dir} if gid in stacked_groups else intra_opts
+            raw_pos = layout_graph_job(direct_non_groups, m_edges, mode=mode, options=g_opts)["positions"]
             origin = {"x": int(grp["x"]) + GROUP_LAYOUT_PAD["x"], "y": int(grp["y"]) + GROUP_LAYOUT_PAD["top"]}
             for p in anchor_positions(raw_pos, direct_non_groups, origin):
                 target = by_id.get(p["id"])
@@ -547,35 +659,13 @@ def apply_canvas_layout(
             fit_group_to_members(grp, all_members, GROUP_LAYOUT_PAD)
 
     # Top-level units (top-level groups treated as proxy boxes + ungrouped non-group nodes)
-    top_groups = [g for g in groups if not g.get("groupId")]
-    top_ungrouped = [n for n in non_groups if not n.get("groupId")]
     if top_groups and top_ungrouped or len(top_groups) > 1 or (not top_groups and top_ungrouped):
-        proxy_nodes: list[dict[str, Any]] = []
-        top_group_Of: dict[str, str] = {}
-        for g in top_groups:
-            proxy_nodes.append({"id": g["id"], "type": "note", "x": g["x"], "y": g["y"], "w": g["w"], "h": g["h"]})
-            top_group_Of[g["id"]] = g["id"]
-            for n in nodes:
-                cur = n
-                seen_g: set[str] = set()
-                while cur and cur.get("groupId") and cur["groupId"] not in seen_g:
-                    seen_g.add(cur["groupId"])
-                    if cur["groupId"] == g["id"]:
-                        top_group_Of[n["id"]] = g["id"]
-                        break
-                    cur = by_id.get(cur["groupId"])
-        for u in top_ungrouped:
-            proxy_nodes.append({"id": u["id"], "type": u["type"], "x": u["x"], "y": u["y"], "w": u["w"], "h": u["h"]})
-            top_group_Of[u["id"]] = u["id"]
-
-        proxy_edges: list[dict[str, str]] = []
-        for e in edges:
-            pu = top_group_Of.get(str(e.get("from") or ""))
-            pv = top_group_Of.get(str(e.get("to") or ""))
-            if pu and pv and pu != pv:
-                proxy_edges.append({"from": pu, "to": pv})
-
-        top_pos = layout_graph_job(proxy_nodes, proxy_edges, mode=mode, options=options)["positions"]
+        for p_node in proxy_nodes:
+            src = by_id.get(p_node["id"])
+            if src:
+                p_node["w"] = src["w"]
+                p_node["h"] = src["h"]
+        top_pos = layout_graph_job(proxy_nodes, proxy_edges, mode=mode, options=top_opts)["positions"]
         for p in top_pos:
             target = by_id.get(p["id"])
             if not target:

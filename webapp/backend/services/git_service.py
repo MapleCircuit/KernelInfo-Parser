@@ -881,6 +881,35 @@ class GitService:
                 return []
             return commit_linked_emails(reader, row["commit_id"])
 
+    def get_commit_subject(self, commit_id: int | str) -> str | None:
+        """Lightweight lookup of a commit's subject line without fetching parents, files, or trailers."""
+        cid_str = str(commit_id or "").strip()
+        if not cid_str:
+            return None
+        is_digits = cid_str.isascii() and cid_str.isdigit()
+        if not is_digits and not _HEX_REF.fullmatch(cid_str.lower()):
+            return None
+        with get_reader() as reader:
+            network_id = get_active_network_id(reader)
+            if is_digits:
+                conds: list[dict[str, Any]] = [{"commit_id": int(cid_str)}, {"commit_id": gt(0)}]
+                if network_id is not None:
+                    conds.append({"network_id": network_id})
+                row = reader.select_one("m_commit", ["subject"], conds, as_dict=True)
+            else:
+                hash_cond: dict[str, Any] = {"commit_hash": hash_prefix(cid_str)}
+                if network_id is not None:
+                    hash_cond["network_id"] = network_id
+                rows = reader.select_rows("m_commit", ["subject"], hash_cond, limit=2, as_dict=True)
+                row = rows[0] if len(rows) == 1 else None
+            if row and row.get("subject") is not None:
+                return safe_decode(row["subject"])
+        if not is_digits and (is_safe_rev(cid_str) or _HEX_REF.fullmatch(cid_str.lower())):
+            out, _, rc = self.run_git(["log", "-1", "--format=%s", cid_str], timeout=5)
+            if rc == 0 and out.strip():
+                return out.strip()
+        return None
+
     def get_commit_detail(self, commit_id: int | str) -> dict[str, Any]:
         """Retrieve full commit metadata, modified files, and trailers."""
         with get_reader() as reader:
