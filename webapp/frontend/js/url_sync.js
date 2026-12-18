@@ -433,7 +433,7 @@ class UrlSynchronizer {
       const emptyPanes = [{ id: "pane-1", activeTabId: null, tabs: [] }];
       const created = sessionManager.createSession({
         name: "Default Session",
-        version: link.version || state.currentVersion || "v3.0",
+        version: link.version || state.currentVersion || "",
         repo: link.repo || state.currentRepo || "",
         panes: emptyPanes,
       });
@@ -481,7 +481,7 @@ class UrlSynchronizer {
         sessions = [{
           id: state.currentSessionId || "__default__",
           name: state.currentSessionName || "Default Session",
-          version: state.currentVersion || "v3.0",
+          version: state.currentVersion || "",
           repo: state.currentRepo || "",
           tabCount: openTabCount,
         }];
@@ -534,7 +534,7 @@ class UrlSynchronizer {
       if (lineEnd && lineEnd < line) [line, lineEnd] = [lineEnd, line];
       if (lineEnd === line) lineEnd = 0;
       const arch = params.get("arch") || "x86_64";
-      const dir = params.get("dir") || "";
+      const dir = (params.get("dir") || "").replace(/^\/+|\/+$/g, "");
       const cfg = params.get("cfg") || ""; // named copy of that ARCH's configuration, if any
       const query = params.get("q") || ""; // search typed in the tab's own filter box
       // The tab opens in the project the address names, next to the open tabs (§5.26)
@@ -753,7 +753,7 @@ class UrlSynchronizer {
         if (activeTab.blameOpts) params.set("bo", activeTab.blameOpts);
       }
     } else if (activeTab.type === "explorer") {
-      if (activeTab.path) params.set("dir", activeTab.path);
+      params.set("dir", activeTab.path || "/");
     } else if (activeTab.type === "kconfig" && activeTab.arch) {
       params.set("arch", activeTab.arch);
       if (activeTab.configName) params.set("cfg", activeTab.configName);

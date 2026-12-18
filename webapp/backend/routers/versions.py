@@ -27,6 +27,7 @@ from core.config import (
 )
 from db_engine.spec import Join, finished_ref, gt
 from parser.git_ast.release_order import (
+    KERNEL_FAMILY,
     PREFIXED_SERIES,
     PREFIXED_TAG_RE,
     parse_tag,
@@ -62,6 +63,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/webapi", tags=["versions"])
 
 PRERELEASE_MARKERS = ("-rc", "-pre", "-alpha", "-beta")
+# core/ingest_state.py INGEST_DONE: completed full source/AST ingestion for a version commit
+INGEST_DONE = 2
 
 # Compact version catalog (GET /webapi/versions?compact=1, webapp/API.md section 4.1). The layout version
 # is part of its ETag, so a client never applies a delta to a base of another layout.
@@ -188,6 +191,182 @@ def projects_catalog() -> list[dict[str, Any]]:
             "insights": resolve_repo_insights(repo),
         })
     return projects
+
+
+def pick_latest_parsed_version(refs: list[tuple[str, int | None]]) -> str | None:
+    """Pick the highest fully parsed version ref using kernel release ordering (`release_order.py`).
+
+    Precedence among deduplicated `(ref_name, ref_type)` pairs:
+    1. Mainline final tagged releases (`ref_type == 1`, `kind == "mainline"`, `final == True`).
+    2. Stable tagged releases (`ref_type == 1`, `kind == "stable"`).
+    3. Prerelease (`-rc`/`-pre`) tagged releases (`ref_type == 1`, `kind == "mainline"`, `pre > 0`).
+    4. Other tagged releases (`ref_type == 1`, preferring `next-YYYYMMDD` tags over unparsed names).
+    5. Other parsed refs (`ref_type != 1`, preferring `master`/`main`).
+
+    When any tag uses the kernel scheme (`KERNEL_FAMILY`), prefixed tags are excluded from tag ranking
+    (matching `release_order.release_tag_names()`).
+    """
+    seen: set[str] = set()
+    tags: list[str] = []
+    other_refs: list[str] = []
+    for raw_name, ref_type in refs:
+        name = str(raw_name or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        if ref_type in (None, 1):
+            tags.append(name)
+        else:
+            other_refs.append(name)
+
+    if tags:
+        parsed_tags = [(name, parse_tag(name)) for name in tags]
+        has_kernel = any(p is not None and p["family"] == KERNEL_FAMILY for _, p in parsed_tags)
+        if has_kernel:
+            ranked_tags = [(name, p) for name, p in parsed_tags if p is None or p["family"] == KERNEL_FAMILY]
+        else:
+            ranked_tags = parsed_tags
+
+        finals = [name for name, p in ranked_tags if p is not None and p["kind"] == "mainline" and p["final"]]
+        if finals:
+            return max(finals, key=release_key)
+        stables = [name for name, p in ranked_tags if p is not None and p["kind"] == "stable"]
+        if stables:
+            return max(stables, key=release_key)
+        prereleases = [name for name, p in ranked_tags if p is not None and p["kind"] == "mainline" and p["pre"] > 0]
+        if prereleases:
+            return max(prereleases, key=release_key)
+        next_tags = [name for name, p in ranked_tags if p is not None and p["kind"] == "next"]
+        if next_tags:
+            return max(next_tags, key=release_key)
+        return max((name for name, _ in ranked_tags), key=lambda n: (release_tag_key(n), n))
+
+    if other_refs:
+        for preferred in ("master", "main"):
+            if preferred in other_refs:
+                return preferred
+        return max(other_refs, key=lambda n: (release_tag_key(n), n))
+    return None
+
+
+def _repo_db_identity(reader: Any, repo_entry: dict[str, Any]) -> tuple[int, int | None] | None:
+    """Return `(repo_id, network_id)` from `m_repository` for `repo_entry`, or None if unindexed."""
+    row = None
+    name = repo_entry.get("name")
+    if name:
+        row = reader.select_one(
+            "m_repository", ["repo_id", "network_id"], {"name": name, "repo_id": gt(0)}
+        )
+    if not row and repo_entry.get("git_url"):
+        row = reader.select_one(
+            "m_repository", ["repo_id", "network_id"], {"git_url": repo_entry["git_url"], "repo_id": gt(0)}
+        )
+    if not row:
+        return None
+    repo_id = int(row["repo_id"])
+    raw_net = row.get("network_id")
+    network_id = int(raw_net) if raw_net is not None else None
+    return repo_id, network_id
+
+
+def latest_parsed_version_for_repo(reader: Any, repo_entry: dict[str, Any]) -> str | None:
+    """Highest fully parsed version for `repo_entry` (`m_ingest_state.status == INGEST_DONE`).
+
+    Refs present only in `m_git_ref` (index-only) or still marked `INGEST_PARSING` are ignored.
+    """
+    ident = _repo_db_identity(reader, repo_entry)
+    if ident is None:
+        return None
+    repo_id, network_id = ident
+    where: dict[str, Any] = {
+        "r.repo_id": repo_id,
+        "r.commit_id": gt(0),
+        "s.status": INGEST_DONE,
+    }
+    if network_id is not None:
+        where["s.network_id"] = network_id
+    rows = reader.select_rows(
+        ("m_git_ref", "r"),
+        {"ref_name": "r.ref_name", "ref_type": "r.ref_type"},
+        where,
+        joins=[Join(("m_ingest_state", "s"), {"s.commit_id": "r.commit_id"})],
+    )
+    refs = [(safe_decode(r["ref_name"]) or "", r.get("ref_type")) for r in rows]
+    return pick_latest_parsed_version(refs)
+
+
+def _is_linux_repo(repo_entry: dict[str, Any]) -> bool:
+    return repo_entry.get("name") == LINUX_PROJECT or repository_project_slug(repo_entry) == LINUX_PROJECT
+
+
+def resolve_startup_target() -> dict[str, Any]:
+    """Resolve the webapp's default startup landing target (always root `/`).
+
+    Fallback order:
+    1. `linux` repository at its highest fully parsed version (`INGEST_DONE`).
+    2. First other configured repository with a fully parsed version.
+    3. First configured repository without a parsed version (using its default branch).
+    4. Empty state (`repo: ""`, `version: ""`, `path: ""`).
+
+    Available work trees are preferred within each tier before unavailable configured entries.
+    """
+    repos = [r for r in list_repositories() if isinstance(r, dict) and str(r.get("name") or "").strip()]
+    if not repos:
+        return {"repo": "", "version": "", "path": "", "parsed": False, "source": "empty"}
+
+    linux_repos = sorted(
+        (r for r in repos if _is_linux_repo(r)),
+        key=lambda r: (0 if r.get("name") == LINUX_PROJECT else 1,),
+    )
+    other_repos = [r for r in repos if r not in linux_repos]
+    ordered = [*linux_repos, *other_repos]
+
+    available_ordered = [r for r in ordered if resolve_repo_path(r).exists()]
+    unavailable_ordered = [r for r in ordered if r not in available_ordered]
+
+    parsed_by_name: dict[str, str | None] = {}
+    try:
+        with get_reader() as reader:
+            for repo in [*available_ordered, *unavailable_ordered]:
+                rname = str(repo.get("name") or "")
+                try:
+                    parsed_by_name[rname] = latest_parsed_version_for_repo(reader, repo)
+                except Exception as exc:  # noqa: BLE001 - fall back to next repo/tier cleanly
+                    logger.debug("Could not resolve latest parsed version for '%s': %s", rname, exc)
+                    parsed_by_name[rname] = None
+    except Exception as exc:  # noqa: BLE001 - DB unavailable falls through to unparsed repo fallback
+        logger.debug("Startup target DB lookup skipped: %s", exc)
+
+    for candidate_pool in (available_ordered, unavailable_ordered):
+        for repo in candidate_pool:
+            rname = str(repo.get("name") or "")
+            ver = parsed_by_name.get(rname)
+            if ver:
+                return {
+                    "repo": rname,
+                    "version": ver,
+                    "path": "/",
+                    "parsed": True,
+                    "source": "linux_parsed" if _is_linux_repo(repo) else "fallback_parsed",
+                }
+
+    fallback_pool = available_ordered or unavailable_ordered
+    if fallback_pool:
+        repo = fallback_pool[0]
+        return {
+            "repo": str(repo.get("name") or ""),
+            "version": default_branch_of(repo) or "",
+            "path": "/",
+            "parsed": False,
+            "source": "fallback_unparsed",
+        }
+    return {"repo": "", "version": "", "path": "", "parsed": False, "source": "empty"}
+
+
+@router.get("/startup")
+def get_startup_target() -> dict[str, Any]:
+    """Default landing repository, latest fully parsed version, and root path `/` for fresh webapp loads."""
+    return resolve_startup_target()
 
 
 _BRANCHES: TokenCache[JsonBody] = TokenCache()

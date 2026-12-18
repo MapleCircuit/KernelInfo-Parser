@@ -68,12 +68,14 @@ class GlobalState {
     this.currentSessionId = null;
     this.currentSessionName = "Default Session";
 
-    // Default State
+    // Default State (resolved dynamically on fresh loads via GET /webapi/startup)
     // Revision of the active tab: what links opened from it follow
-    this.currentVersion = "v3.0";
+    this.currentVersion = "";
     // Revision picked in the header (Tag / RC / Branch / Commit). It changes nothing on its own:
     // **Apply** moves the active tab to it, **New Tab** opens a repository explorer on it.
-    this.selectedVersion = "v3.0";
+    this.selectedVersion = "";
+    // True only when loadState() created a brand-new empty session on a fresh browser
+    this._needsStartupDefault = false;
     // Branch the header's tag lists are scoped to ("" = every tag of the repository): only the tags
     // reachable from it are offered, since v2.6.16.62 belongs to stable/linux-2.6.16.y and not to
     // master. It scopes what can be picked; it never moves a tab on its own.
@@ -108,18 +110,8 @@ class GlobalState {
     this.panes = [
       {
         id: "pane-1",
-        activeTabId: "tab-default",
-        tabs: [
-          {
-            id: "tab-default",
-            type: "code",
-            title: "sched.c",
-            version: "v3.0",
-            path: "kernel/sched.c",
-            cursorLine: 1,
-            scrollLine: 1
-          }
-        ]
+        activeTabId: null,
+        tabs: []
       }
     ];
 
@@ -1274,7 +1266,7 @@ class GlobalState {
     this.currentSessionName = sessionData.name || "Session";
     sessionManager.pinSessionToWindow(sessionData.id, this.currentSessionName);
 
-    this.currentVersion = GlobalState.refOf(sessionData.version) || "v3.0";
+    this.currentVersion = GlobalState.refOf(sessionData.version) || "";
     this.selectedVersion = GlobalState.refOf(sessionData.selectedVersion) || this.currentVersion;
     this.selectedBranch = typeof sessionData.selectedBranch === "string" ? sessionData.selectedBranch : "";
     this.setBranchTags("", null); // app.js reads the tags of the adopted session's branch
@@ -1297,7 +1289,7 @@ class GlobalState {
           p.tabs.forEach((t) => {
             if (isAlwaysVersionlessTab(t.type)) t.version = "";
             else if (canBeVersionlessTab(t.type)) t.version = GlobalState.refOf(t.version);
-            else if (!GlobalState.refOf(t.version)) t.version = "v3.0";
+            else if (!GlobalState.refOf(t.version)) t.version = this.currentVersion;
             // A tab saved before tabs carried their repository belongs to the session's project
             if (!t.repo && this.currentRepo) t.repo = this.currentRepo;
           });
@@ -1308,18 +1300,8 @@ class GlobalState {
       this.panes = [
         {
           id: "pane-1",
-          activeTabId: "tab-default",
-          tabs: [
-            {
-              id: "tab-default",
-              type: "code",
-              title: "sched.c",
-              version: this.currentVersion,
-              path: "kernel/sched.c",
-              cursorLine: 1,
-              scrollLine: 1
-            }
-          ]
+          activeTabId: null,
+          tabs: []
         }
       ];
     }
@@ -1474,12 +1456,14 @@ class GlobalState {
         return false;
       }
 
-      // Otherwise create a default session
+      // Otherwise create a fresh empty session; app.init() resolves its startup landing target
       const newSession = sessionManager.createSession({
         name: "Default Session",
-        version: "v3.0",
-        repo: ""
+        version: "",
+        repo: "",
+        panes: [{ id: "pane-1", activeTabId: null, tabs: [] }]
       });
+      this._needsStartupDefault = true;
       this.adoptSession(newSession);
       return true;
     } catch (e) {

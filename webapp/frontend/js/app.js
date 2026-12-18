@@ -50,7 +50,7 @@ import { InsightsView, insightsSections } from "./views/insights/insights_view.j
 import { CveView } from "./views/cve/cve_view.js";
 import { ManView } from "./views/man/man_view.js";
 import { newestTag } from "./views/man/man_model.js";
-import { KERNEL_FAMILY, familyOf, prefixedFinals, prefixedReleaseOf } from "./views/sections/release_order.js";
+import { KERNEL_FAMILY, compareReleases, familyOf, prefixedFinals, prefixedReleaseOf } from "./views/sections/release_order.js";
 import { PROJECT_MOVABLE_TABS, hasFeature, isManPagesRepo, isTabFeatureEnabled, manPagesRepo, setProjects } from "./utils/projects.js";
 import { canBeVersionlessTab, isAlwaysVersionlessTab } from "./tab_routes.js";
 import "./views/sections/all_sections.js";
@@ -169,6 +169,9 @@ class KernelIdeApp {
     // Restarted by Settings "Check for Updates": say what it found (syncManager.restart())
     const restartNote = syncManager.takeRestartNote();
     if (restartNote !== null) toast.success(restartNote ? `Updates applied: ${restartNote}` : "Updates applied");
+
+    // 2c. On fresh loads (no saved session), resolve landing repo + latest fully parsed version + `/`
+    await this.resolveStartupView();
 
     // 3. Initialize Version Selector
     await this.initVersionSelector();
@@ -500,7 +503,7 @@ class KernelIdeApp {
           : [ref, `${tabCount}t`].filter(Boolean).join(" · ");
         const tooltipParts = [
           s.name || s.id,
-          ref || "v3.0",
+          ref || "—",
           s.repo || "",
           `${tabCount} tab${tabCount === 1 ? "" : "s"}`
         ].filter(Boolean);
@@ -628,7 +631,7 @@ class KernelIdeApp {
         if (name === null) return;
         const newSession = sessionManager.createSession({
           name: name.trim() || ("Session " + (count + 1)),
-          version: state.currentVersion || "v3.0",
+          version: state.currentVersion || "",
           repo: state.currentRepo || "",
           pin: false
         });
@@ -1169,6 +1172,97 @@ class KernelIdeApp {
     }
   }
 
+  /**
+   * Resolve the default landing view on fresh loads (no saved session).
+   * Opens `/` of the resolved repository (preferring `linux` at its highest fully parsed version)
+   * in an Explorer tab with no file open in the editor. Explicit URL deep links and persisted
+   * sessions are left untouched.
+   */
+  async resolveStartupView() {
+    if (!state._needsStartupDefault) return;
+    state._needsStartupDefault = false;
+    const hasHash = Boolean((typeof window !== "undefined" ? window.location.hash : "").replace(/^#/, ""));
+    let target = { repo: "", version: "", path: "", parsed: false, source: "empty" };
+    try {
+      const res = await api.getStartup();
+      if (res && typeof res === "object") {
+        target = {
+          repo: typeof res.repo === "string" ? res.repo : "",
+          version: typeof res.version === "string" ? res.version : "",
+          path: typeof res.path === "string" ? res.path : "",
+          parsed: Boolean(res.parsed),
+          source: typeof res.source === "string" ? res.source : "empty",
+        };
+      }
+    } catch (err) {
+      console.warn("Could not resolve startup target from server:", err);
+      target = await this._resolveStartupFallbackClient();
+    }
+
+    if (target.repo) {
+      state.currentRepo = target.repo;
+      state.currentVersion = target.version || "";
+      state.selectedVersion = target.version || "";
+      if (target.version && !/^[0-9a-f]{7,40}$/i.test(target.version)) {
+        state.selectedVersionByRepo[target.repo] = target.version;
+      }
+    } else {
+      state.currentRepo = "";
+      state.currentVersion = "";
+      state.selectedVersion = "";
+    }
+
+    const hasOpenTabs = state.panes.some((p) => Array.isArray(p.tabs) && p.tabs.length > 0);
+    if (!hasHash && !hasOpenTabs && target.repo) {
+      state.openTab({
+        type: "explorer",
+        title: target.version ? `Explorer ${shortRef(target.version)}` : "Explorer /",
+        repo: target.repo,
+        version: target.version || "",
+        path: "",
+      });
+    }
+    state.saveState();
+  }
+
+  /** Client-side fallback when `GET /webapi/startup` is unreachable (never falls back to v3.0/sched.c). */
+  async _resolveStartupFallbackClient() {
+    try {
+      const pRes = await api.getProjects();
+      const projects = (pRes?.projects || []).filter((p) => p && p.repo);
+      if (!projects.length) return { repo: "", version: "", path: "", parsed: false, source: "empty" };
+      this.projects = projects;
+      setProjects(projects);
+      const linux = projects.filter((p) => p.repo === "linux" || p.project === "linux");
+      const ordered = [...linux, ...projects.filter((p) => !linux.includes(p))];
+      const available = ordered.filter((p) => p.available !== false);
+      const pool = available.length ? available : ordered;
+      for (const proj of pool) {
+        if (!proj.indexed) continue;
+        const ver = await this.defaultVersionOf(proj.repo);
+        if (ver) {
+          return {
+            repo: proj.repo,
+            version: ver,
+            path: "/",
+            parsed: true,
+            source: linux.includes(proj) ? "linux_parsed" : "fallback_parsed",
+          };
+        }
+      }
+      const first = pool[0];
+      return {
+        repo: first.repo,
+        version: first.default_branch || "",
+        path: "/",
+        parsed: false,
+        source: "fallback_unparsed",
+      };
+    } catch {
+      return { repo: "", version: "", path: "", parsed: false, source: "empty" };
+    }
+  }
+
   async initVersionSelector() {
     const select = document.getElementById("version-select");
     const projSelect = document.getElementById("project-select");
@@ -1185,7 +1279,7 @@ class KernelIdeApp {
         this.projects = pRes.projects || [];
         setProjects(this.projects);
         if (!state.currentRepo || !this.projects.some((p) => p.repo === state.currentRepo)) {
-          state.currentRepo = pRes.active || this.projects[0]?.repo || "";
+          state.currentRepo = this.projects.length ? (pRes.active || this.projects[0]?.repo || "") : "";
           state.saveState();
         }
         // Tabs saved before tabs carried their repository belong to this project
@@ -1200,6 +1294,16 @@ class KernelIdeApp {
       } catch (err) {
         console.warn("Could not load projects:", err);
       }
+    }
+
+    if (!state.currentRepo) {
+      this.headerRepo = "";
+      this.branches = [];
+      this.rawVersions = [];
+      this.buildVersionCatalog([]);
+      if (select) select.innerHTML = `<option value="">—</option>`;
+      this.updateActivityBar("");
+      return;
     }
 
     this.headerRepo = state.currentRepo;
@@ -1246,7 +1350,7 @@ class KernelIdeApp {
       // Every tag including release candidates; releases fill the Tag selector, -rc# the RC selector
       const res = await client.getVersions(true);
       if (stale()) return;
-      this.rawVersions = res.versions || ["v3.0"];
+      this.rawVersions = res.versions || [];
       this.buildVersionCatalog(this.rawVersions);
       const branchNames = (this.branches || []).map((b) => b.name);
       // The branch scope only narrows what the dropdowns offer, so it is read in the background:
@@ -1255,7 +1359,7 @@ class KernelIdeApp {
 
       // Validate and sanitize the explored and the selected revision (commit SHAs and branch names
       // are valid targets too)
-      const valid = (ref) => this.versionByName.has(ref) || isCommitRef(ref) || branchNames.includes(ref);
+      const valid = (ref) => Boolean(ref) && (this.versionByName.has(ref) || isCommitRef(ref) || branchNames.includes(ref));
       const matchesActive = !state.getActiveTab() || state.activeRepo() === state.currentRepo;
       const needCurFallback = matchesActive && !valid(state.currentVersion);
       const needSelFallback = !valid(state.selectedVersion);
@@ -1540,7 +1644,7 @@ class KernelIdeApp {
    */
   buildVersionCatalog(rawVersions) {
     if (rawVersions) this.rawVersions = rawVersions;
-    const versions = this.rawVersions || rawVersions || ["v3.0"];
+    const versions = this.rawVersions || rawVersions || [];
     const entries = versions
       .map((v) => (typeof v === "string"
         ? { vname: v, commit_hash: "", indexed: true, ref_type: 1, is_prerelease: /-(rc|pre|alpha|beta)\d*$/.test(v) }
@@ -1788,21 +1892,26 @@ class KernelIdeApp {
       const finalOnMaster = masterTags ? finalTags.filter((v) => masterTags.has(v.vname)) : finalTags;
       const parsedFinalOnMaster = finalOnMaster.filter((v) => v.indexed !== false);
       const parsedFinalAny = finalTags.filter((v) => v.indexed !== false);
+      const onMaster = masterTags ? tags.filter((v) => masterTags.has(v.vname)) : tags;
+      const parsedAnyOnMaster = onMaster.filter((v) => v.indexed !== false);
+      const parsedAny = tags.filter((v) => v.indexed !== false);
 
       const pickLatest = (list) => {
         if (!list.length) return "";
         if (isManPagesRepo(repo)) return newestTag(list.map((v) => v.vname)) || list[list.length - 1].vname;
-        return list[list.length - 1].vname;
+        return list.reduce((best, cur) => (compareReleases(cur.vname, best.vname) > 0 ? cur : best)).vname;
       };
 
       version = pickLatest(parsedFinalOnMaster)
         || pickLatest(parsedFinalAny)
+        || pickLatest(parsedAnyOnMaster)
+        || pickLatest(parsedAny)
         || pickLatest(finalOnMaster)
         || pickLatest(finalTags);
     } catch (err) {
       console.warn("Could not load versions for project:", err);
     }
-    return version || (this.projects || []).find((p) => p.repo === repo)?.default_branch || "HEAD";
+    return version || (this.projects || []).find((p) => p.repo === repo)?.default_branch || (repo ? "HEAD" : "");
   }
 
   /**
@@ -1843,7 +1952,7 @@ class KernelIdeApp {
           if (name === null) return;
           const newSession = sessionManager.createSession({
             name: name.trim() || `Session ${count + 1}`,
-            version: state.currentVersion || "v3.0",
+            version: state.currentVersion || "",
             repo: state.currentRepo || "",
             pin: false
           });
@@ -2148,6 +2257,16 @@ class KernelIdeApp {
     }
 
     const headerLabel = document.querySelector("#sidebar .sidebar-header span");
+    if (!state.currentRepo && !state.currentVersion) {
+      if (headerLabel) headerLabel.textContent = "Repository Explorer";
+      treeContainer.innerHTML = `<div style="padding:12px;color:var(--text-muted);">No repository configured.</div>`;
+      return;
+    }
+    if (!state.currentVersion) {
+      if (headerLabel) headerLabel.textContent = `Repository Explorer · ${state.currentRepo}`;
+      treeContainer.innerHTML = `<div style="padding:12px;color:var(--text-muted);">No revision available.</div>`;
+      return;
+    }
     if (headerLabel) headerLabel.textContent = `Repository Explorer · ${shortRef(state.currentVersion)}`;
 
     treeContainer.innerHTML = `<div style="padding:12px;color:var(--text-muted);">Loading files...</div>`;

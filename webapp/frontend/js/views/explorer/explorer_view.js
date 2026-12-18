@@ -97,6 +97,11 @@ export class ExplorerView {
     };
 
     this.renderBreadcrumbs();
+    if (!this.version) {
+      const listing = containerEl.querySelector("#explorer-listing");
+      if (listing) listing.innerHTML = `<div class="explorer-empty">No revision available for this repository.</div>`;
+      return;
+    }
     await this.load();
   }
 

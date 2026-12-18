@@ -560,5 +560,166 @@ class TestBranchSourceTags(unittest.TestCase):
                 self.assertEqual(ctx_400.exception.status_code, 400)
 
 
+class TestStartupTarget(unittest.TestCase):
+    """GET /webapi/startup resolution rules: kernel release order, INGEST_DONE filter, fallbacks."""
+
+    def _repo(self, name: str, path: str, *, project: str | None = None, default_branch: str = "master") -> dict:
+        return {
+            "name": name,
+            "path": path,
+            "project": project or name,
+            "default_branch": default_branch,
+            "enabled": True,
+        }
+
+    def _build_db(self, repos: list[tuple], refs: list[tuple], states: list[tuple]):
+        from tests.db_fixtures import make_db
+
+        db = make_db("mock")
+        if repos:
+            db.insert_rows("m_repository", ["repo_id", "network_id", "name", "git_url"], repos)
+        if refs:
+            db.insert_rows("m_git_ref", ["ref_id", "repo_id", "ref_type", "ref_name", "commit_id"], refs)
+        if states:
+            db.insert_rows("m_ingest_state", ["network_id", "commit_id", "status", "updated_at"], states)
+        return db
+
+    def test_pick_latest_parsed_version_kernel_order_and_tiers(self) -> None:
+        pick = versions_router.pick_latest_parsed_version
+        # Kernel release order beats lexical order (v3.10 > v3.9) and final beats stable/-rc/next/prefixed
+        self.assertEqual(
+            pick([
+                ("v2.6.39", 1), ("v3.9", 1), ("v3.10", 1), ("v3.10.1", 1),
+                ("v3.11-rc1", 1), ("next-20250101", 1), ("for-linus-6.1", 1), ("master", 2),
+            ]),
+            "v3.10",
+        )
+        # No mainline final -> highest stable release tag
+        self.assertEqual(pick([("v3.9.2", 1), ("v3.9.10", 1), ("v3.10-rc1", 1)]), "v3.9.10")
+        # No final or stable -> highest -rc by numeric RC order
+        self.assertEqual(pick([("v3.10-rc2", 1), ("v3.10-rc10", 1), ("master", 2)]), "v3.10-rc10")
+        # Only next tag -> highest next tag
+        self.assertEqual(pick([("next-20250101", 1), ("next-20250201", 1), ("master", 2)]), "next-20250201")
+        # Only branches/commits -> prefers master/main
+        self.assertEqual(pick([("dev", 2), ("main", 2), ("master", 2)]), "master")
+        self.assertEqual(pick([]), None)
+
+    def test_linux_ignores_index_only_and_parsing_versions(self) -> None:
+        from tests.db_fixtures import patch_reader
+
+        with tempfile.TemporaryDirectory() as tmp:
+            linux_dir = Path(tmp) / "linux"
+            linux_dir.mkdir()
+            db = self._build_db(
+                repos=[(1, 1, "linux", "https://example.invalid/linux")],
+                refs=[
+                    (1, 1, 1, "v3.9", 10),
+                    (2, 1, 1, "v3.10", 20),       # INGEST_DONE -> must win over v3.9 and unparsed v4.0/v4.1
+                    (3, 1, 1, "v4.0", 30),        # index-only (no m_ingest_state row) -> ignored
+                    (4, 1, 1, "v4.1", 40),        # INGEST_PARSING (status=1) -> ignored
+                    (5, 1, 1, "v4.2-rc1", 50),    # INGEST_DONE prerelease -> loses to final v3.10
+                ],
+                states=[
+                    (1, 10, 2, 1700000001),
+                    (1, 20, 2, 1700000002),
+                    (1, 40, 1, 1700000003),
+                    (1, 50, 2, 1700000004),
+                ],
+            )
+            with patch_reader(db), patch.object(
+                versions_router, "list_repositories", return_value=[self._repo("linux", str(linux_dir))]
+            ):
+                res = versions_router.get_startup_target()
+            self.assertEqual(
+                res,
+                {"repo": "linux", "version": "v3.10", "path": "/", "parsed": True, "source": "linux_parsed"},
+            )
+
+    def test_linux_rc_fallback_when_no_final_parsed(self) -> None:
+        from tests.db_fixtures import patch_reader
+
+        with tempfile.TemporaryDirectory() as tmp:
+            linux_dir = Path(tmp) / "linux"
+            linux_dir.mkdir()
+            db = self._build_db(
+                repos=[(1, 1, "linux", "https://example.invalid/linux")],
+                refs=[
+                    (1, 1, 1, "v6.12", 10),       # index-only
+                    (2, 1, 1, "v6.13-rc2", 20),   # INGEST_DONE
+                    (3, 1, 1, "v6.13-rc10", 30),  # INGEST_DONE
+                ],
+                states=[
+                    (1, 20, 2, 1700000001),
+                    (1, 30, 2, 1700000002),
+                ],
+            )
+            with patch_reader(db), patch.object(
+                versions_router, "list_repositories", return_value=[self._repo("linux", str(linux_dir))]
+            ):
+                res = versions_router.get_startup_target()
+            self.assertEqual(
+                res,
+                {"repo": "linux", "version": "v6.13-rc10", "path": "/", "parsed": True, "source": "linux_parsed"},
+            )
+
+    def test_fallbacks_when_linux_missing_unparsed_or_empty(self) -> None:
+        from tests.db_fixtures import patch_reader
+
+        with tempfile.TemporaryDirectory() as tmp:
+            linux_dir = Path(tmp) / "linux"
+            other_dir = Path(tmp) / "man-pages"
+            linux_dir.mkdir()
+            other_dir.mkdir()
+            repos = [self._repo("linux", str(linux_dir)), self._repo("man-pages", str(other_dir))]
+
+            # 1. linux has only index-only ref; man-pages has INGEST_DONE -> falls back to man-pages
+            db_other_parsed = self._build_db(
+                repos=[(1, 1, "linux", ""), (2, 2, "man-pages", "")],
+                refs=[
+                    (1, 1, 1, "v3.0", 10),
+                    (2, 2, 1, "man-pages-6.9", 20),
+                    (3, 2, 1, "man-pages-6.10", 30),
+                ],
+                states=[(2, 20, 2, 1700000001), (2, 30, 2, 1700000002)],
+            )
+            with patch_reader(db_other_parsed), patch.object(versions_router, "list_repositories", return_value=repos):
+                res = versions_router.get_startup_target()
+            self.assertEqual(
+                res,
+                {"repo": "man-pages", "version": "man-pages-6.10", "path": "/", "parsed": True, "source": "fallback_parsed"},
+            )
+
+            # 2. linux missing entirely; man-pages parsed -> falls back to man-pages
+            with patch_reader(db_other_parsed), patch.object(
+                versions_router, "list_repositories", return_value=[self._repo("man-pages", str(other_dir))]
+            ):
+                res = versions_router.get_startup_target()
+            self.assertEqual(res["source"], "fallback_parsed")
+            self.assertEqual(res["repo"], "man-pages")
+
+            # 3. Repos exist, none parsed -> first configured repo's default branch (never hardcoded v3.0)
+            db_none_parsed = self._build_db(
+                repos=[(1, 1, "linux", "")],
+                refs=[(1, 1, 1, "v3.0", 10)],
+                states=[],
+            )
+            with patch_reader(db_none_parsed), patch.object(
+                versions_router, "list_repositories", return_value=[self._repo("linux", str(linux_dir), default_branch="main")]
+            ):
+                res = versions_router.get_startup_target()
+            self.assertEqual(
+                res,
+                {"repo": "linux", "version": "main", "path": "/", "parsed": False, "source": "fallback_unparsed"},
+            )
+
+            # 4. No repositories configured -> empty state
+            with patch_reader(db_none_parsed), patch.object(versions_router, "list_repositories", return_value=[]):
+                res = versions_router.get_startup_target()
+            self.assertEqual(
+                res,
+                {"repo": "", "version": "", "path": "", "parsed": False, "source": "empty"},
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

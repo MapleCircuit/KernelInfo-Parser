@@ -128,7 +128,7 @@ export function showSessionPickerModal({ allowClose = false, onSelect = null } =
                 </div>
                 <div class="session-card-meta">
                   <span class="session-meta-tag" style="font-family: var(--font-mono); font-size: var(--fs-10, 10px); color: var(--accent-blue);" title="Session ID">ID: ${escapeHtml(s.id)}</span>
-                  <span class="session-meta-tag">Ref: ${escapeHtml(s.version || 'v3.0')}</span>
+                  <span class="session-meta-tag">Ref: ${escapeHtml(s.version || "—")}</span>
                   ${s.repo ? `<span class="session-meta-tag">Repo: ${escapeHtml(s.repo)}</span>` : ''}
                   <span class="session-meta-tag">${s.tabCount || 0} tab${(s.tabCount || 0) === 1 ? '' : 's'}</span>
                 </div>
@@ -202,7 +202,7 @@ export function showSessionPickerModal({ allowClose = false, onSelect = null } =
         if (name === null) return;
         const newSession = sessionManager.createSession({
           name: name.trim() || `Session ${count + 1}`,
-          version: state.currentVersion || "v3.0",
+          version: state.currentVersion || "",
           repo: state.currentRepo || "",
           pin: false
         });
@@ -353,7 +353,7 @@ export function promptNodemapSessionTarget({
               <span class="session-card-time">${formatRelativeTime(s.updatedAt)}</span>
             </div>
             <div class="session-card-meta">
-              <span class="session-meta-tag">Ref: ${escapeHtml(s.version || "v3.0")}</span>
+              <span class="session-meta-tag">Ref: ${escapeHtml(s.version || "—")}</span>
               ${s.repo ? `<span class="session-meta-tag">Repo: ${escapeHtml(s.repo)}</span>` : ""}
               <span class="session-meta-tag">${tabCount} tab${tabCount === 1 ? "" : "s"}</span>
             </div>

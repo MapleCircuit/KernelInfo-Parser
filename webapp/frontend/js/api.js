@@ -626,7 +626,7 @@ class ApiClient {
   _sanitizeVer(v) {
     // A version object stringified by mistake ("[object Object]"); a branch may well contain "object"
     if (!v || typeof v !== "string" || v.startsWith("[object ")) {
-      return "v3.0";
+      return "";
     }
     return v;
   }
@@ -643,6 +643,10 @@ class ApiClient {
   }
 
   // --- Versions & Projects ---
+  async getStartup(options = {}) {
+    return this.request("/webapi/startup", { cache: "no-store", ...options });
+  }
+
   async getProjects(options = {}) {
     return this.request("/webapi/projects", options, "files", "app_projects2");
   }

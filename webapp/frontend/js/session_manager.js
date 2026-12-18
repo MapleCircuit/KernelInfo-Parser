@@ -612,7 +612,7 @@ class SessionManager {
           createdAt: Date.now(),
           updatedAt: Date.now(),
           repo: legacyState.repo || "",
-          version: legacyState.version || "v3.0",
+          version: legacyState.version || "",
           tabCount: (legacyState.panes?.[0]?.tabs?.length) || 1,
           previewTabs: (legacyState.panes?.[0]?.tabs || []).map((t) => ({ type: t.type, title: t.title }))
         };
@@ -639,7 +639,7 @@ class SessionManager {
   createSession({
     name = "",
     repo = "",
-    version = "v3.0",
+    version = "",
     selectedVersion = null,
     selectedBranch = "",
     splitMode = "single",
@@ -667,12 +667,11 @@ class SessionManager {
         tabs: [
           {
             id: defaultTabId,
-            type: "code",
-            title: "sched.c",
-            version: version || "v3.0",
-            path: "kernel/sched.c",
-            cursorLine: 1,
-            scrollLine: 1
+            type: "explorer",
+            title: version ? `Explorer ${version}` : "Explorer /",
+            repo: repo || "",
+            version: version || "",
+            path: ""
           }
         ]
       }
@@ -820,8 +819,8 @@ class SessionManager {
       name: this.activeSessionName || stateObj.name || "Session",
       updatedAt: Date.now(),
       repo: stateObj.repo || "",
-      version: stateObj.version || "v3.0",
-      selectedVersion: stateObj.selectedVersion || stateObj.version || "v3.0",
+      version: stateObj.version || "",
+      selectedVersion: stateObj.selectedVersion || stateObj.version || "",
       selectedBranch: stateObj.selectedBranch || "",
       splitMode: stateObj.splitMode || "single",
       activePaneId: stateObj.activePaneId || "pane-1",
