@@ -39,6 +39,9 @@ _FINISHED_CACHE: dict[int, bool] = RepoScopedCache(maxsize=4096)
 _GIT_FILES_COUNT_CACHE: dict[str, int] = RepoScopedCache(maxsize=8192)
 # merge sha -> resolved [GIT PULL] / pr-tracker-bot email links
 _MERGE_EMAIL_CACHE: dict[str, list[dict[str, Any]]] = RepoScopedCache(maxsize=512)
+# merge sha -> its members (`parents[1:] ^parents[0]`), full SHAs ordered committer_date DESC, hash ASC
+# (never stale: a merge's parents never change)
+_MERGE_MEMBER_ORDER_CACHE: dict[str, list[str]] = RepoScopedCache(maxsize=64)
 
 
 def clear_cache() -> None:
@@ -47,6 +50,7 @@ def clear_cache() -> None:
     _FINISHED_CACHE.clear()
     _GIT_FILES_COUNT_CACHE.clear()
     _MERGE_EMAIL_CACHE.clear()
+    _MERGE_MEMBER_ORDER_CACHE.clear()
     _cached_git_file_history.cache_clear()
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -368,6 +372,34 @@ _RELATION_TYPE_NAMES = {
     4: "pull",
     5: "pr_tracker_bot",
 }
+
+
+def apply_body_caps(items: list[dict[str, Any]], raw_bodies: list[str]) -> tuple[int, bool]:
+    """Attach bounded `body` text to merged-commit listing entries (`COMMIT_BODY_MAX_BYTES` each,
+    `MERGED_COMMITS_BODY_MAX_TOTAL_BYTES` in all): `(bytes used, bodies truncated)`."""
+    bodies_truncated = False
+    used_body_bytes = 0
+    for item, raw_b in zip(items, raw_bodies):
+        body_txt, body_trunc, body_len = format_commit_body(raw_b, subject=item["subject"], max_bytes=COMMIT_BODY_MAX_BYTES)
+        remaining = MERGED_COMMITS_BODY_MAX_TOTAL_BYTES - used_body_bytes
+        if remaining <= 0:
+            if body_len > 0:
+                item["body_truncated"] = True
+                item["body_bytes"] = body_len
+                bodies_truncated = True
+            else:
+                item["body"] = ""
+            continue
+        if len(body_txt.encode("utf-8")) > remaining:
+            body_txt, _, _ = truncate_utf8(body_txt, remaining)
+            body_trunc = True
+            bodies_truncated = True
+        item["body"] = body_txt
+        used_body_bytes += len(body_txt.encode("utf-8"))
+        if body_trunc:
+            item["body_truncated"] = True
+            item["body_bytes"] = body_len
+    return used_body_bytes, bodies_truncated
 
 
 def commit_linked_emails(reader: Any, cid: int) -> list[dict[str, Any]]:
@@ -1208,7 +1240,9 @@ class GitService:
                 extract_pr_tracker_bot_merge,
                 extract_pull_request_metadata,
             )
-            from webapp.backend.services.mailing_list_service import mailing_list_service
+            from webapp.backend.services.mailing_list_service import (
+                mailing_list_service,
+            )
             if not mailing_list_service.is_enabled():
                 return []
         except Exception:  # noqa: BLE001
@@ -1510,7 +1544,9 @@ class GitService:
         offset: int = 0,
         include_body: bool = False,
     ) -> dict[str, Any]:
-        """Return commits introduced by a merge commit (`^parent1 parent2...`), or an empty list for non-merges."""
+        """Return commits introduced by a merge commit (`^parent1 parent2...`), or an empty list for non-merges.
+
+        Paged in `merge_member_order()` (`committer_date DESC, commit_hash ASC`); `total` counts every member."""
         ref = (commit or "").strip()
         if not is_safe_rev(ref) and not _HEX_REF.fullmatch(ref.lower()):
             raise HTTPException(status_code=400, detail="Invalid commit reference.")
@@ -1561,74 +1597,17 @@ class GitService:
                 "commits": [],
             }
 
-        range_args = [*parents[1:], f"^{parents[0]}"]
-        out, err, rc = self.run_git(
-            [
-                "log",
-                "--no-color",
-                "--format=%x1e%H%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%P%x1f%b",
-                f"--skip={offset}",
-                f"-n{limit + 1}",
-                *range_args,
-            ],
-            timeout=15,
-        )
-        if rc != 0:
-            raise HTTPException(status_code=400, detail=(err.strip().splitlines() or ["git log failed"])[-1][:300])
-
-        items: list[dict[str, Any]] = []
-        raw_bodies: list[str] = []
-        for rec in out.split("\x1e"):
-            parts = rec.strip("\n").split("\x1f")
-            if len(parts) < 6 or not _FULL_SHA_RE.fullmatch(parts[0]):
-                continue
-            raw_b = parts[6] if len(parts) > 6 else ""
-            raw_bodies.append(raw_b)
-            items.append({
-                "commit_hash": parts[0],
-                "subject": parts[4],
-                "author_name": parts[1],
-                "author_email": parts[2],
-                "author_date": int(parts[3]) if parts[3].isdigit() else 0,
-                "is_merge": len(parts[5].split()) > 1,
-                "summary": _compact_commit_summary(raw_b, subject=parts[4]),
-            })
-
-        truncated = len(items) > limit
-        items = items[:limit]
-        raw_bodies = raw_bodies[:limit]
+        order = self.merge_member_order(sha, parents)
+        total = len(order)
+        page = order[offset:offset + limit]
+        items, raw_bodies = self.commit_page_details(page)
+        truncated = offset + len(page) < total
         bodies_truncated = False
         used_body_bytes = 0
         if include_body:
-            for item, raw_b in zip(items, raw_bodies):
-                body_txt, body_trunc, body_len = format_commit_body(
-                    raw_b, subject=item["subject"], max_bytes=COMMIT_BODY_MAX_BYTES
-                )
-                remaining = MERGED_COMMITS_BODY_MAX_TOTAL_BYTES - used_body_bytes
-                if remaining <= 0:
-                    if body_len > 0:
-                        item["body_truncated"] = True
-                        item["body_bytes"] = body_len
-                        bodies_truncated = True
-                    else:
-                        item["body"] = ""
-                    continue
-                if len(body_txt.encode("utf-8")) > remaining:
-                    body_txt, _, _ = truncate_utf8(body_txt, remaining)
-                    body_trunc = True
-                    bodies_truncated = True
-                item["body"] = body_txt
-                used_body_bytes += len(body_txt.encode("utf-8"))
-                if body_trunc:
-                    item["body_truncated"] = True
-                    item["body_bytes"] = body_len
+            used_body_bytes, bodies_truncated = apply_body_caps(items, raw_bodies)
             if bodies_truncated:
                 truncated = True
-
-        total = offset + len(items) + (1 if len(raw_bodies) == limit and truncated and not bodies_truncated else 0)
-        c_out, _, c_rc = self.run_git(["rev-list", "--count", *range_args], timeout=10)
-        if c_rc == 0 and c_out.strip().isdigit():
-            total = int(c_out.strip())
 
         payload: dict[str, Any] = {
             "commit_hash": sha,
@@ -1648,6 +1627,59 @@ class GitService:
             if bodies_truncated:
                 payload["bodies_truncated"] = True
         return payload
+
+    def merge_member_order(self, sha: str, parents: list[str]) -> list[str]:
+        """Members of merge `sha` (`parents[1:] ^parents[0]`, the merge itself excluded) as full SHAs ordered
+        `committer_date DESC, commit_hash ASC`: the order of `ReadIntents.merge_members()`, so a page means the
+        same commits whichever source answers it. Cached per merge."""
+        cached = _MERGE_MEMBER_ORDER_CACHE.get(sha)
+        if cached is not None:
+            return cached
+        if len(parents) < 2:
+            return []
+        out, err, rc = self.run_git(["log", "--no-color", "--format=%H %ct", *parents[1:], f"^{parents[0]}"], timeout=15)
+        if rc != 0:
+            raise HTTPException(status_code=400, detail=(err.strip().splitlines() or ["git log failed"])[-1][:300])
+        pairs: list[tuple[int, str]] = []
+        for line in out.splitlines():
+            h, _, ct = line.strip().partition(" ")
+            if _FULL_SHA_RE.fullmatch(h):
+                pairs.append((-int(ct) if ct.strip().isdigit() else 0, h))
+        pairs.sort()
+        order = [h for _, h in pairs]
+        _MERGE_MEMBER_ORDER_CACHE[sha] = order
+        return order
+
+    def commit_page_details(self, hashes: list[str]) -> tuple[list[dict[str, Any]], list[str]]:
+        """Merged-commit listing entries of `hashes` (full SHAs, at most a page) in the given order, and their raw
+        bodies: `commit_hash, subject, author_name, author_email, author_date, committer_date, is_merge, summary`."""
+        if not hashes:
+            return [], []
+        out, err, rc = self.run_git(
+            ["log", "--no-color", "--no-walk=unsorted", "--format=%x1e%H%x1f%an%x1f%ae%x1f%at%x1f%ct%x1f%P%x1f%s%x1f%b", *hashes],
+            timeout=15,
+        )
+        if rc != 0:
+            raise HTTPException(status_code=400, detail=(err.strip().splitlines() or ["git log failed"])[-1][:300])
+        items: list[dict[str, Any]] = []
+        raw_bodies: list[str] = []
+        for rec in out.split("\x1e"):
+            parts = rec.strip("\n").split("\x1f", 7)
+            if len(parts) < 7 or not _FULL_SHA_RE.fullmatch(parts[0]):
+                continue
+            raw_b = parts[7] if len(parts) > 7 else ""
+            raw_bodies.append(raw_b)
+            items.append({
+                "commit_hash": parts[0],
+                "subject": parts[6],
+                "author_name": parts[1],
+                "author_email": parts[2],
+                "author_date": int(parts[3]) if parts[3].isdigit() else 0,
+                "committer_date": int(parts[4]) if parts[4].isdigit() else 0,
+                "is_merge": len(parts[5].split()) > 1,
+                "summary": _compact_commit_summary(raw_b, subject=parts[6]),
+            })
+        return items, raw_bodies
 
     def get_commit_diff(self, commit: str, context: int = 3, path: str | None = None) -> dict[str, Any]:
         """Structured unified diff of one commit against its first parent (root commits diff against the empty tree).

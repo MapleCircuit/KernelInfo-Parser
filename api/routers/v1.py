@@ -84,6 +84,7 @@ from api.routers.diffs import (
 from api.routers.history import (
     get_commit,
     get_commit_diff,
+    get_commit_merged_by,
     get_commit_merged_commits,
     get_commit_relations,
     get_commit_released,
@@ -214,6 +215,7 @@ __all__ = [
     "get_codebase_treemap",
     "get_commit",
     "get_commit_diff",
+    "get_commit_merged_by",
     "get_commit_merged_commits",
     "get_commit_relations",
     "get_commit_released",

@@ -789,6 +789,25 @@
       1
     ]
   },
+  "m_commit_merge": {
+    "binary": [],
+    "est_bytes": [
+      4,
+      1,
+      4
+    ],
+    "has_auto_increment": false,
+    "large": [],
+    "not_null": [
+      0,
+      1,
+      2
+    ],
+    "primary": [
+      0,
+      1
+    ]
+  },
   "m_commit_parent": {
     "binary": [],
     "est_bytes": [

@@ -37,6 +37,11 @@ from db_engine.spec import (
 # `m_commit.subject_key` of an empty subject (`parser/git_ast/git_commit_parser.py` EMPTY_SUBJECT_KEY): never folds
 _EMPTY_SUBJECT_KEY = b"\x00" * 8
 BACKPORT_HASH_CAP = 10
+# Merge lines (`m_commit_merge`, core/API.md section 4 row 80) and the m_commit_email relation types
+# (`parser/mailing_list/ml_types.py` MLRelationType: 1 patch ... 5 pr-tracker-bot; 4 and 5 name a pull request)
+_MERGE_TABLE = "m_commit_merge"
+MAIL_RELATIONS = (1, 2, 3, 4, 5)
+PULL_RELATIONS = (4, 5)
 
 
 def _text(value: Any) -> Any:
@@ -874,6 +879,256 @@ class ReadIntents:
                 )
             )
         return out
+
+    # ---- merge lines (m_commit_merge) and pull-request mail ------------------------------------------------------
+    def _merge_table_present(self) -> bool:
+        return bool(self.existing_tables([_MERGE_TABLE]))  # type: ignore[attr-defined]
+
+    def _covered_merges(self, commit_ids: Sequence[int], chain: int) -> set[int]:
+        """The ids among `commit_ids` with their self row on `chain` (stored line commits; a merge's members are complete)."""
+        ids = sorted({int(c) for c in commit_ids})
+        if not ids or not self._merge_table_present():
+            return set()
+        return {
+            int(v)
+            for v in self.select_values(  # type: ignore[attr-defined]
+                _MERGE_TABLE,
+                "commit_id",
+                [{"commit_id": ids, "chain": int(chain)}, Pred(sub("commit_id", "merge_commit_id"), 0)],
+            )
+        }
+
+    def merge_members(
+        self,
+        merge_commit_id: int,
+        *,
+        chain: int = 1,
+        limit: int = 100,
+        offset: int = 0,
+        no_merges: bool = False,
+    ) -> dict[str, Any]:
+        """Commits a line merge brought in, from `m_commit_merge`: `{covered, total, rows}`.
+
+        `covered` is False (and `rows` empty) when the merge has no self row on `chain` (not a stored line merge,
+        or the table is missing): the caller falls back to git. `rows` (`commit_id, commit_hash` (bytes), `subject,
+        author_name, author_email, author_date, committer_date, is_merge`) exclude the merge itself and include
+        nested merge commits (`no_merges=True` leaves them out of `rows` and `total`); order `committer_date DESC,
+        commit_hash ASC`, paged by `limit` / `offset`."""
+        mid = int(merge_commit_id)
+        if not self._covered_merges([mid], chain):
+            return {"covered": False, "total": 0, "rows": []}
+        where: list[Any] = [{"cm.merge_commit_id": mid, "cm.chain": int(chain), "cm.commit_id": ne(mid)}]
+        if no_merges:
+            where.append(Exists(("m_commit_parent", "mp"), {"mp.commit_id": "cm.commit_id"}, {"mp.parent_idx": 1}, negate=True))
+        total_rows = self.aggregate(  # type: ignore[attr-defined]
+            (_MERGE_TABLE, "cm"), {"n": Agg("COUNT", "*")}, where, as_dict=True
+        )
+        total = int((total_rows[0].get("n") if total_rows else 0) or 0)
+        rows: list[dict[str, Any]] = []
+        if total and int(limit) > 0:
+            rows = self.select_rows(  # type: ignore[attr-defined]
+                (_MERGE_TABLE, "cm"),
+                {
+                    "commit_id": "c.commit_id",
+                    "commit_hash": "c.commit_hash",
+                    "subject": "c.subject",
+                    "author_name": "p.name",
+                    "author_email": "p.email",
+                    "author_date": "c.author_date",
+                    "committer_date": "c.committer_date",
+                },
+                where,
+                joins=[
+                    Join(("m_commit", "c"), {"c.commit_id": "cm.commit_id"}),
+                    Join(("m_maintainer_person", "p"), {"p.person_id": "c.author_id"}, kind="left"),
+                ],
+                order_by=["-c.committer_date", "c.commit_hash"],
+                limit=int(limit),
+                offset=max(0, int(offset)),
+                as_dict=True,
+            )
+        merges = self.merge_commits_among([int(r["commit_id"]) for r in rows]) if rows else set()
+        for r in rows:
+            r["commit_id"] = int(r["commit_id"])
+            r["commit_hash"] = bytes(r["commit_hash"]) if r.get("commit_hash") is not None else b""
+            for k in ("subject", "author_name", "author_email"):
+                r[k] = _text(r.get(k)) or ""
+            r["author_date"] = int(r.get("author_date") or 0)
+            r["committer_date"] = int(r.get("committer_date") or 0)
+            r["is_merge"] = r["commit_id"] in merges
+        return {"covered": True, "total": total, "rows": rows}
+
+    def merges_for_commits(self, commit_ids: Sequence[int], *, chain: int = 1) -> dict[int, dict[str, Any]]:
+        """Line merge of each commit on `chain`: `{commit_id: {merge_commit_id, merge_hash (bytes), subject,
+        committer_date, direct}}`. `direct` is True for a commit of the line itself (`merge_commit_id ==
+        commit_id`). A commit without a row (not covered, or the table is missing) has no key."""
+        ids = sorted({int(c) for c in commit_ids})
+        if not ids or not self._merge_table_present():
+            return {}
+        rows = self.select_rows(  # type: ignore[attr-defined]
+            (_MERGE_TABLE, "cm"),
+            {
+                "commit_id": "cm.commit_id",
+                "merge_commit_id": "cm.merge_commit_id",
+                "merge_hash": "c.commit_hash",
+                "subject": "c.subject",
+                "committer_date": "c.committer_date",
+            },
+            {"cm.commit_id": ids, "cm.chain": int(chain)},
+            joins=[Join(("m_commit", "c"), {"c.commit_id": "cm.merge_commit_id"})],
+            as_dict=True,
+        )
+        out: dict[int, dict[str, Any]] = {}
+        for r in rows:
+            cid, mcid = int(r["commit_id"]), int(r["merge_commit_id"])
+            out[cid] = {
+                "merge_commit_id": mcid,
+                "merge_hash": bytes(r["merge_hash"]) if r.get("merge_hash") is not None else b"",
+                "subject": _text(r.get("subject")) or "",
+                "committer_date": int(r.get("committer_date") or 0),
+                "direct": cid == mcid,
+            }
+        return out
+
+    def merge_member_counts(self, merge_commit_ids: Sequence[int], *, chain: int = 1) -> dict[int, int]:
+        """Number of members (`merge_members()` `total`, the merge itself excluded) of each covered line merge
+        among `merge_commit_ids`; a merge that is not covered on `chain` has no key (a direct commit counts 0)."""
+        covered = self._covered_merges(merge_commit_ids, chain)
+        if not covered:
+            return {}
+        rows = self.aggregate(  # type: ignore[attr-defined]
+            _MERGE_TABLE,
+            {"merge_commit_id": "merge_commit_id", "n": Agg("COUNT", "*")},
+            [{"merge_commit_id": sorted(covered), "chain": int(chain)}, Pred(sub("commit_id", "merge_commit_id"), ne(0))],
+            group_by=["merge_commit_id"],
+            as_dict=True,
+        )
+        out = dict.fromkeys(covered, 0)
+        for r in rows:
+            out[int(r["merge_commit_id"])] = int(r.get("n") or 0)
+        return out
+
+    def merge_commits_among(self, commit_ids: Sequence[int]) -> set[int]:
+        """The merge commits among `commit_ids` (a second parent in `m_commit_parent`)."""
+        ids = sorted({int(c) for c in commit_ids})
+        if not ids or not self.existing_tables(["m_commit_parent"]):  # type: ignore[attr-defined]
+            return set()
+        return {
+            int(v)
+            for v in self.select_values(  # type: ignore[attr-defined]
+                "m_commit_parent", "commit_id", {"commit_id": ids, "parent_idx": 1}, distinct=True
+            )
+        }
+
+    def mail_commit_links(
+        self,
+        network_id: int,
+        *,
+        message_id: str | None = None,
+        thread_id: int | None = None,
+        relation_types: Sequence[int] = MAIL_RELATIONS,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        """`m_commit_email` links of a message and/or thread to the commits of `network_id`: `commit_id,
+        message_id, thread_id, relation_type, match_tier, patch_version, patch_idx, patch_total, commit_hash`
+        (bytes), `subject`. `message_id` and `thread_id` are separate probes (each served by its index, each capped
+        at `limit` rows): the rows of the message probe first, then the thread probe's, each link once. No probe,
+        or an empty `relation_types`, returns []."""
+        probes: list[dict[str, Any]] = []
+        if message_id:
+            probes.append({"e.message_id": str(message_id)})
+        if thread_id:
+            probes.append({"e.thread_id": int(thread_id)})
+        rel = [int(t) for t in relation_types]
+        if not probes or not rel or not self.existing_tables(["m_commit_email"]):  # type: ignore[attr-defined]
+            return []
+        out: list[dict[str, Any]] = []
+        seen: set[tuple[int, str, int]] = set()
+        for probe in probes:
+            for r in self.select_rows(  # type: ignore[attr-defined]
+                ("m_commit_email", "e"),
+                {
+                    "commit_id": "c.commit_id",
+                    "message_id": "e.message_id",
+                    "thread_id": "e.thread_id",
+                    "relation_type": "e.relation_type",
+                    "match_tier": "e.match_tier",
+                    "patch_version": "e.patch_version",
+                    "patch_idx": "e.patch_idx",
+                    "patch_total": "e.patch_total",
+                    "commit_hash": "c.commit_hash",
+                    "subject": "c.subject",
+                },
+                {"c.network_id": int(network_id), "e.relation_type": rel, **probe},
+                joins=[Join(("m_commit", "c"), {"c.commit_id": "e.commit_id"})],
+                limit=int(limit),
+                as_dict=True,
+            ):
+                row = {
+                    "commit_id": int(r["commit_id"]),
+                    "message_id": _text(r.get("message_id")) or "",
+                    "thread_id": int(r.get("thread_id") or 0),
+                    "relation_type": int(r["relation_type"]),
+                    "match_tier": int(r.get("match_tier") or 0),
+                    "patch_version": int(r.get("patch_version") or 0),
+                    "patch_idx": int(r.get("patch_idx") or 0),
+                    "patch_total": int(r.get("patch_total") or 0),
+                    "commit_hash": bytes(r["commit_hash"]) if r.get("commit_hash") is not None else b"",
+                    "subject": _text(r.get("subject")) or "",
+                }
+                key = (row["commit_id"], row["message_id"], row["relation_type"])
+                if key not in seen:
+                    seen.add(key)
+                    out.append(row)
+        return out
+
+    def pull_mails_for_merges(self, merge_commit_ids: Sequence[int]) -> dict[int, list[dict[str, Any]]]:
+        """Pull-request mail (`m_commit_email` relation 4 PullRequest / 5 PRTrackerBot) of each commit among
+        `merge_commit_ids`: `{commit_id: [{message_id, thread_id, relation_type, match_tier}]}`, best match first
+        (relation, then match tier). Mail subjects live in the archive, not here. A commit without such mail has
+        no key."""
+        ids = sorted({int(c) for c in merge_commit_ids})
+        if not ids or not self.existing_tables(["m_commit_email"]):  # type: ignore[attr-defined]
+            return {}
+        out: dict[int, list[dict[str, Any]]] = {}
+        for r in self.select_rows(  # type: ignore[attr-defined]
+            "m_commit_email",
+            ["commit_id", "message_id", "thread_id", "relation_type", "match_tier"],
+            {"commit_id": ids, "relation_type": list(PULL_RELATIONS)},
+            order_by=["commit_id", "relation_type", "match_tier", "message_id"],
+            as_dict=True,
+        ):
+            out.setdefault(int(r["commit_id"]), []).append({
+                "message_id": _text(r.get("message_id")) or "",
+                "thread_id": int(r.get("thread_id") or 0),
+                "relation_type": int(r["relation_type"]),
+                "match_tier": int(r.get("match_tier") or 0),
+            })
+        return out
+
+    def pull_merges_for_mail(
+        self,
+        network_id: int,
+        *,
+        message_id: str | None = None,
+        thread_id: int | None = None,
+        chain: int = 1,
+    ) -> list[dict[str, Any]]:
+        """Merge commits of `network_id` a pull-request mail (relation 4 / 5) is linked to, by message and/or
+        thread (separate probes, as `mail_commit_links()`): `[{commit_id, commit_hash (bytes), subject,
+        covered}]` in `commit_id` order. Members the parser propagated the link to are left out (merge commits only);
+        `covered` says whether `merge_members()` can list the merge's members from the database."""
+        links = self.mail_commit_links(network_id, message_id=message_id, thread_id=thread_id, relation_types=PULL_RELATIONS)
+        if not links:
+            return []
+        merges = self.merge_commits_among([r["commit_id"] for r in links])
+        covered = self._covered_merges(sorted(merges), chain)
+        out: dict[int, dict[str, Any]] = {}
+        for r in links:
+            cid = r["commit_id"]
+            if cid in merges and cid not in out:
+                out[cid] = {"commit_id": cid, "commit_hash": r["commit_hash"], "subject": r["subject"], "covered": cid in covered}
+        return [out[c] for c in sorted(out)]
 
     # ---- insights deltas -----------------------------------------------------------------------------------------
     def subsystem_version_deltas(

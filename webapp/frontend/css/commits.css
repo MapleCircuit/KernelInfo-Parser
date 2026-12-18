@@ -397,6 +397,23 @@
 .release-badge.stable { border-color: var(--accent-cyan); color: var(--accent-cyan); background: rgba(57, 197, 187, 0.08); }
 .release-badge.unreleased { border-color: var(--accent-yellow); color: var(--accent-yellow); background: rgba(210, 153, 34, 0.08); cursor: default; }
 .release-badge.pending, .release-badge.unknown { border-color: var(--border-color); color: var(--text-muted); background: none; cursor: default; }
+/* "Merged by <sha12>" chip and "Merged commits (N)" card (merge_render.js, webapp/API_FRONTEND.md §5.12) */
+.commit-merged-by { margin-top: 4px; display: flex; gap: 6px; flex-wrap: wrap; }
+.merged-by-chip {
+  display: inline-flex; gap: 4px; align-items: baseline; padding: 1px 8px; border-radius: 10px; font-size: var(--fs-11, 11px);
+  border: 1px solid var(--accent-blue); color: var(--accent-blue); background: rgba(88, 166, 255, 0.08);
+}
+.merged-by-chip .rel-subject { flex: none; }
+.merged-by-chip code { font-family: var(--font-mono, monospace); font-size: var(--fs-11, 11px); }
+.merged-by-chip.direct { border-color: var(--accent-green); color: var(--accent-green); background: rgba(63, 185, 80, 0.08); }
+.merged-by-chip.unmerged { border-color: var(--accent-yellow); color: var(--accent-yellow); background: rgba(210, 153, 34, 0.08); }
+.merged-by-chip.pending, .merged-by-chip.unknown { border-color: var(--border-color); color: var(--text-muted); background: none; }
+.merge-src { font-size: var(--fs-10, 10px); color: var(--text-muted); background: rgba(255, 255, 255, 0.05); padding: 0 6px; border-radius: 3px; }
+.merge-members { display: flex; flex-direction: column; gap: 3px; }
+.merge-member-merge { font-size: var(--fs-10, 10px); color: var(--diff-rename-fg); }
+.merge-pager-row, .merge-members-foot { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+.merge-pager, .merge-open-list { font-size: var(--fs-10, 10px); padding: 2px 8px; }
+.merge-page-label { color: var(--text-muted); font-size: var(--fs-10, 10px); }
 .rel-body { display: flex; flex-direction: column; gap: 8px; font-size: var(--fs-11, 11px); }
 .rel-section { display: flex; flex-direction: column; gap: 3px; }
 .rel-title { font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.04em; font-size: var(--fs-10, 10px); }

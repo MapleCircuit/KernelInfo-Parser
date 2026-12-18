@@ -3,6 +3,7 @@
  */
 import { progressLabel } from "../../utils/job_poll.js";
 import { releaseBadgeHtml, relationChipsHtml, relationsCount, relationsHtml } from "./relations_render.js";
+import { mergeMembersBodyHtml, mergeMembersCount, mergedByChipHtml } from "./merge_render.js";
 import { KEY_HELP, completeKey, isStructured, parseCommitQuery, queryHelpHtml, queryParams, removeToken } from "./commit_query.js";
 import { api } from "../../api.js";
 import { state } from "../../state.js";
@@ -763,12 +764,13 @@ export class CommitsView {
     this.loadCommits(q, true);
   }
 
-  /** Release badge (H3) and Relations card (H1/H2) of the inspected commit; `token` drops stale answers. */
+  /** Release badge (H3), merge links and Relations card (H1/H2) of the inspected commit; `token` drops stale answers. */
   loadCommitHistoryFacts(detailEl, hash, token, commitObj = null) {
     this.factsAbort?.abort();
     const controller = new AbortController();
     this.factsAbort = controller;
     const live = () => token === this._detailToken && detailEl.isConnected;
+    this.loadMergeLinks(detailEl, hash, token, controller.signal);
     const badgeEl = detailEl.querySelector("#commit-release-badge");
     this.api.getCommitRelease(this.currentVersion, hash, {
       signal: controller.signal,
@@ -807,6 +809,43 @@ export class CommitsView {
     });
   }
 
+  /** "Merged by <sha12>" chip and, on a merge, the first page of its "Merged commits" card (lazy, never cached in the commit detail). */
+  loadMergeLinks(detailEl, hash, token, signal) {
+    const live = () => token === this._detailToken && detailEl.isConnected;
+    const chipEl = detailEl.querySelector("#commit-merged-by");
+    if (chipEl) {
+      this.api.getCommitMergedBy(this.currentVersion, hash, { signal }).then((info) => {
+        if (!live()) return;
+        const repo = this.api?.repo || state.activeRepo();
+        chipEl.innerHTML = mergedByChipHtml(info, { showMail: hasFeature(repo, "mail") });
+      }).catch((err) => {
+        if (err?.name === "AbortError" || !live()) return;
+        chipEl.innerHTML = `<span class="merged-by-chip unknown" title="${escapeHtml(err.message)}">Merged by: unknown</span>`;
+      });
+    }
+    this._mergeMembers = { detailEl, hash, token, signal };
+    if (detailEl.querySelector("#commit-merge-members-body")) this.loadMergeMembersPage(0);
+  }
+
+  /** One page of the "Merged commits (N)" card of the inspected merge. */
+  loadMergeMembersPage(offset) {
+    const ctx = this._mergeMembers;
+    if (!ctx) return;
+    const { detailEl, hash, token, signal } = ctx;
+    const body = detailEl.querySelector("#commit-merge-members-body");
+    const countEl = detailEl.querySelector("#commit-merge-members-count");
+    if (!body) return;
+    const live = () => token === this._detailToken && detailEl.isConnected;
+    this.api.getMergeMembers(this.currentVersion, hash, { limit: 50, offset, signal }).then((page) => {
+      if (!live()) return;
+      body.innerHTML = mergeMembersBodyHtml(page);
+      if (countEl) countEl.textContent = mergeMembersCount(page);
+    }).catch((err) => {
+      if (err?.name === "AbortError" || !live()) return;
+      body.innerHTML = `<span class="rel-none">Merged commits unavailable: ${escapeHtml(err.message)}</span>`;
+    });
+  }
+
   /** Clicks inside the Relations card and the release badge (delegated from the detail container). */
   onFactsClick(e, forceNew = false) {
     const badge = e.target.closest(".release-badge[data-tag]");
@@ -814,6 +853,17 @@ export class CommitsView {
       // Like every header pick, selecting the release switches no tab (§5.13)
       state.setSelectedVersion(badge.dataset.tag);
       toast.info(`Selected ${badge.dataset.tag} in the header`);
+      return true;
+    }
+    const pager = e.target.closest(".merge-pager[data-merge-page]");
+    if (pager && !forceNew) {
+      this.loadMergeMembersPage(Number(pager.dataset.mergePage) || 0);
+      return true;
+    }
+    const openList = e.target.closest(".merge-open-list[data-query]");
+    if (openList && !forceNew) {
+      this.setListCollapsed(false);
+      this.applyQueryExample(openList.dataset.query);
       return true;
     }
     const link = e.target.closest(".rel-subject[data-inspect]");
@@ -907,6 +957,7 @@ export class CommitsView {
             <div><strong>Date:</strong> ${escapeHtml(dateStr)}</div>
             <div><strong>Hash:</strong> ${hashHtml(c.commit_hash)}</div>
             <div class="commit-release" id="commit-release-badge"><span class="release-badge pending">First released in …</span></div>
+            <div class="commit-merged-by" id="commit-merged-by"><span class="merged-by-chip pending">Merged by …</span></div>
             ${safeLoreUrl ? `<div><a href="${escapeHtml(safeLoreUrl)}" target="_blank" rel="noopener noreferrer" class="lore-link">lore.kernelinfo.org LKML Thread ↗</a></div>` : ""}
             <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
               <button type="button" class="code-btn active" id="btn-explore-commit" style="font-size:var(--fs-11, 11px);padding:4px 10px;">
@@ -977,6 +1028,12 @@ export class CommitsView {
           <div class="m-card-title">Relations <span class="rel-count" id="commit-relations-count"></span></div>
           <div id="commit-relations-body" class="rel-body"><span class="rel-loading">Looking for related commits…</span></div>
         </div>
+
+        ${c.is_merge ? `<!-- Commits this merge brought in (mainline merge lines, else Git) -->
+        <div class="m-card" id="commit-merge-members-card">
+          <div class="m-card-title">Merged commits <span class="rel-count" id="commit-merge-members-count"></span></div>
+          <div id="commit-merge-members-body" class="rel-body"><span class="rel-loading">Listing the commits this merge brought in…</span></div>
+        </div>` : ""}
 
         <!-- Modified Files -->
         <div class="m-card">

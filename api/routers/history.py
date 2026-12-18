@@ -347,12 +347,34 @@ def get_commit_merged_commits(
         Query(description="Include bounded commit body text (<=2 KiB each, 48 KiB total cap) on merged commits."),
     ] = False,
 ) -> dict[str, Any]:
-    """Bounded list of commits introduced by a merge commit (`^parent1 parent2...`); empty for non-merges."""
+    """Bounded list of commits introduced by a merge commit (`^parent1 parent2...`), paged committer_date DESC,
+    commit_hash ASC; empty for non-merges. `m_commit_merge` when it covers the merge (`source: "db"`), else Git."""
+    from webapp.backend.services import merge_links_service
+
     safe_rev(commit_hash, "commit")
+    ref = commit_hash.strip().lower()
+    sha = ref if re.fullmatch(r"[0-9a-f]{40}", ref) else ""
+    if sha:
+        db = merge_links_service.db_merge_members(sha, limit=limit, offset=offset, include_body=include_body,
+                                                  with_summary=True)
+        if db is not None:
+            return {"repo": get_active_repo_name(), **db}
     kw: dict[str, Any] = {"limit": limit, "offset": offset}
     if include_body:
         kw["include_body"] = True
-    return {"repo": get_active_repo_name(), **_git_service.get_merged_commits(commit_hash, **kw)}
+    return {"repo": get_active_repo_name(), **_git_service.get_merged_commits(commit_hash, **kw), "source": "git"}
+
+
+@router.get("/commits/{commit_hash}/merged_by", dependencies=[Depends(require_feature("commits"))])
+def get_commit_merged_by(commit_hash: str) -> dict[str, Any]:
+    """Mainline merge that brought a commit in: `state` merged | direct | unmerged | unknown, `merge` (hash, subject,
+    committer date, members_total), its `[GIT PULL]` `pull_mail`, `source` db | git (`skipped` when Git gave up)."""
+    from webapp.backend.services import merge_links_service
+
+    safe_rev(commit_hash, "commit")
+    if not _HEX_QUERY.fullmatch(commit_hash.strip().lower()):
+        raise HTTPException(status_code=400, detail="commit_hash must be a 4-40 hex commit hash.")
+    return {"repo": get_active_repo_name(), **merge_links_service.merged_by(commit_hash.strip().lower())}
 
 
 @router.get("/blame", dependencies=[Depends(require_feature("commits"))])

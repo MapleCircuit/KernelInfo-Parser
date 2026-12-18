@@ -37,8 +37,8 @@ from table_engine.te_cached_db import TECachedDB
 
 class TestDistributedParsing(unittest.TestCase):
     def test_schema_tables_registered(self):
-        """Verify all 80 tables including distributed coordination tables are registered."""
-        self.assertEqual(len(TABLES), 80)
+        """Verify all 81 tables including distributed coordination tables are registered."""
+        self.assertEqual(len(TABLES), 81)
         names = {t.table_name for t in TABLES}
         for expected in (
             "m_table_sequence",
@@ -2690,3 +2690,5 @@ class TestInterleavedRangeRollback(unittest.TestCase):
         self.assertEqual(role(D.m_tag, "ast_id", "m_ast"), ingest_state.REF)
         self.assertEqual(role(D.m_maintainer_section, "ast_id", "m_ast"), ingest_state.REF)
         self.assertEqual(role(D.m_release_person, "segment_id", "m_release_segment"), ingest_state.OWNED)
+        self.assertEqual(role(D.m_commit_merge, "commit_id", "m_commit"), ingest_state.OWNED)
+        self.assertEqual(role(D.m_commit_merge, "merge_commit_id", "m_commit"), ingest_state.EDGE)

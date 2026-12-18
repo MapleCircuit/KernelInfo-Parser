@@ -11,7 +11,7 @@ inserts/upserts, parallel table commits, declarative query specifications, and D
   - Neutral Errors (`db_engine/errors.py`) [L83-L111]
   - Capability Flags [L112-L127]
   - Core Drivers & Subsystem Components [L128-L150]
-- 2. Core Method Specifications [L151-L686]
+- 2. Core Method Specifications [L151-L694]
   - 2.1. Lifecycle, Session & Health [L153-L262]
   - 2.2. Sequence Tracking & Single-Row CRUD [L263-L341]
   - 2.3. Multi-Table Relational Views [L342-L351]
@@ -23,12 +23,12 @@ inserts/upserts, parallel table commits, declarative query specifications, and D
   - 2.9. Catalog & Server Introspection [L529-L544]
   - 2.10. Schema Maintenance & View Registry (`db_engine/views.py`) [L545-L561]
   - 2.11. Pipeline Intent Methods [L562-L579]
-  - 2.12. Webapp Read Session & Query Primitives (`db_engine/pool.py`) [L580-L605]
-  - 2.13. Embedded SQLite Store (`db_engine/sqlite_store.py`) [L606-L617]
-  - 2.14. Foreign SQLite Reader (`db_engine/foreign.py`) [L618-L625]
-  - 2.15. SQLiteDB (`db_engine/sqlite_db.py`) [L626-L686]
-- 3. Factory Resolver (`get_db_engine`) [L687-L708]
-- 4. Subsystem Verification & Regression Suite (`unit_test/test_db_engine.py`) [L709-L735]
+  - 2.12. Webapp Read Session & Query Primitives (`db_engine/pool.py`) [L580-L613]
+  - 2.13. Embedded SQLite Store (`db_engine/sqlite_store.py`) [L614-L625]
+  - 2.14. Foreign SQLite Reader (`db_engine/foreign.py`) [L626-L633]
+  - 2.15. SQLiteDB (`db_engine/sqlite_db.py`) [L634-L694]
+- 3. Factory Resolver (`get_db_engine`) [L695-L716]
+- 4. Subsystem Verification & Regression Suite (`unit_test/test_db_engine.py`) [L717-L743]
 <!-- toc:end -->
 
 ---
@@ -602,6 +602,14 @@ Read-only query abstraction for web services providing dictionary-mapped results
   - `symbol_refs_of_targets(ast_ids, *, role=None, with_caller=False, limit=None, commit_id=None)` / `symbol_def_blobs_of_targets(ast_ids)`: the key-first readers of `db_engine/symbol_rows.py` (§2.11).
   - **Checkpoint tree** (a version's full file tree is the `m_checkpoint_tree` view, or `m_bridge_checkpoint` on a database created before it): `checkpoint_tree_source() -> str` (the relation to use as a `Select` / `Join` source, e.g. `(reader.checkpoint_tree_source(), "bc")`; `resolve_relation_name("m_checkpoint_tree")`), `checkpoint_tree_exists(commit_id) -> bool`, `checkpoint_tree_files(commit_id, *, fnames=None, name=None, files_only=False, with_ftype=False, include_unnamed=False, order_by_name=False, limit=None) -> list[dict]` (`fnid, fname, blob_id[, ftype]`; `name` is a `Cond` such as `like(prefix, "prefix")`; `include_unnamed` left-joins `m_file_name`), `checkpoint_find_file(commit_id, candidates, suffix=None) -> str | None` (exact candidate names in order, else a path ending with `suffix`, shortest first; directories skipped). Services never rewrite table names in SQL text.
   - **Insights delta queries**: `subsystem_version_deltas(series_track, *, from_ord=None, to_ord=None, tags=None) -> list[dict]`, `subsystem_author_deltas(series_track, *, from_ord=None, to_ord=None, tags=None, subsystem_name=None) -> list[dict]`, `subsystem_distinct_authors(series_track, *, from_ord=None, to_ord=None, tags=None) -> dict[str, int]` (`COUNT(DISTINCT author_identity_id)` grouped by `subsystem_name`, excluding `""`), `stable_version_deltas(series_track=None, *, from_ord=None, to_ord=None, base_mainline_tag=None, tags=None) -> list[dict]`, and `stable_aggregated_metrics(series_track=None, *, from_ord=None, to_ord=None, base_mainline_tag=None, tags=None, by_subsystem=False) -> list[dict]` (SQL `SUM(...)` aggregates with `avg_fix_latency_days` rounded to 2 decimals or `None` when zero resolved fixes). All methods apply `(from_ord, to_ord]` half-open bounds, check `existing_tables(...)`, decode binary text fields safely, and return `[]`/`{}` when empty.
+  - **Merge lines and pull-request mail** (`m_commit_merge`, `core/API.md` §4 row 80; `m_commit_email`, §8.2): hashes come back as `bytes` (callers hex-encode), text decoded; a missing table gives the empty result. A merge is *covered* on `chain` (default 1, mainline) when it has its self row (`commit_id = merge_commit_id`): its members are then all stored.
+    - `merge_members(merge_commit_id, *, chain=1, limit=100, offset=0, no_merges=False) -> {covered, total, rows}`: `covered=False` (`total` 0, `rows` []) when the merge is not covered, so the caller falls back to git. `rows`: `commit_id, commit_hash, subject, author_name, author_email, author_date, committer_date, is_merge`; the merge itself excluded, nested merge commits included (`no_merges=True` leaves them out of `rows` and `total`); order `committer_date DESC, commit_hash ASC`, paged by `limit` / `offset`; `total` counts every member.
+    - `merges_for_commits(commit_ids, *, chain=1) -> {commit_id: {merge_commit_id, merge_hash, subject, committer_date, direct}}`: `direct` is True for a line commit (its own row); a commit with no row has no key (not covered).
+    - `merge_member_counts(merge_commit_ids, *, chain=1) -> {merge_commit_id: int}`: `merge_members()`'s `total` for each covered id (0 for a direct non-merge line commit); an uncovered id has no key.
+    - `merge_commits_among(commit_ids) -> set[int]`: the ids with a second parent in `m_commit_parent`.
+    - `mail_commit_links(network_id, *, message_id=None, thread_id=None, relation_types=(1, 2, 3, 4, 5), limit=1000) -> list[dict]`: `m_commit_email` rows joined to `m_commit` of the network (`commit_id, message_id, thread_id, relation_type, match_tier, patch_version, patch_idx, patch_total, commit_hash, subject`); `message_id` and `thread_id` are separate probes, each on its index and capped at `limit`, message rows first, each `(commit_id, message_id, relation_type)` once; no probe gives [].
+    - `pull_mails_for_merges(merge_commit_ids) -> {commit_id: [{message_id, thread_id, relation_type, match_tier}]}`: relation 4 (PullRequest) / 5 (PRTrackerBot) rows, ordered by relation then match tier; mail subjects live in the archive, not in the database.
+    - `pull_merges_for_mail(network_id, *, message_id=None, thread_id=None, chain=1) -> [{commit_id, commit_hash, subject, covered}]`: the merge commits a pull-request mail (relations 4 / 5, probes as `mail_commit_links`) is linked to, in `commit_id` order; members the parser propagated the link to are left out; `covered` as above.
 
 ### 2.13. Embedded SQLite Store (`db_engine/sqlite_store.py`)
 Standalone embedded SQLite store for local indexes, caches, and offline testing. `SQLiteStore` does not subclass `BaseDBEngine`; it mirrors a subset of the spec read/write primitives with its own signatures.

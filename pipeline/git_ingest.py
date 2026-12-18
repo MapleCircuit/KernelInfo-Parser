@@ -10,7 +10,7 @@ import subprocess as sp
 import time
 from typing import Any
 import contextlib
-from core import checkpoints
+from core import checkpoints, commit_merges
 from core.TableHandling import Table
 from db_engine import (
     Join,
@@ -30,6 +30,7 @@ from core.DBLayout import (
     m_bridge_commit_person,
 )
 from parser.git_ast.git_commit_parser import EMPTY_SUBJECT_KEY, commit_fold_columns
+from parser.git_ast.merge_lines import CHAIN_MAINLINE, chain_for_ref, first_parent_merges, rev_list_parents
 from pipeline.blob_reuse import _person_key
 from pipeline.changesets import file_fid_cache, file_fnid_cache
 from pipeline.commits import commit_relation_rows
@@ -312,6 +313,7 @@ def ingest_git_dag(
     base_vid, base_name, preset_base = _version_base()
     gp.commit_ids_by_hash = {}
     gp.commit_range_count = None
+    commits: list[Any] = []
     if head_commit_id is None:
         from parser.git_ast import GitCommitParser
         git_parser = GitCommitParser(repo_dir=repo_path)
@@ -344,6 +346,11 @@ def ingest_git_dag(
                     head_commit_bytes,
                     1, 0, 1, 0, f"Commit {version_or_ref}", "", EMPTY_SUBJECT_KEY, 0,
                 ))
+
+    # Merge commit of every commit of a mainline line (m_commit_merge); best effort
+    if not limit:
+        _record_merge_line(version_or_ref, network_id, repo_id, repo_path, head_commit_hex, head_commit_id,
+                           commits if base_name == EMPTY_TREE else None)
 
     # Register in m_git_ref
     with G.DB() as db:
@@ -401,6 +408,66 @@ def ingest_git_dag(
     gp.VID = head_commit_id
     gp.Version_Name = version_or_ref
     return head_commit_id, is_checkpoint, already_ingested
+
+
+def _record_merge_line(
+    version_or_ref: str,
+    network_id: int,
+    repo_id: int,
+    repo_path: str,
+    head_hex: str,
+    head_commit_id: int | None,
+    whole_history: list[Any] | None = None,
+) -> int:
+    """Store the merge line of a mainline head in `m_commit_merge` (core/commit_merges.py, core/API.md §4 row 80).
+
+    Only refs on chain 1 (`chain_for_ref()`: a mainline release tag or the default branch) whose head has no
+    self row yet. The rev-list excludes the covered heads (`covered_heads()`), not the version base: a base whose
+    line is not stored yet is walked again. `whole_history` (the commits a run parsed from the empty tree, with
+    their parents) replaces the rev-list when no head is covered. Rows are written only when every commit of the
+    range is in `m_commit`. Best effort: a failure is logged and leaves the table as it was before the run's
+    first chunk (later commits fall back to git in the webapp). Returns the rows offered."""
+    if not head_commit_id or len(head_hex or "") != 40:
+        return 0
+    started = time.perf_counter()
+    try:
+        with G.DB() as db:
+            default_branch = db.select_value("m_repository", "default_branch", {"repo_id": repo_id}, default="")
+            chain = chain_for_ref(version_or_ref, default_branch)
+            if chain != CHAIN_MAINLINE or not db.existing_tables([commit_merges.TABLE]):
+                return 0
+            if commit_merges.line_covered(db, head_commit_id, chain=chain):
+                return 0
+            covered = commit_merges.covered_heads(db, network_id, chain=chain)
+        covered.pop(head_hex, None)
+        ids: dict[str, int] = dict(getattr(gp, "commit_ids_by_hash", None) or {})
+        if whole_history and not covered:
+            parents = {c.commit_hash: list(c.parents or ()) for c in whole_history if c.commit_hash}
+        else:
+            parents = rev_list_parents(repo_path, head_hex, covered)
+        assignment = first_parent_merges(parents, head_hex)
+        missing = [h for h in assignment if h not in ids]
+        if missing:
+            with G.DB() as db:
+                ids.update(_lookup_commit_ids(db, network_id, missing))
+            missing = [h for h in missing if h not in ids]
+        if missing:
+            logger.warning(
+                f"[Merge lines] {len(missing)} commit(s) reachable from '{version_or_ref}' are not in m_commit "
+                f"(e.g. {missing[0][:12]}); its merge line is not stored."
+            )
+            return 0
+        rows = {ids[c]: ids[m] for c, m in assignment.items()}
+        with G.DB() as db:
+            n = commit_merges.store_merge_line(db, rows, chain=chain)
+        logger.info(
+            f"[Merge lines] Stored {n} m_commit_merge row(s) for '{version_or_ref}' "
+            f"({len(covered)} covered head(s) excluded) in {time.perf_counter() - started:.1f}s."
+        )
+        return n
+    except Exception as exc:  # noqa: BLE001 - never blocks the ingest
+        logger.warning(f"[Merge lines] Could not store the merge line of '{version_or_ref}': {exc}")
+        return 0
 
 
 def _version_base() -> tuple[int, Any, bool]:

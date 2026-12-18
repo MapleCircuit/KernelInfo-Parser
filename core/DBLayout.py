@@ -3,7 +3,7 @@
 ===============================================================================
 RELATIONAL DATABASE SCHEMA REFERENCE GUIDE FOR GIT DAG & CONTENT-ADDRESSABLE ARCH
 ===============================================================================
-This module defines the 80 core relational database tables used across the parser
+This module defines the 81 core relational database tables used across the parser
 pipeline (`Table_Array` / `TABLES`).
 
 COLUMN DEFINITIONS are neutral `(name, ColumnSpec)` pairs built with the constructors of `db_engine.spec`
@@ -34,6 +34,7 @@ SCHEMA ENTITY-RELATIONSHIP GRAPH:
      │     └── m_arch_layout (layout_id, layout_hash) -> m_arch_layout_entry (layout_id, role, priority, path, target)
      ├── m_commit_email (commit_id, message_id, thread_id, relation_type, match_tier, patch_version, patch_idx, patch_total)
      ├── m_commit_relation (commit_id, kind, idx, target_hash, target_prefix, note)   -- Fixes:, reverts, backports, Cc: stable
+     ├── m_commit_merge (commit_id, chain, merge_commit_id)        -- merge that brought a commit onto a first-parent line
      └── m_commit_link (commit_id, message_id)                     -- Link: / Message-Id: trailers
 
 3. Universal Content-Addressable Stores:
@@ -2325,6 +2326,36 @@ m_release_employer = Table(
 )
 
 # -----------------------------------------------------------------------------
+# 80. m_commit_merge (table_id=80): Merge Commit that Brought Each Commit onto a First-Parent Line
+#     chain 1 = mainline (parser/git_ast/merge_lines.py chain_for_ref). Written at ingest for mainline refs
+#     (pipeline/git_ingest.py, core/commit_merges.py) from first_parent_merges(): a commit of the line maps
+#     to itself ("direct"; the self row of a line merge also marks its members as stored), any other
+#     commit to the oldest line merge that brought it in (nested sub-merges and their members included).
+#     Rows are written line-oldest first, each merge's members before its self row, the head last.
+#     Merge -> members reads commit_merge_merge_idx; commit -> merge reads the primary key.
+# -----------------------------------------------------------------------------
+m_commit_merge = Table(
+    table_id=80,
+    table_name="m_commit_merge",
+    columns=(
+        ("commit_id", INT()),
+        ("chain", TINYINT(unsigned=True)),
+        ("merge_commit_id", INT()),
+    ),
+    primary=("commit_id", "chain"),
+    foreign=(
+        ("commit_id", "m_commit", "commit_id"),
+        ("merge_commit_id", "m_commit", "commit_id"),
+    ),
+    indexes=(("commit_merge_merge_idx", ("merge_commit_id", "chain")),),
+    initial_insert=None,
+    no_duplicate=False,
+    te_cached=False,
+    idempotent_pk=True,
+    hashing_table=False,
+)
+
+# -----------------------------------------------------------------------------
 # Exported Table Array tuple
 # -----------------------------------------------------------------------------
 TABLES: tuple[Table, ...] = (
@@ -2408,19 +2439,20 @@ TABLES: tuple[Table, ...] = (
     distributed_worker_step_caps,      # 77
     m_release_kconfig_add,             # 78
     m_release_employer,                # 79
+    m_commit_merge,                    # 80
 )
 
 Table_Array = TABLES
 
 
 def init_db_layout(gp=None) -> tuple[Table, ...]:
-    """Initialize and populate gp.Table_Array with all 80 schema tables.
+    """Initialize and populate gp.Table_Array with all 81 schema tables.
 
     Args:
         gp: Optional GreatProcessor instance to attach Table_Array to.
 
     Returns:
-        Immutable tuple of all 80 Table schema objects.
+        Immutable tuple of all 81 Table schema objects.
     """
     if gp is not None:
         gp.Table_Array = list(TABLES)

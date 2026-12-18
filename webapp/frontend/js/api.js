@@ -738,11 +738,39 @@ class ApiClient {
     return this.request(`${this._commitPath(version, "query")}?${params}`, { timeoutMs: COMMITS_TIMEOUT_MS });
   }
 
-  /** Commits a mail thread or patch became (`GET /webapi/mail/merged`, P2); kept in the `mail` store under the `parsed` token. */
-  async getMergedCommits({ mid = "", tid = 0 } = {}) {
+  /**
+   * Mainline merge that brought a commit in (`GET /webapi/commits/{v}/merged_by/{hash}`, §5.12):
+   * {state: merged | direct | unmerged | unknown, merge, pull_mail, source: "db" | "git", skipped?}. Not cached
+   * client-side (the server caches git answers until the refs change).
+   */
+  async getCommitMergedBy(version, hash, { signal = null } = {}) {
+    return this.request(this._commitPath(version, `merged_by/${encodeURIComponent(hash)}`), { signal, timeoutMs: 30000 });
+  }
+
+  /**
+   * Commits a merge brought in (`GET /webapi/commits/{v}/merge_members/{hash}`), paged committer_date DESC:
+   * {total, limit, offset, truncated, commits, base_parent, source}. A merge's members never change: kept in the
+   * `commits` store per page.
+   */
+  async getMergeMembers(version, hash, { limit = 50, offset = 0, signal = null } = {}) {
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    return this.request(`${this._commitPath(version, `merge_members/${encodeURIComponent(hash)}`)}?${params}`,
+      { signal, timeoutMs: 30000 }, "commits", `members_${hash}_${limit}_${offset}`);
+  }
+
+  /**
+   * Commits a mail thread or patch became (`GET /webapi/mail/merged`, P2), with each commit's `merged_by` and a pull
+   * request's `merges`; `mode: "members"` pages the commits of a pull request's merge (`merge`, else its first).
+   * Kept in the `mail` store under the `parsed` token.
+   */
+  async getMergedCommits({ mid = "", tid = 0, mode = "", merge = "", limit = 0, offset = 0 } = {}) {
     const params = new URLSearchParams();
     if (mid) params.set("mid", mid);
     if (tid) params.set("tid", String(tid));
+    if (mode) params.set("mode", mode);
+    if (merge) params.set("merge", merge);
+    if (limit) params.set("limit", String(limit));
+    if (offset) params.set("offset", String(offset));
     // The parser may link more commits later: the cache key follows the `parsed` token (§2.11)
     const token = ((await localDB.get("meta", "sync_tokens").catch(() => null)) || {}).parsed || "";
     return this.request(`/webapi/mail/merged?${params}`, { timeoutMs: 30000 }, "tools", `merged_${token}_${params}`);

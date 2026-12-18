@@ -224,8 +224,12 @@ def get_mail_thread(
 def get_mail_merged_commits(
     mid: Annotated[str, Query(max_length=512)] = "",
     tid: Annotated[int, Query(ge=0)] = 0,
+    include_members: Annotated[bool, Query(description="List the commits each pull-request merge brought in.")] = False,
+    limit: Annotated[int, Query(ge=1, le=200, description="Members per merge (include_members).")] = 50,
+    offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
 ) -> dict[str, Any]:
-    """Commits a patch (`mid`) or patch series (`tid`) became in mainline, with their first release."""
+    """Commits a patch (`mid`) or patch series (`tid`) became in mainline, with their first release, each commit's
+    mainline `merged_by` and a pull request's `merges` (`members_total`, `pull_mid`; `include_members`: their commits)."""
     clean_mid = mid.strip()
     if not tid and not clean_mid:
         raise HTTPException(status_code=400, detail="Provide `mid` or `tid`.")
@@ -240,4 +244,10 @@ def get_mail_merged_commits(
         res = merged_commits(resolved_mid, tid, scope_to_mid=True)
     else:
         res = merged_commits("", tid)
+    if include_members:
+        from webapp.backend.services import merge_links_service
+
+        for merge in (res.get("merges") or [])[:3]:
+            page = merge_links_service.merge_members(merge["hash"], limit=limit, offset=offset)
+            merge["members"] = {k: page.get(k) for k in ("total", "limit", "offset", "truncated", "source", "commits")}
     return {"repo": get_active_repo_name(), **res}

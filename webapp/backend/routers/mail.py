@@ -60,12 +60,24 @@ def search_mailing_list(
 
 @router.get("/merged")
 def get_merged_commits(
-    mid: Annotated[str, Query(description="Message-ID of a patch or cover letter")] = "",
+    mid: Annotated[str, Query(description="Message-ID of a patch, cover letter or pull request")] = "",
     tid: Annotated[int, Query(description="Thread id: the whole series")] = 0,
+    mode: Annotated[str, Query(pattern="^(|commits|members)$", description="commits (default) | members")] = "",
+    merge: Annotated[str, Query(pattern="^[0-9a-fA-F]{0,64}$", description="mode=members: the merge commit")] = "",
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
 ) -> dict[str, Any]:
     """Commits a patch or a series became, with their first release (P2): from the parser's commit-mail
-    links, else from Link:/Message-Id: trailers ({source: "db" | "trailers"})."""
-    from webapp.backend.services.merged_service import merged_commits
+    links, else from Link:/Message-Id: trailers ({source: "db" | "trailers"}); each commit's mainline `merged_by`
+    and the pull request's `merges` (`members_total`, `pull_mid`). `mode=members`: the commits the pull request's
+    merge (`merge`, else its first merge) brought in, paged (webapp/API.md section 2.22)."""
+    from fastapi import HTTPException
+
+    from webapp.backend.services.merged_service import merged_commits, merged_members
+    if mode == "members":
+        if not merge and not mid and not tid:
+            raise HTTPException(status_code=400, detail="mode=members needs merge, mid or tid.")
+        return merged_members(mid, tid, merge=merge, limit=limit, offset=offset)
     return merged_commits(mid, tid)
 
 

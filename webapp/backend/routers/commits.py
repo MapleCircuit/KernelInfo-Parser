@@ -357,6 +357,56 @@ def post_relations(version_name: str, payload: Annotated[dict[str, Any], Body()]
     return _relations_batch(payload)
 
 
+# ------------------------------------------------------------------ merge links: merged by / merge members (mainline)
+def _merged_by_one(commit_hash: str) -> Any:
+    from webapp.backend.services import merge_links_service
+    body = merge_links_service.merged_by(_hash(commit_hash))
+    # "unmerged" / "unknown" change when refs move (the client asks again after the next sync)
+    return body if body.get("state") in ("merged", "direct") else JSONResponse(body, headers=NO_STORE)
+
+
+@router.get("/commits/merged_by/{commit_hash}", dependencies=[Depends(require_feature("commits"))])
+def get_merged_by_unversioned(commit_hash: str) -> Any:
+    """Mainline merge that brought a commit in (versionless)."""
+    return _merged_by_one(commit_hash)
+
+
+@router.get("/commits/{version_name}/merged_by/{commit_hash}", dependencies=[Depends(require_feature("commits"))])
+def get_merged_by(version_name: str, commit_hash: str) -> Any:
+    """Mainline merge that brought a commit in: {commit_hash, state: merged | direct | unmerged | unknown, merge:
+    {commit_hash, subject, committer_date, members_total} | null, pull_mail, source: "db" | "git", tip?,
+    range_commits?, skipped?}. m_commit_merge first, else git (webapp/API.md section 2.22); no-store unless
+    merged or direct."""
+    return _merged_by_one(commit_hash)
+
+
+def _merge_members_one(commit_hash: str, limit: int, offset: int) -> dict[str, Any]:
+    from webapp.backend.services import merge_links_service
+    return merge_links_service.merge_members(_hash(commit_hash), limit=limit, offset=offset)
+
+
+@router.get("/commits/merge_members/{commit_hash}", dependencies=[Depends(require_feature("commits"))])
+def get_merge_members_unversioned(
+    commit_hash: str,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=1_000_000),
+) -> dict[str, Any]:
+    """Commits a merge brought in (versionless)."""
+    return _merge_members_one(commit_hash, limit, offset)
+
+
+@router.get("/commits/{version_name}/merge_members/{commit_hash}", dependencies=[Depends(require_feature("commits"))])
+def get_merge_members(
+    version_name: str,
+    commit_hash: str,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=1_000_000),
+) -> dict[str, Any]:
+    """Commits a merge brought in (`^parent1 parent2...`), paged committer_date DESC, commit_hash ASC: {commit_hash,
+    is_merge, base_parent, merged_parents, total, limit, offset, truncated, commits, source: "db" | "git"}."""
+    return _merge_members_one(commit_hash, limit, offset)
+
+
 @router.get("/commits/query", dependencies=[Depends(require_feature("commits"))])
 def query_commits_unversioned(
     path: Annotated[list[str] | None, Query(description="Touched path or glob (repeatable, at most 8): fs/ext4, *.h, !drivers/")] = None,

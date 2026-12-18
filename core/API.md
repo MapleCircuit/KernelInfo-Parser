@@ -24,25 +24,25 @@ agents.
   - 5.3. `ChangeSet` (`CS`) Class & Context Routing [L805-L911]
   - 5.4. Subsystem Verification & Regression Suite (`unit_test/test_table_handling.py`) [L912-L934]
   - 5.5. Test Runner CLI (`python3 main.py -u`, `unit_test/runner.py`) [L935-L958]
-- 6. End-to-End Inter-Module Execution Lifecycle [L959-L1106]
-- 7. Configuration & SSH Port Forwarding Subsystem (`core/config.py` & `core/ssh_tunnel.py`) [L1107-L1547]
-  - 7.1. Unified Configuration Hierarchy [L1109-L1245]
-  - 7.1.1. Repository Auto-Detection & Selection [L1246-L1311]
-  - 7.2. SSH Tunnel Manager (`SSHTunnelManager`) [L1312-L1381]
-  - 7.3. Interactive Terminal User Interface (TUI) Configuration Subsystem (`core/tui/`) [L1382-L1432]
-  - 7.4. Cross-Chunk Deduplication & Multiprocessing Fork Safety [L1433-L1547]
-- 8. Mailing List Commit Resolver Subsystem (`parser/mailing_list/`) [L1548-L1829]
-  - 8.1. High-Level Architecture [L1550-L1593]
-  - 8.2. Relational Schema Mapping (Table 43: `m_commit_email`) [L1594-L1624]
-  - 8.3. Public-Inbox Storage & Micro-Daemon (`ml_store.py` & `ml_server.py`) [L1625-L1829]
-- 9. CVE List Ingestion (`parser/cve/`) [L1830-L1890]
-- 10. Release Statistics (`parser/git_ast/release_stats.py`, `parser/git_ast/release_metrics.py`) [L1891-L1967]
-- 11. Distributed Multi-Computer Parsing (`core/distributed.py`) [L1968-L2117]
-  - 11.1. Operational Modes, DB Queue & Singleton Security [L1976-L2007]
-  - 11.2. Concurrency Guarantees & ID Block Leasing [L2008-L2052]
-  - 11.3. Surgical Range-Isolated Crash Recovery [L2053-L2100]
-  - 11.4. Independent Steps as Auxiliary Tasks (`pipeline/step_tasks.py`) [L2101-L2117]
-- 12. Backfills of Derived Tables (`core/backfills.py`) [L2118-L2165]
+- 6. End-to-End Inter-Module Execution Lifecycle [L959-L1108]
+- 7. Configuration & SSH Port Forwarding Subsystem (`core/config.py` & `core/ssh_tunnel.py`) [L1109-L1549]
+  - 7.1. Unified Configuration Hierarchy [L1111-L1247]
+  - 7.1.1. Repository Auto-Detection & Selection [L1248-L1313]
+  - 7.2. SSH Tunnel Manager (`SSHTunnelManager`) [L1314-L1383]
+  - 7.3. Interactive Terminal User Interface (TUI) Configuration Subsystem (`core/tui/`) [L1384-L1434]
+  - 7.4. Cross-Chunk Deduplication & Multiprocessing Fork Safety [L1435-L1549]
+- 8. Mailing List Commit Resolver Subsystem (`parser/mailing_list/`) [L1550-L1831]
+  - 8.1. High-Level Architecture [L1552-L1595]
+  - 8.2. Relational Schema Mapping (Table 43: `m_commit_email`) [L1596-L1626]
+  - 8.3. Public-Inbox Storage & Micro-Daemon (`ml_store.py` & `ml_server.py`) [L1627-L1831]
+- 9. CVE List Ingestion (`parser/cve/`) [L1832-L1892]
+- 10. Release Statistics (`parser/git_ast/release_stats.py`, `parser/git_ast/release_metrics.py`) [L1893-L1969]
+- 11. Distributed Multi-Computer Parsing (`core/distributed.py`) [L1970-L2119]
+  - 11.1. Operational Modes, DB Queue & Singleton Security [L1978-L2009]
+  - 11.2. Concurrency Guarantees & ID Block Leasing [L2010-L2054]
+  - 11.3. Surgical Range-Isolated Crash Recovery [L2055-L2102]
+  - 11.4. Independent Steps as Auxiliary Tasks (`pipeline/step_tasks.py`) [L2103-L2119]
+- 12. Backfills of Derived Tables (`core/backfills.py`) [L2120-L2167]
 <!-- toc:end -->
 
 ---
@@ -555,7 +555,7 @@ Central runtime container, schema registry, and worker IPC coordinator.
 
 ## 4. Relational Database Schema Registry (`core/DBLayout.py`)
 
-79 Zero-VID Git-Native Core Tables (80 total entries in `TABLES`) defined via `Table` instances and exported in `TABLES` tuple
+80 Zero-VID Git-Native Core Tables (81 total entries in `TABLES`) defined via `Table` instances and exported in `TABLES` tuple
 (`init_db_layout(gp)` sets `gp.Table_Array = list(TABLES)`). `core/DBLayout.py` is the single authoritative
 source of truth for table definitions, columns, and types. The database schema eliminates synthetic linear
 release versions (`vid`), modeling the kernel codebase directly as a Git DAG rooted at `m_repository` $\to$
@@ -569,7 +569,7 @@ For authoritative table definitions, primary keys, indexes, and the full relatio
 - **Projects & File Blobs** (Tables 0–4): `m_project`, `m_file_name`, `m_file_blob`, `m_bridge_checkpoint`, `m_blob_transition`.
 - **AST Nodes & Spatial Mapping** (Tables 5–14, 34): `m_type_descriptor`, `m_ast`, `m_ast_container`, `m_ast_include`, `m_ast_debug`, `m_tag`, `m_bridge_tag`, `m_map_ast`, `m_bridge_map`, `m_ast_hash`, `m_ast_attribute`.
 - **Maintainers & CREDITS** (Tables 15–20): `m_maintainer_person`, `m_maintainer_section`, `m_maintainer_member`, `m_maintainer_pattern`, `m_maintainer_file`, `m_credits_entry`. `m_maintainer_section` records subsystem metadata: `(sec_id, blob_id, name, status, scm_tree, web_page, mailing_list, ast_id, patchwork, bug_url, chat_channel, profile_doc)`.
-- **Git Commit DAG & Lineage** (Tables 21–25, 30–33, 43, 60, 63–64): `m_commit`, `m_bridge_commit_person`, `m_commit_file`, `m_bridge_commit_tag`, `m_moved_tag`, `m_git_network`, `m_repository`, `m_git_ref`, `m_commit_parent`, `m_commit_email`, `m_commit_release`, `m_commit_relation`, `m_commit_link`. Every `m_commit` row carries its backport-fold metadata from ingestion (Step 1 `_ingest_commit_range()` and Step 6.5 `processing_git_commits()`, pure `commit_fold_columns()` of `parser/git_ast/git_commit_parser.py`): `subject_key` (8-byte digest of the normalized subject) and `backport` (the message names its upstream commit), indexed by `commit_subject_idx (network_id, subject_key, backport, commit_id)` for the SQL fold of the commit search (`list_network_commits(collapse_backports=True)`, `db_engine/DB_API.md` §2.12).
+- **Git Commit DAG & Lineage** (Tables 21–25, 30–33, 43, 60, 63–64, 80): `m_commit`, `m_bridge_commit_person`, `m_commit_file`, `m_bridge_commit_tag`, `m_moved_tag`, `m_git_network`, `m_repository`, `m_git_ref`, `m_commit_parent`, `m_commit_email`, `m_commit_release`, `m_commit_relation`, `m_commit_link`, `m_commit_merge`. Every `m_commit` row carries its backport-fold metadata from ingestion (Step 1 `_ingest_commit_range()` and Step 6.5 `processing_git_commits()`, pure `commit_fold_columns()` of `parser/git_ast/git_commit_parser.py`): `subject_key` (8-byte digest of the normalized subject) and `backport` (the message names its upstream commit), indexed by `commit_subject_idx (network_id, subject_key, backport, commit_id)` for the SQL fold of the commit search (`list_network_commits(collapse_backports=True)`, `db_engine/DB_API.md` §2.12). Table 80 `m_commit_merge (commit_id, chain, merge_commit_id)` (PK `(commit_id, chain)`, index `commit_merge_merge_idx (merge_commit_id, chain)`) maps every commit of a stored first-parent line to the line merge that brought it in, a line commit to itself (its self row); chain 1 (mainline) only. `ingest_git_dag()` writes it for mainline refs (`core/commit_merges.py`, `parser/git_ast/GIT_API.md` §9) with no backfill; a range rollback treats its rows as owned by their commit (`child_role()` `owned`), and `m_commit` rows are never rolled back.
 - **Symbol Definitions & Cross-References** (Tables 26–28, 36–39, 44, 48, 61, 70–71): `m_blob_symbol_def`, `m_blob_symbol_ref`, `m_file_reference`, `m_tag_def`, `m_tag_ref`, `m_blob_symbol`, `m_symbol_own`, `m_blob_symbol_file`, `m_blob_facts`, `m_kbuild_symbol`, `m_kapi_catalog`, `m_kapi_release_summary`. Joined views `m_symbol_def` and `m_symbol_ref` exposed via `core/SymbolRows.py`. Tables 70–71 store materialized per-revision Kernel API catalogs (`(commit_id, arch, kind)` -> zlib JSON BLOB + summary) and per-release cross-kind summaries (`(commit_id, arch)` -> per-kind counts and subsystem breakdowns).
 - **Ingestion State, Watermarks, Checkpoints & Distributed Coordination** (Tables 29, 35, 40–41, 47, 55–58, 75–77): `m_db_instance`, `m_ingest_state`, `m_ingest_watermark`, `m_ingest_blob`, `m_checkpoint_base`, `m_table_sequence`, `m_ingest_id_range`, `m_parse_node`, `m_parse_task`, `distributed_tasks`, `distributed_worker_capabilities`, `distributed_worker_step_caps`. Table 58 `m_parse_task` holds legacy secondary work items (`(network_id, ref_name)` unique key). Table 75 `distributed_tasks` stores prioritized coordination queue items (`pending`, `claimed`, `completed`, `failed`, priorities 10/8/5/3/1, `heartbeat_ts`, `available_ts` retry backoff, `required_capability` of auxiliary step/repo tasks, unique key `(network_id, repo_name, task_type, ref_name)`). Table 76 `distributed_worker_capabilities` stores per-node repository, track, and ordinal boundary capabilities keyed by `(worker_id, network_id, repo_name, track_name)`. Table 77 `distributed_worker_step_caps` stores the independent steps (§11.4) a node runs per repository, keyed by `(worker_id, network_id, repo_name, capability)`.
 - **Build Layouts & Statistics** (Tables 42, 45–46, 52–54, 59, 66–67, 72–74, 78–79): `m_arch_root`, `m_arch_layout`, `m_arch_layout_entry`, `m_release_segment`, `m_release_person`, `m_person_first_release`, `m_person_identity`, `m_release_pull`, `m_release_section_health`, `insights_subsystem_version_delta`, `insights_subsystem_author_delta`, `insights_stable_version_delta`, `m_release_kconfig_add`, `m_release_employer`. Tables 72–74 store incremental, disjoint release deltas keyed by `(version_tag, subsystem_name)` (and `author_identity_id`) and indexed by `(series_track, series_ord)` for O(1)-slice aggregation across tag windows. Tables 78–79 store per-segment newly added Kconfig symbols (`(segment_id, person_id, symbol)`) and precomputed per-employer metrics (`(segment_id, org)`).
@@ -972,6 +972,8 @@ MasterFile (MF)                   GreatProcessor (gp)               TableEngine 
   │                                       │ and, for the new commits, m_commit_relation / m_commit_link
   │                                       │ (Fixes:, reverts, backports, Cc: stable, Link:; prefixes resolved
   │                                       │ with one git cat-file per range)
+  │                                       │ Mainline ref (chain 1) whose head has no self row: its merge line
+  │                                       │ into m_commit_merge (best effort, parser/git_ast/GIT_API.md §9)
   │                                       │ Done version: skipped. Interrupted one: rolled back (§4.1).
   │                                       │ ingest_state.begin(): INGEST_PARSING + id watermarks
   ├─ Step 1.5: the previous version's checkpoint expanded when it is a delta (§4.2)

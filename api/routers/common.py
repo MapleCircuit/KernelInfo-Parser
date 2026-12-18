@@ -88,6 +88,7 @@ _ENDPOINT_CATALOG: list[dict[str, Any]] = [
     {"method": "GET", "path": "/api/v1/commits/{commit_hash}/relations", "feature": "commits", "summary": "Fixes, fixed-by, reverts, backports, stable Cc, and CVEs of a commit"},
     {"method": "GET", "path": "/api/v1/commits/{commit_hash}/released", "feature": "commits", "summary": "First tag, mainline release, and stable release containing a commit"},
     {"method": "GET", "path": "/api/v1/commits/{commit_hash}/merged_commits", "feature": "commits", "summary": "Bounded list of commits introduced by a merge commit"},
+    {"method": "GET", "path": "/api/v1/commits/{commit_hash}/merged_by", "feature": "commits", "summary": "Mainline merge (and its [GIT PULL] mail) that brought a commit in"},
     {"method": "GET", "path": "/api/v1/blame", "feature": "commits", "summary": "Bounded line-by-line git blame slice"},
     {"method": "GET", "path": "/api/v1/history/file", "feature": "commits", "summary": "Chronological commit history of a file"},
     {"method": "GET", "path": "/api/v1/history/symbol", "feature": "commits", "summary": "Release-by-release definition history of a symbol at path:line"},

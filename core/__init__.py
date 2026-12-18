@@ -112,6 +112,7 @@ from core.DBLayout import (
     m_cve_commit_hash,
     m_commit_relation,
     m_commit_link,
+    m_commit_merge,
     m_cve_file,
 )
 from core.encoding import (
@@ -217,6 +218,7 @@ __all__ = [
     "m_cve_commit_hash",
     "m_commit_relation",
     "m_commit_link",
+    "m_commit_merge",
     "m_cve_file",
     "FileRefType",
     "FILE_REF_TYPE_LABELS",

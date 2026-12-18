@@ -108,18 +108,12 @@ def _resolve_mid_tid(mid: str) -> int:
 
 
 def _merge_commit_ids(reader: Any, commit_ids: list[int]) -> set[int]:
-    """Subset of `commit_ids` that are merge commits (`parent_idx >= 1` in `m_commit_parent`)."""
+    """Subset of `commit_ids` that are merge commits (the `merge_commits_among` intent)."""
     if not commit_ids:
         return set()
     try:
-        rows = reader.select_values(
-            "m_commit_parent",
-            "commit_id",
-            {"commit_id": commit_ids, "parent_idx": 1},
-            distinct=True,
-        )
-        return {int(cid) for cid in rows}
-    except Exception:  # noqa: BLE001 - mock DBs without m_commit_parent
+        return set(reader.merge_commits_among(commit_ids))
+    except Exception:  # noqa: BLE001 - databases without m_commit_parent
         return set()
 
 
@@ -448,6 +442,7 @@ def merged_commits(mid: str = "", tid: int = 0, *, scope_to_mid: bool = False) -
     commits: list[dict[str, Any]] = []
     source = "db"
     use_db = False
+    merge_ids: dict[str, int] = {}  # pull-request merge commits found in the database: hash -> commit_id
 
     def _mid_is_cover(target_mid: str) -> bool:
         if not target_mid:
@@ -459,48 +454,31 @@ def merged_commits(mid: str = "", tid: int = 0, *, scope_to_mid: bool = False) -
         except Exception:  # noqa: BLE001
             return False
 
-    def _run_db_probes(reader: Any, network_id: int, probes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _db_links(reader: Any, network_id: int, *, message_id: str = "", thread_id: int = 0) -> list[dict[str, Any]]:
+        # Separate message / thread probes (each served by its index) inside the `mail_commit_links` intent
         rows_out: list[dict[str, Any]] = []
-        for probe in probes:
-            for r in reader.select_rows(
-                ("m_commit_email", "e"),
-                [
-                    "c.commit_id", "e.message_id", "e.thread_id", "e.relation_type", "e.match_tier",
-                    "e.patch_version", "e.patch_idx", "e.patch_total", "c.commit_hash", "c.subject",
-                ],
-                {"c.network_id": network_id, "e.relation_type": [1, 2, 3, 4, 5], **probe},
-                joins=[Join(("m_commit", "c"), {"c.commit_id": "e.commit_id"})],
-                limit=1000,
-            ):
-                rt = int(r["relation_type"])
-                tier = int(r["match_tier"])
-                rel_name = RELATIONS.get(rt, "patch")
-                rows_out.append({
-                    "_cid": int(r["commit_id"]),
-                    "hash": _hex(r["commit_hash"]), "subject": safe_decode(r["subject"]),
-                    "relation": rel_name, "match_tier": tier,
-                    "match_tier_name": MATCH_TIER_NAMES.get(tier, "Matched"),
-                    "patch_version": int(r["patch_version"]), "patch_idx": int(r["patch_idx"]),
-                    "patch_total": int(r["patch_total"]), "message_id": safe_decode(r["message_id"]),
-                    "thread_id": int(r["thread_id"]),
-                })
+        for r in reader.mail_commit_links(network_id, message_id=message_id or None, thread_id=thread_id or None,
+                                          relation_types=tuple(RELATIONS)):
+            tier = int(r["match_tier"])
+            rows_out.append({
+                "_cid": int(r["commit_id"]),
+                "hash": _hex(r["commit_hash"]), "subject": safe_decode(r["subject"]),
+                "relation": RELATIONS.get(int(r["relation_type"]), "patch"), "match_tier": tier,
+                "match_tier_name": MATCH_TIER_NAMES.get(tier, "Matched"),
+                "patch_version": int(r["patch_version"]), "patch_idx": int(r["patch_idx"]),
+                "patch_total": int(r["patch_total"]), "message_id": safe_decode(r["message_id"]),
+                "thread_id": int(r["thread_id"]),
+            })
         return rows_out
 
     with get_reader() as reader:
         network_id = get_active_network_id(reader)
         use_db = network_id is not None and indexes_present(reader)
         if use_db:
-            # Query indexed columns separately so MariaDB uses commit_email_tid_idx / commit_email_mid_idx directly
-            # instead of scanning on a cross-column OR predicate.
-            probes: list[dict[str, Any]] = []
             if mid and scope_to_mid:
-                probes.append({"e.message_id": mid})
+                raw_db_rows = _db_links(reader, network_id, message_id=mid)
             else:
-                if tid:
-                    probes.append({"e.thread_id": tid})
-                if mid:
-                    probes.append({"e.message_id": mid})
-            raw_db_rows = _run_db_probes(reader, network_id, probes)
+                raw_db_rows = _db_links(reader, network_id, message_id=mid, thread_id=tid)
             # If mid-only lookup landed on cover-letter (patch_idx=0) rows, also probe the discovered thread_id
             # so each commit gets its per-patch (patch_idx >= 1) attribution rather than collapsing onto cover.
             if (
@@ -516,19 +494,20 @@ def merged_commits(mid: str = "", tid: int = 0, *, scope_to_mid: bool = False) -
                 discovered_tid = tid or next((int(r["thread_id"]) for r in raw_db_rows if r.get("thread_id")), 0)
                 if discovered_tid > 0:
                     tid = discovered_tid
-                    raw_db_rows.extend(_run_db_probes(reader, network_id, [{"e.thread_id": discovered_tid}]))
+                    raw_db_rows.extend(_db_links(reader, network_id, thread_id=discovered_tid))
             elif mid and not raw_db_rows and (tid == 0 or scope_to_mid):
                 if not scope_to_mid or _mid_is_cover(mid):
                     resolved_tid = tid or _resolve_mid_tid(mid)
                     if resolved_tid > 0:
                         tid = resolved_tid
-                        raw_db_rows = _run_db_probes(reader, network_id, [{"e.thread_id": resolved_tid}])
+                        raw_db_rows = _db_links(reader, network_id, thread_id=resolved_tid)
 
             if raw_db_rows:
                 # When PR rows (relation 4) exist for a mid query, identify merge commits so we prefer the merge
                 # commit over propagated child commits; preserve all patch/cover/sibling rows for series views.
-                pull_cids = list({r["_cid"] for r in raw_db_rows if r["relation"] == "pull"})
+                pull_cids = list({r["_cid"] for r in raw_db_rows if r["relation"] in ("pull", "pr_tracker_bot")})
                 merge_cids = _merge_commit_ids(reader, pull_cids) if pull_cids else set()
+                merge_ids.update({r["hash"]: r["_cid"] for r in raw_db_rows if r["_cid"] in merge_cids})
                 has_non_pull = any(r["relation"] in ("patch", "cover", "sibling") for r in raw_db_rows)
                 if merge_cids and mid and not has_non_pull:
                     filtered = [r for r in raw_db_rows if r["relation"] != "pull" or r["_cid"] in merge_cids]
@@ -561,6 +540,7 @@ def merged_commits(mid: str = "", tid: int = 0, *, scope_to_mid: bool = False) -
         pr_commits = _from_pull_request(mid, tid)
         if pr_commits:
             commits = pr_commits
+            merge_ids.update({c["hash"]: 0 for c in pr_commits})
             source = str(pr_commits[0].get("match_source") or "pull_request")
     if tid == 0 and commits:
         tid = next((int(c["thread_id"]) for c in commits if c.get("thread_id")), 0)
@@ -573,6 +553,7 @@ def merged_commits(mid: str = "", tid: int = 0, *, scope_to_mid: bool = False) -
             "source": "db" if use_db else source,
             "commits": [],
             "series": {"total": 0, "merged": 0, "first_release": None},
+            "merges": [],
         }
     # One entry per commit (Patch with patch_idx >= 1 beats Sibling/Cover/PullRequest/PRTrackerBot for the same SHA)
     seen: dict[str, dict[str, Any]] = {}
@@ -583,7 +564,63 @@ def merged_commits(mid: str = "", tid: int = 0, *, scope_to_mid: bool = False) -
     badges = release_badges([c["hash"] for c in commits][:200])
     for c in commits:
         c["released"] = badges.get(c["hash"])
-    return {"mid": mid, "tid": tid, "source": source, "commits": commits, "series": summarize(commits)}
+    merges = _merge_links(commits, merge_ids)
+    return {"mid": mid, "tid": tid, "source": source, "commits": commits, "series": summarize(commits), "merges": merges}
+
+
+def _merge_links(commits: list[dict[str, Any]], merge_ids: dict[str, int]) -> list[dict[str, Any]]:
+    """Mainline merge links of a mail's commits (webapp/API.md section 2.22): `merges` (the pull request's merge
+    commits with `members_total` and `pull_mid`) and, on every other commit, `merged_by` (the line merge that brought
+    it in: `{state, merge: {commit_hash, subject} | None, source, skipped?}`)."""
+    from webapp.backend.services import merge_links_service as mls
+    merges: list[dict[str, Any]] = []
+    in_mail = [c for c in commits if c["hash"] in merge_ids]
+    counts: dict[int, int] = {}
+    db_ids = [cid for cid in merge_ids.values() if cid]
+    if db_ids:
+        try:
+            with get_reader() as reader:
+                counts = reader.merge_member_counts(db_ids)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("merge_member_counts failed: %s", exc)
+    for c in in_mail:
+        cid = merge_ids.get(c["hash"]) or 0
+        total, members_source = (counts[cid], "db") if cid in counts else (mls.merge_members_total(c["hash"]), "git")
+        merges.append({
+            "hash": c["hash"], "subject": c.get("subject", ""), "members_total": total, "members_source": members_source,
+            "pull_mid": c.get("message_id", ""), "relation": c.get("relation", "pull"),
+        })
+    others = [c["hash"] for c in commits if c["hash"] not in merge_ids]
+    try:
+        found = mls.merged_by_many(others) if others else {}
+    except Exception as exc:  # noqa: BLE001 - merge links are optional
+        logger.debug("merged_by_many failed: %s", exc)
+        found = {}
+    for c in commits:
+        mb = found.get(c["hash"])
+        if not mb:
+            continue
+        merge = mb.get("merge")
+        c["merged_by"] = {
+            "state": mb.get("state", "unknown"), "source": mb.get("source"),
+            "merge": {"commit_hash": merge["commit_hash"], "subject": merge.get("subject", "")} if merge else None,
+            **({"skipped": mb["skipped"]} if mb.get("skipped") else {}),
+        }
+    return merges
+
+
+def merged_members(mid: str = "", tid: int = 0, *, merge: str = "", limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    """`mode=members` of `/webapi/mail/merged`: the commits the merge of a pull-request mail brought in (`merge`, or
+    the first of `merged_commits(mid, tid)["merges"]`), paged as `merge_links_service.merge_members()`."""
+    from webapp.backend.services import merge_links_service as mls
+    target = str(merge or "").strip().lower()
+    if not target:
+        found = merged_commits(mid, tid).get("merges") or []
+        target = found[0]["hash"] if found else ""
+    out: dict[str, Any] = {"mode": "members", "mid": clean_mid(mid), "tid": int(tid or 0), "merge": target or None}
+    if not target:
+        return {**out, "total": 0, "limit": limit, "offset": offset, "truncated": False, "commits": [], "source": None}
+    return {**out, **mls.merge_members(target, limit=limit, offset=offset)}
 
 
 def _classify_trailer_message(msg: dict[str, Any] | None) -> tuple[str, int, int, int, bool]:

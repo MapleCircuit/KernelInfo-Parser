@@ -11,13 +11,14 @@ import logging
 import posixpath
 import re
 import subprocess
-from collections import defaultdict, deque
+from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
 
 from fastapi import HTTPException
 
 from core.config import remaining_request_budget
+from parser.git_ast.merge_lines import first_parent_merges, parse_rev_list_parents
 from parser.git_ast.release_order import cycle_base_of, parse_tag, previous_in
 from parser.maintainer_ast.maintainer_diff import diff_maintainers
 from parser.maintainer_ast.maintainer_matcher import (
@@ -298,43 +299,12 @@ def _git_introducing_merges(sha_a: str, sha_b: str, target_shas: set[str]) -> di
     except RuntimeError:
         return {}
 
-    parents_map: dict[str, list[str]] = {}
-    for line in rev_out.splitlines():
-        parts = line.split()
-        if parts and _FULL_SHA_RE.match(parts[0]):
-            parents_map[parts[0]] = parts[1:]
-
+    parents_map = parse_rev_list_parents(rev_out)
     if not parents_map:
         return {}
 
-    # Walk first-parent spine from sha_b back to sha_a.
-    spine: list[str] = []
-    cur: str | None = sha_b
-    seen_spine: set[str] = set()
-    while cur and cur in parents_map and cur not in seen_spine:
-        seen_spine.add(cur)
-        spine.append(cur)
-        plist = parents_map[cur]
-        cur = plist[0] if plist else None
-
-    claimed: set[str] = set(spine)
-    intro_merge_sha: dict[str, str] = {}
-
-    # Traverse oldest-to-newest so the earliest merge introducing a commit owns it.
-    for m_sha in reversed(spine):
-        plist = parents_map.get(m_sha, [])
-        if len(plist) < 2:
-            continue
-        queue: deque[str] = deque(plist[1:])
-        while queue:
-            u = queue.popleft()
-            if u in claimed or u not in parents_map:
-                continue
-            claimed.add(u)
-            intro_merge_sha[u] = m_sha
-            for p in parents_map[u]:
-                if p not in claimed and p in parents_map:
-                    queue.append(p)
+    # Line commits map to themselves (direct); only commits a line merge brought in are attributed.
+    intro_merge_sha = {c: m for c, m in first_parent_merges(parents_map, sha_b).items() if c != m}
 
     needed_merges = sorted({intro_merge_sha[s] for s in target_shas if s in intro_merge_sha})
     if not needed_merges:

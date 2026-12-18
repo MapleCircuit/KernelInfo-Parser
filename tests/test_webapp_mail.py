@@ -662,6 +662,7 @@ class TestMergedCommits(unittest.TestCase):
         self.assertEqual(out["series"], {"total": 3, "merged": 2, "first_release": "v3.1"})
         self.assertEqual([c["hash"] for c in out["commits"]], ["aa" * 20, "bb" * 20])
         self.assertEqual([c["subject"] for c in out["commits"]], ["one", "two"])
+        self.assertEqual(out["merges"], [])  # a patch series: no pull-request merge (webapp/API.md section 2.22)
 
     def test_trailer_fallback_without_indexes(self) -> None:
         from unittest.mock import patch

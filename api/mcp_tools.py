@@ -60,6 +60,7 @@ CONSOLIDATED_SUBSUMED_ROUTES: frozenset[str] = frozenset(
         "get_callpath",
         "get_commit",
         "get_commit_diff",
+        "get_commit_merged_by",
         "get_commit_merged_commits",
         "get_commit_relations",
         "get_commit_released",
@@ -622,9 +623,9 @@ class GetCommitArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     commit_hash: str = Field(..., min_length=1, max_length=256, description="Commit SHA/ref.")
-    include: list[Literal["diff", "relations", "released", "merged_commits"]] | None = Field(
+    include: list[Literal["diff", "relations", "released", "merged_commits", "merged_by"]] | None = Field(
         default=None,
-        description="Extra sections to bundle.",
+        description="Extra sections to bundle (merged_by: the mainline merge that brought the commit in, with its [GIT PULL] mail).",
     )
     context: int = Field(default=3, ge=0, le=20, description="Diff context lines.")
     path: str | None = Field(default=None, max_length=512, description="Filter diff path.")
@@ -669,6 +670,8 @@ def _handle_get_commit(
         out["merged_commits"] = _unwrap_sub_response(
             v1_module.get_commit_merged_commits(**mc_kwargs)
         )
+    if "merged_by" in inc:
+        out["merged_by"] = _unwrap_sub_response(v1_module.get_commit_merged_by(commit_hash=commit_hash))
     return out
 
 
@@ -1152,6 +1155,10 @@ class GetMailArgs(BaseModel):
     include_body: bool = Field(default=False, description="Include message bodies (thread).")
     include_diff: bool = Field(default=False, description="Include patch diffs (thread).")
     include_merged: bool = Field(default=False, description="Include merged mainline commits and release summary (message/thread).")
+    include_members: bool = Field(
+        default=False,
+        description="merged: also list the commits each pull-request merge brought in (paged by limit/offset).",
+    )
     strip_quotes: bool = Field(default=False, description="Strip quoted reply text from non-patch replies (thread).")
     max_bytes: int | None = Field(default=None, ge=256, le=262144, description="Per-message byte cap for body/diff.")
     max_total_bytes: int | None = Field(
@@ -1181,6 +1188,7 @@ def _handle_get_mail(
     include_body: bool = False,
     include_diff: bool = False,
     include_merged: bool = False,
+    include_members: bool = False,
     strip_quotes: bool = False,
     max_bytes: int | None = None,
     max_total_bytes: int | None = None,
@@ -1214,6 +1222,8 @@ def _handle_get_mail(
             thread_kwargs["max_total_bytes"] = max_total_bytes
         return v1_module.get_mail_thread(**thread_kwargs)
     if mode == "merged":
+        if include_members:
+            return v1_module.get_mail_merged_commits(mid=mid, tid=tid, include_members=True, limit=limit, offset=offset)
         return v1_module.get_mail_merged_commits(mid=mid, tid=tid)
     has_batch = bool(mids) or bool(nums)
     if not mid.strip() and not has_batch:
@@ -2063,7 +2073,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="get_commit",
         title="Commit detail",
-        description="Commit metadata/files; optionally bundle diff (compact unified hunks unless verbose=true), relations, release tags, and merged_commits.",
+        description="Commit metadata/files; optionally bundle diff (compact unified hunks unless verbose=true), relations, release tags, merged_commits, and merged_by (mainline merge + [GIT PULL]).",
         rest_path="/api/v1/commits/{commit_hash}",
         model=GetCommitArgs,
         handler=_handle_get_commit,
@@ -2133,7 +2143,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="get_mail",
         title="Get mail",
-        description="LKML message(s) (thread-shape hints, optional include_merged), thread (48 KiB default cap with include_body/include_diff; subthread=true for non-root mid), or merged commits (by mid/tid).",
+        description="LKML message(s) (thread-shape hints, optional include_merged), thread (48 KiB default cap with include_body/include_diff; subthread=true for non-root mid), or merged commits (by mid/tid; each commit's mainline merged_by, a [GIT PULL]'s merges, include_members lists their commits).",
         rest_path="/api/v1/mail/message",
         model=GetMailArgs,
         handler=_handle_get_mail,

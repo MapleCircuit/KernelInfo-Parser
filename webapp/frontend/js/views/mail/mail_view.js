@@ -7,7 +7,8 @@
  * The left column switches between two modes: archive search, and a reply tree of the
  * active thread with a revision picker for multi-version patch series.
  */
-import { mergedListHtml, mergedSummary } from "./merged_render.js";
+import { mergedListHtml, mergedSummary, viaLabel, viaTitle } from "./merged_render.js";
+import { memberRowsHtml, pagerHtml } from "../commits/merge_render.js";
 import { pickAndTry, seriesMessages } from "./patch_try.js";
 import { api } from "../../api.js";
 import { state } from "../../state.js";
@@ -998,7 +999,22 @@ export class MailView {
     this.loadMergedState(container, threadData, scopedMid);
   }
 
-  /** "Merged k/N · v3.1" for the thread, and "Merged as <sha>" on its patches (P2). */
+  /** One page of the commits a pull request's merge brought in (`mode=members`), into its list row's container. */
+  async loadMergeMembers(holder, threadData, mid, merge, offset = 0) {
+    holder.innerHTML = '<span class="mail-merge-loading">Listing the commits of this merge…</span>';
+    try {
+      const page = await this.api.getMergedCommits({ tid: threadData.tid || 0, mid: mid || "", mode: "members", merge, limit: 50, offset });
+      if (!holder.isConnected) return;
+      const src = page?.source === "git" ? ' <span class="merge-src" title="Computed from Git: the parser has not stored this merge line yet">from Git</span>' : "";
+      holder.innerHTML = (page?.commits || []).length
+        ? `${memberRowsHtml(page.commits)}${pagerHtml(page)}${src}`
+        : '<span class="mail-merge-loading">This merge brought in no commit.</span>';
+    } catch (err) {
+      if (holder.isConnected) holder.textContent = `Merged commits unavailable: ${err.message}`;
+    }
+  }
+
+  /** "Merged k/N · v3.1" (or "Merged as <merge12> · N commits" for a [GIT PULL]) for the thread, and "Merged as <sha>" / "via <merge12>" on its patches (P2). */
   async loadMergedState(container, threadData, mid) {
     const badge = container.querySelector("#mail-merged-badge");
     const list = container.querySelector("#mail-merged-list");
@@ -1025,6 +1041,25 @@ export class MailView {
     badge.onclick = () => { list.hidden = !list.hidden; };
     const openCommit = (hash, forceNew) => state.openTab({ type: "commits", title: `Commit ${hash.slice(0, 7)}`, commitId: hash, listCollapsed: true, forceNew });
     list.addEventListener("click", (e) => {
+      const toggle = e.target.closest(".mail-merge-toggle[data-merge]");
+      if (toggle) {
+        e.preventDefault();
+        const holder = [...list.querySelectorAll(".mail-merge-members[data-merge-members]")].find((h) => h.dataset.mergeMembers === toggle.dataset.merge);
+        if (!holder) return;
+        holder.hidden = !holder.hidden;
+        if (!holder.hidden && !holder.dataset.loaded) {
+          holder.dataset.loaded = "1";
+          this.loadMergeMembers(holder, threadData, mid, toggle.dataset.merge, 0);
+        }
+        return;
+      }
+      const pager = e.target.closest(".merge-pager[data-merge-page]");
+      if (pager) {
+        e.preventDefault();
+        const holder = pager.closest(".mail-merge-members[data-merge-members]");
+        if (holder) this.loadMergeMembers(holder, threadData, mid, holder.dataset.mergeMembers, Number(pager.dataset.mergePage) || 0);
+        return;
+      }
       const a = e.target.closest("[data-commit]");
       if (!a) return;
       e.preventDefault();
@@ -1054,6 +1089,21 @@ export class MailView {
         e.stopPropagation();
         openCommit(c.hash, e.ctrlKey || e.metaKey);
       };
+      const via = viaLabel(c);
+      if (via) {
+        const chip = document.createElement("a");
+        chip.href = "#";
+        chip.className = "mail-merged-via";
+        chip.dataset.commit = c.merged_by.merge.commit_hash;
+        chip.textContent = via;
+        chip.title = viaTitle(c);
+        chip.onclick = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          openCommit(chip.dataset.commit, e.ctrlKey || e.metaKey);
+        };
+        holder.prepend(chip);
+      }
       holder.prepend(el);
     });
   }
