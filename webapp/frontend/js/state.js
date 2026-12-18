@@ -949,8 +949,17 @@ class GlobalState {
           if (t.type === "code") return t.path === tabData.path && t.version === tabData.version;
           if (t.type === "explorer") return (t.path || "") === (tabData.path || "") && t.version === tabData.version;
           if (t.type === "kconfig") return t.arch === tabData.arch && t.version === tabData.version && (t.configName || "") === (tabData.configName || "");
-          if (t.type === "nodemap" && (tabData.initialNodes || tabData.initialNode)) return false;
-          if (t.type === "nodemap" && tabData.canvasId && t.canvasId && t.canvasId !== tabData.canvasId) return false;
+          if (t.type === "nodemap") {
+            if (tabData.initialNodes || tabData.initialNode) return false;
+            if (tabData.canvasId && t.canvasId !== tabData.canvasId) return false;
+            if (tabData.draftId && t.draftId !== tabData.draftId) return false;
+            if (!tabData.canvasId && !tabData.draftId) {
+              // Plain #tab=nodemap link reuses the active NodeMap tab when active, else any local NodeMap tab
+              const activeNm = pane.tabs.find((x) => x.id === pane.activeTabId && x.type === "nodemap" && this.repoOf(x) === repo);
+              return activeNm ? t.id === activeNm.id : (!t.canvasId && !t.draftId);
+            }
+            return true;
+          }
           if (t.type === "mail") {
             if (tabData.threadId || tabData.messageId) {
               return t.threadId === tabData.threadId && t.messageId === tabData.messageId;
@@ -1029,7 +1038,9 @@ class GlobalState {
         else delete existing[key];
       }
       if (tabData.symbol !== undefined) existing.symbol = tabData.symbol;
-      if (tabData.title) existing.title = tabData.title;
+      if (tabData.title && !(existing.type === "nodemap" && !tabData.canvasId && !tabData.draftId && existing.title && tabData.title === "NodeMap Canvas")) {
+        existing.title = tabData.title;
+      }
       if (tabData.structName !== undefined) existing.structName = tabData.structName;
       if (tabData.functionName !== undefined) existing.functionName = tabData.functionName;
       if (tabData.threadId !== undefined) existing.threadId = tabData.threadId;
@@ -1073,7 +1084,7 @@ class GlobalState {
         }
       }
       if (tabData.type === "nodemap") {
-        for (const key of ["canvasId", "tourId"]) {
+        for (const key of ["canvasId", "draftId", "tourId"]) {
           if (tabData[key] === undefined) continue;
           if (tabData[key] === "" || tabData[key] === null) delete existing[key];
           else existing[key] = tabData[key];

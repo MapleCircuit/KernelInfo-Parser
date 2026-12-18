@@ -802,30 +802,39 @@ export function openImpactMapDialog(ctrl) {
 export function openClipboardImportModal(ctrl) {
   const open = ctrl.openModalFn || openModal;
   const modal = open({
-    title: "Import Canvas JSON from Clipboard",
-    subtitle: "Paste exported NodeMap JSON below (Markdown ```json fences are stripped automatically)",
+    title: "Import Canvas JSON or Link",
+    subtitle: "Paste exported NodeMap JSON or a NodeMap link below (Markdown ```json fences are stripped automatically)",
     width: "560px",
     footerHtml: '<button type="button" class="code-btn primary" data-act="import">Import JSON</button>',
   });
   modal.body.innerHTML = `<form class="nm-form">
     <label class="nm-form-row">
-      <span>Canvas JSON payload</span>
-      <textarea name="payload" class="nm-import-textarea" rows="10" placeholder='{"schema":"kip-nodemap-canvas","version":1,...}' spellcheck="false" aria-label="Canvas JSON payload"></textarea>
+      <span>Canvas JSON payload or NodeMap link</span>
+      <textarea name="payload" class="nm-import-textarea" rows="10" placeholder='{"schema":"kip-nodemap-canvas","version":1,...} or /#v=...&tab=nodemap&draft=...' spellcheck="false" aria-label="Canvas JSON payload or NodeMap link"></textarea>
     </label>
+    <div class="nm-import-error" role="alert" hidden></div>
   </form>`;
   const form = modal.body.querySelector("form");
   const textarea = form?.querySelector?.("textarea[name='payload']");
+  const errorEl = form?.querySelector?.(".nm-import-error");
   const importBtn = modal.footer?.querySelector?.("[data-act='import']");
+  const setError = (msg) => {
+    if (!errorEl) return;
+    errorEl.textContent = msg || "";
+    errorEl.hidden = !msg;
+  };
   const submit = async () => {
     const raw = textarea?.value ?? "";
+    setError("");
     if (importBtn) importBtn.disabled = true;
     try {
-      const ok = await ctrl.importJSONText?.(raw, { source: "clipboard" });
+      const ok = await ctrl.importJSONText?.(raw, { source: "clipboard", onError: setError });
       if (ok) modal.close();
     } finally {
       if (importBtn && modal.body?.isConnected) importBtn.disabled = false;
     }
   };
+  textarea?.addEventListener?.("input", () => setError(""));
   form?.addEventListener?.("submit", (e) => {
     e.preventDefault();
     submit();

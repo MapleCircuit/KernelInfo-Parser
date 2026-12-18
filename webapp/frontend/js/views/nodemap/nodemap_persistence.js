@@ -10,13 +10,14 @@ import { toast } from "../../components/toast.js";
 import { embedSessionChannel } from "../../utils/embed_mode.js";
 import { resolveColor } from "../../utils/theme.js";
 import { mayCarryTab, tabDragPayload } from "../../utils/tab_drag.js";
+import { parseNodemapLink } from "../../utils/nodemap_links.js";
 import * as M from "./canvas_model.js";
 import { nodeSpecsForTab } from "./nodemap_bridge.js";
 import { PNG_DEFAULT_SCALE, pngSize, svgSize } from "./nodemap_export.js";
 import { LIVE_NODE_TYPES, browserPngEnv, liveNodeRasters } from "./nodemap_png.js";
 import { canvasToDot, canvasToInteractiveHtml, canvasToMermaid } from "./nodemap_export_formats.js";
 import { collectReferencedTabIds, pruneOrphanedTabCanvases } from "./nodemap_library.js";
-import { exportDocument, probeStatuses, saveChildLevel } from "./nodemap_nested.js";
+import { exportDocument, loadNodemapFromLink, probeStatuses, saveChildLevel } from "./nodemap_nested.js";
 import { importDocument, storeOf } from "./nested_store.js";
 
 const SAVE_DELAY_MS = 300;
@@ -556,35 +557,48 @@ export function normalizeImportText(rawText) {
  * Shared validation, deserialization, nested unpacking, and state-loading pipeline for
  * NodeMap JSON imports from files, clipboard reads, paste events, and the fallback modal.
  */
-export async function importCanvasText(ctrl, rawText, { source = "file", gen = ctrl?._disposeGen } = {}) {
+export async function importCanvasText(ctrl, rawText, { source = "file", gen = ctrl?._disposeGen, onError = null } = {}) {
+  const fail = (msg) => {
+    toast.error(msg);
+    onError?.(msg);
+    return false;
+  };
   if (!ctrl || ctrl._disposeGen !== gen) return false;
   const emptyMsg = source === "clipboard" ? "Import failed: clipboard is empty" : "Import failed: file is empty";
   if (typeof rawText !== "string") {
-    toast.error(source === "clipboard" ? emptyMsg : "Import failed: could not read file");
-    return false;
+    return fail(source === "clipboard" ? emptyMsg : "Import failed: could not read file");
   }
   if (rawText.length > MAX_IMPORT_BYTES) {
-    toast.error("Import failed: payload exceeds the 50 MB size limit");
-    return false;
+    return fail("Import failed: payload exceeds the 50 MB size limit");
   }
   const text = normalizeImportText(rawText);
+  const link = parseNodemapLink(rawText) || parseNodemapLink(text);
+  if (link) {
+    const ok = await loadNodemapFromLink(ctrl, link, {
+      record: true,
+      fit: true,
+      clearTabKey: "",
+      showCanvasError: false,
+      onError,
+    });
+    if (!ok || ctrl._disposeGen !== gen) return false;
+    toast.success(`Imported ${ctrl.canvas.nodes.length} nodes and ${ctrl.canvas.edges.length} connections`);
+    return true;
+  }
   if (!text) {
-    toast.error(emptyMsg);
-    return false;
+    return fail(emptyMsg);
   }
   let parsed = null;
   try {
     parsed = JSON.parse(text);
   } catch (err) {
-    toast.error(`Import failed: ${err.message}`);
-    return false;
+    return fail(`Import failed: ${err.message}`);
   }
   // inline nested canvases are unpacked into browser storage (`nested_store.js`)
   const canvas = await importDocument(storeOf(ctrl), parsed, { repo: ctrl.repo || "" });
   if (ctrl._disposeGen !== gen) return false;
   if (!canvas) {
-    toast.error(`Import failed: not a NodeMap canvas (schema "${M.CANVAS_SCHEMA}" version ${M.CANVAS_VERSION})`);
-    return false;
+    return fail(`Import failed: not a NodeMap canvas (schema "${M.CANVAS_SCHEMA}" version ${M.CANVAS_VERSION})`);
   }
   ctrl.loadCanvasDocument(canvas, { record: true, fit: false });
   toast.success(`Imported ${canvas.nodes.length} nodes and ${canvas.edges.length} connections`);

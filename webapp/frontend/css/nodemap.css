@@ -114,6 +114,20 @@
 
 .nm-empty-hint[hidden] { display: none; }
 
+.nm-load-error {
+  margin-top: calc(4px * var(--ui-layout-scale, 1));
+  padding: calc(6px * var(--ui-layout-scale, 1)) calc(10px * var(--ui-layout-scale, 1));
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--accent-red) 45%, var(--border-color));
+  background: color-mix(in srgb, var(--accent-red) 12%, var(--bg-secondary));
+  color: var(--accent-red);
+  font-size: var(--fs-11, 11px);
+  max-width: calc(480px * var(--ui-layout-scale, 1));
+  pointer-events: auto;
+  user-select: text;
+}
+.nm-load-error[hidden] { display: none; }
+
 /* 2. Canvas layer: z tiers groups (1) < wires (2) < nodes (3) < selected (4) < marquee/edit (6+) */
 .nodemap-overlay-layer {
   position: absolute;
@@ -1556,6 +1570,16 @@
   box-sizing: border-box;
   resize: vertical;
 }
+.nm-import-error {
+  padding: calc(8px * var(--ui-layout-scale, 1)) calc(10px * var(--ui-layout-scale, 1));
+  margin-top: calc(8px * var(--ui-layout-scale, 1));
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--accent-red) 45%, var(--border-color));
+  background: color-mix(in srgb, var(--accent-red) 12%, var(--bg-secondary));
+  color: var(--accent-red);
+  font-size: var(--fs-11, 11px);
+}
+.nm-import-error[hidden] { display: none; }
 
 /* 17. Tour Frame Export (PNG Sequence) */
 .nm-tour-export-bar {

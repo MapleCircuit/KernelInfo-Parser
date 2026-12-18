@@ -5,7 +5,7 @@
 import { sessionManager } from "../session_manager.js";
 import { state } from "../state.js";
 import { toast } from "./toast.js";
-import { escapeHtml } from "./modal.js";
+import { escapeHtml, openModal } from "./modal.js";
 import { exportSessionDialog, importSessionDialog } from "./session_transfer_ui.js";
 
 function formatRelativeTime(timestamp) {
@@ -296,4 +296,103 @@ export function showSessionPickerModal({ allowClose = false, onSelect = null } =
 
   renderModalContent();
   document.body.appendChild(backdrop);
+}
+
+/**
+ * Prompt the user to choose which workspace session should receive a newly opened NodeMap link tab.
+ * Lists all existing sessions, clearly marks the default session, and provides Cancel leaving tabs untouched.
+ * Resolves to the chosen `sessionId`, or `null` if canceled.
+ */
+export function promptNodemapSessionTarget({
+  sessions = [],
+  defaultSessionId = "",
+  activeSessionId = state.currentSessionId || sessionManager.activeSessionId || "",
+  link = null,
+  openModalFn = openModal,
+  registerCancel = null,
+} = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    const targetDesc = link?.draftId
+      ? `draft ${link.draftId}`
+      : (link?.canvasId ? `canvas ${link.canvasId}` : "NodeMap link");
+    const modal = openModalFn({
+      title: "Open NodeMap in Session",
+      subtitle: `Choose which workspace session should receive ${targetDesc}.`,
+      width: "540px",
+      className: "nodemap-session-picker",
+      onClose: () => finish(null),
+    });
+
+    const cancelBtn = modal.footer?.querySelector?.(".ki-modal-close");
+    if (cancelBtn) cancelBtn.textContent = "Cancel";
+
+    const list = Array.isArray(sessions) ? sessions : [];
+    const cardsHtml = list.map((s) => {
+      const isDefault = Boolean(defaultSessionId && s.id === defaultSessionId);
+      const isCurrent = Boolean(activeSessionId && s.id === activeSessionId);
+      const tabCount = Number(s.tabCount) || 0;
+      const badges = [
+        isDefault ? '<span class="session-card-badge">Default</span>' : "",
+        isCurrent ? '<span class="session-card-badge">Current</span>' : "",
+      ].filter(Boolean).join("");
+      return `
+        <div class="session-card ${isCurrent ? "current-session" : ""}" data-session-id="${escapeHtml(s.id)}">
+          <div class="session-card-main">
+            <div class="session-card-header">
+              <div class="session-card-name-group">
+                <span class="session-card-name">${escapeHtml(s.name || "Unnamed Session")}</span>
+                ${badges}
+              </div>
+              <span class="session-card-time">${formatRelativeTime(s.updatedAt)}</span>
+            </div>
+            <div class="session-card-meta">
+              <span class="session-meta-tag">Ref: ${escapeHtml(s.version || "v3.0")}</span>
+              ${s.repo ? `<span class="session-meta-tag">Repo: ${escapeHtml(s.repo)}</span>` : ""}
+              <span class="session-meta-tag">${tabCount} tab${tabCount === 1 ? "" : "s"}</span>
+            </div>
+          </div>
+          <div class="session-card-actions">
+            <button type="button" class="session-btn session-btn-open" data-choose-session="${escapeHtml(s.id)}">Open here</button>
+          </div>
+        </div>`;
+    }).join("");
+
+    modal.body.innerHTML = `<div class="session-modal-list">${cardsHtml}</div>`;
+
+    const choose = (sid) => {
+      if (settled) return;
+      settled = true;
+      modal.close();
+      resolve(sid);
+    };
+
+    modal.body.querySelectorAll?.("[data-choose-session]")?.forEach?.((btn) => {
+      btn.onclick = (e) => {
+        e?.stopPropagation?.();
+        choose(btn.dataset.chooseSession);
+      };
+    });
+    modal.body.querySelectorAll?.(".session-card")?.forEach?.((card) => {
+      card.onclick = (e) => {
+        if (e?.target?.closest?.("button")) return;
+        choose(card.dataset.sessionId);
+      };
+    });
+
+    if (typeof registerCancel === "function") {
+      registerCancel(() => {
+        if (settled) return;
+        settled = true;
+        modal.close();
+        resolve(null);
+      });
+    }
+  });
 }

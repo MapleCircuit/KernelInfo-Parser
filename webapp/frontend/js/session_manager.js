@@ -557,6 +557,22 @@ class SessionManager {
     return index.find((s) => s.id === sessionId) || null;
   }
 
+  /**
+   * Identify the workspace's default session (`"Default Session"` when present, else the earliest-created session).
+   */
+  getDefaultSessionMeta() {
+    const index = this.getSessionsIndex();
+    if (!index.length) return null;
+    const namedDefault = index.filter((s) => s && s.name === "Default Session");
+    const pool = namedDefault.length ? namedDefault : index;
+    return pool.reduce((best, cur) => {
+      if (!best) return cur;
+      const bestTime = best.createdAt ?? Number.MAX_SAFE_INTEGER;
+      const curTime = cur.createdAt ?? Number.MAX_SAFE_INTEGER;
+      return curTime < bestTime ? cur : best;
+    }, null);
+  }
+
   getSessionsIndex() {
     // An embed shell lists no workspace session (and never migrates or writes the index)
     if (this.embedded) return [];

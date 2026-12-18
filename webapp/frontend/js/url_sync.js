@@ -17,7 +17,11 @@
  * pane would discard the view that reported it.
  */
 import { state } from "./state.js";
+import { sessionManager } from "./session_manager.js";
+import { openWorkspaceSession, promptNodemapSessionTarget } from "./components/session_modal.js";
 import { canBeVersionlessTab, hashRepo, isAlwaysVersionlessTab, routeKeys, tabRoute } from "./tab_routes.js";
+import { isEmbedMode } from "./utils/embed_mode.js";
+import { parseNodemapLink } from "./utils/nodemap_links.js";
 import { isTabFeatureEnabled } from "./utils/projects.js";
 
 /** Compare rename searches from `rn=<similarity>:<directory>` entries (applied in order; empty dir = whole tree). */
@@ -47,6 +51,9 @@ class UrlSynchronizer {
     // repository the tab opens in (that one when configured, else "" = the active tab's) and its default
     // revision for an address without `v=`. No tab is closed and nothing is asked.
     this.repoHandler = null;
+    this.nodemapSessionPromptHandler = null;
+    this._nodemapPromptSeq = 0;
+    this._cancelPendingNodemapPrompt = null;
 
     // Listen to browser popstate (Back/Forward navigation)
     window.addEventListener("popstate", (e) => this.handlePopState(e));
@@ -88,10 +95,19 @@ class UrlSynchronizer {
     this.noticeHandler = typeof fn === "function" ? fn : null;
   }
 
+  /** Install an optional session-prompt handler for opening NodeMap links when tabs are already open. */
+  setNodemapSessionPromptHandler(fn) {
+    this.nodemapSessionPromptHandler = typeof fn === "function" ? fn : null;
+  }
+
   /** Apply an address (or, without one, write the active tab's): a tab of the project its `repo=` names. */
   applyAddress(hash, done = null) {
-    if (hash) this.applyHash(hash);
-    else this.updateHashFromState();
+    if (hash) {
+      const result = this.applyHash(hash, done);
+      if (result && result.pending) return;
+    } else {
+      this.updateHashFromState();
+    }
     done?.();
   }
 
@@ -145,6 +161,8 @@ class UrlSynchronizer {
       return;
     }
 
+    this._abortPendingNodemapPrompt();
+
     const targetSnapshot = e.state;
     if (!targetSnapshot || !targetSnapshot.kipSnapshot) {
       this.justPoppedState = true;
@@ -195,7 +213,7 @@ class UrlSynchronizer {
       "listCollapsed", "queryHelp", "threadId", "messageId", "sid", "subthread", "listMode", "section",
       "secId", "person", "role", "sort", "versionA", "versionB", "mode",
       "statuses", "kconfigQuery", "kconfigStatuses", "renameSearches", "apiKinds", "apiStatuses", "apiQuery", "apiArch",
-      "canvasId", "tourId",
+      "canvasId", "draftId", "tourId",
       ...routeKeys()
     ];
 
@@ -358,6 +376,7 @@ class UrlSynchronizer {
           manSection: t.manSection,
           manQuery: t.manQuery,
           canvasId: t.canvasId,
+          draftId: t.draftId,
           tourId: t.tourId,
           renameSearches: t.renameSearches ? JSON.parse(JSON.stringify(t.renameSearches)) : undefined,
           ...Object.fromEntries((tabRoute(t.type)?.keys || []).filter((k) => t[k] !== undefined)
@@ -378,14 +397,135 @@ class UrlSynchronizer {
     };
   }
 
-  applyHash(hash) {
-    if (!hash) return;
+  _openNodemapFromParams(params, link = null) {
+    const v = params.get("v");
+    const { repo, version: repoDefault } = this.resolveRepo(params);
+    const foreign = Boolean(repo) && repo !== state.activeRepo();
+    const ver = v || (foreign ? repoDefault || "HEAD" : state.currentVersion);
+    const targetRepo = repo || state.activeRepo();
+    if (!isTabFeatureEnabled(targetRepo, "nodemap")) {
+      this.noticeHandler?.(`Feature 'nodemap' is disabled for project '${targetRepo || "current"}'; opening Explorer instead`);
+      state.openTab({ ...(repo ? { repo } : {}), type: "explorer", title: `Explorer ${ver ? ver : ""}`.trim(), path: params.get("dir") || "", version: ver, forceNew: true });
+      return;
+    }
+    if (v) state.setSelectedVersion(v);
+    const canvasId = (link?.canvasId ?? params.get("canvas") ?? "").trim();
+    const draftId = (link?.draftId ?? params.get("draft") ?? "").trim();
+    const tourId = (link?.tourId ?? params.get("tour") ?? "").trim();
+    state.openTab({
+      ...(repo ? { repo } : {}),
+      type: "nodemap",
+      title: "NodeMap Canvas",
+      version: ver,
+      ...(canvasId ? { canvasId } : { canvasId: "" }),
+      ...(draftId ? { draftId } : { draftId: "" }),
+      ...(tourId ? { tourId } : { tourId: "" }),
+      ...(canvasId || draftId ? { forceNew: true } : {}),
+    });
+  }
+
+  _placeNodemapLinkInSession(targetSessionId, params, link) {
+    if (targetSessionId) {
+      if (targetSessionId !== state.currentSessionId) {
+        if (!openWorkspaceSession(targetSessionId)) return false;
+      }
+    } else if (!state.currentSessionId && !sessionManager.embedded) {
+      const emptyPanes = [{ id: "pane-1", activeTabId: null, tabs: [] }];
+      const created = sessionManager.createSession({
+        name: "Default Session",
+        version: link.version || state.currentVersion || "v3.0",
+        repo: link.repo || state.currentRepo || "",
+        panes: emptyPanes,
+      });
+      if (created) state.adoptSession(created);
+    }
+    this._openNodemapFromParams(params, link);
+    return true;
+  }
+
+  _abortPendingNodemapPrompt() {
+    if (!this._cancelPendingNodemapPrompt) return;
+    this._nodemapPromptSeq += 1;
+    const cancelPrev = this._cancelPendingNodemapPrompt;
+    this._cancelPendingNodemapPrompt = null;
+    cancelPrev();
+  }
+
+  applyHash(hash, done = null) {
+    if (!hash) return null;
+
+    this._abortPendingNodemapPrompt();
+
+    const params = new URLSearchParams(hash);
+    const tabType = params.get("tab") || "code";
+    const nodemapLink = parseNodemapLink(hash);
+
+    if (nodemapLink && !isEmbedMode()) {
+      const openTabCount = state.panes.reduce((sum, p) => sum + (p.tabs?.length || 0), 0);
+      if (openTabCount === 0) {
+        const defaultMeta = !sessionManager.embedded ? sessionManager.getDefaultSessionMeta() : null;
+        const targetSessionId = defaultMeta?.id || state.currentSessionId || "";
+        this.isUpdatingFromHash = true;
+        try {
+          this._placeNodemapLinkInSession(targetSessionId, params, nodemapLink);
+        } finally {
+          this.isUpdatingFromHash = false;
+        }
+        this.updateHashFromState();
+        return null;
+      }
+
+      const seq = ++this._nodemapPromptSeq;
+      let sessions = !sessionManager.embedded ? sessionManager.getSessionsIndex() : [];
+      if (!sessions.length) {
+        sessions = [{
+          id: state.currentSessionId || "__default__",
+          name: state.currentSessionName || "Default Session",
+          version: state.currentVersion || "v3.0",
+          repo: state.currentRepo || "",
+          tabCount: openTabCount,
+        }];
+      }
+      const defaultSessionId = (!sessionManager.embedded ? sessionManager.getDefaultSessionMeta()?.id : "") || sessions[0]?.id || "";
+      const promptFn = this.nodemapSessionPromptHandler || promptNodemapSessionTarget;
+      Promise.resolve().then(() => promptFn({
+        sessions,
+        defaultSessionId,
+        activeSessionId: state.currentSessionId || "",
+        link: nodemapLink,
+        registerCancel: (fn) => {
+          if (seq === this._nodemapPromptSeq) this._cancelPendingNodemapPrompt = fn;
+          else fn?.();
+        },
+      })).then((chosenId) => {
+        if (seq !== this._nodemapPromptSeq) return;
+        this._cancelPendingNodemapPrompt = null;
+        if (chosenId) {
+          this.isUpdatingFromHash = true;
+          let placed = false;
+          try {
+            placed = this._placeNodemapLinkInSession(chosenId === "__default__" ? "" : chosenId, params, nodemapLink);
+          } finally {
+            this.isUpdatingFromHash = false;
+          }
+          if (placed) this.updateHashFromState();
+          else this.updateHashFromState({ replace: true });
+        } else {
+          this.updateHashFromState({ replace: true });
+        }
+        done?.();
+      }, () => {
+        if (seq !== this._nodemapPromptSeq) return;
+        this._cancelPendingNodemapPrompt = null;
+        this.updateHashFromState({ replace: true });
+        done?.();
+      });
+      return { pending: true };
+    }
 
     this.isUpdatingFromHash = true;
     try {
-      const params = new URLSearchParams(hash);
       const v = params.get("v");
-      const tabType = params.get("tab") || "code";
       const file = params.get("file");
       // line=<a> or line=<a>-<b> (a selected range, G06); a reversed range is normalized
       const lineSpec = /^(\d+)(?:-(\d+))?$/.exec(params.get("line") || "");
@@ -458,17 +598,7 @@ class UrlSynchronizer {
           version: ver
         });
       } else if (tabType === "nodemap") {
-        const canvasId = (params.get("canvas") || "").trim();
-        const draftId = (params.get("draft") || "").trim();
-        const tourId = (params.get("tour") || "").trim();
-        open({
-          type: "nodemap",
-          title: "NodeMap Canvas",
-          version: ver,
-          ...(canvasId ? { canvasId } : { canvasId: "" }),
-          ...(draftId ? { draftId } : { draftId: "" }),
-          ...(tourId ? { tourId } : { tourId: "" }),
-        });
+        this._openNodemapFromParams(params);
       } else if (tabType === "mail") {
         const sidVal = parseInt(params.get("sid") || "0", 10) || 0;
         open({

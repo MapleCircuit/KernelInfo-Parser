@@ -76,6 +76,7 @@ if (typeof globalThis.window === "undefined") {
   });
   globalThis.addEventListener = win.addEventListener.bind(win);
   globalThis.removeEventListener = win.removeEventListener.bind(win);
+  globalThis.dispatchEvent = win.dispatchEvent.bind(win);
   if (typeof globalThis.CustomEvent === "undefined") {
     globalThis.CustomEvent = class CustomEvent extends Event {
       constructor(type, init = {}) { super(type); this.detail = init.detail; }

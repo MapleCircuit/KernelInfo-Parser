@@ -12,6 +12,7 @@ import { state } from "../../state.js";
 import { toast } from "../../components/toast.js";
 import { showChangePreview } from "../../components/change_preview.js";
 import { escapeHtml, openModal } from "../../components/modal.js";
+import { parseNodemapLink } from "../../utils/nodemap_links.js";
 import * as M from "./canvas_model.js";
 import { listNamedCanvases } from "./nodemap_library.js";
 import { resolveColor, resolveFont } from "../../utils/theme.js";
@@ -575,74 +576,192 @@ export async function unpackInPlace(ctrl) {
   return true;
 }
 
-async function _mountRemoteCanvas(ctrl, res, label, { tourId = "", clearTabKey = "" } = {}) {
+async function _mountRemoteCanvas(ctrl, res, label, { tourId = "", clearTabKey = "", record = false, fit = true } = {}) {
   const doc = await importDocument(storeOf(ctrl), res?.canvas, { repo: ctrl.repo || "" });
-  if (!doc) {
-    toast.error?.(`${label} is empty or invalid`);
-    return false;
+  if (!doc) return { ok: false, message: `${label} is empty or invalid` };
+  if (Array.isArray(res?.warnings) && res.warnings.length) {
+    toast.warning?.(`${res.warnings.length} nested reference warning${res.warnings.length === 1 ? "" : "s"} in ${label}: unresolved nested nodes were left unset`);
   }
-  if (Array.isArray(res?.warnings) && res.warnings.length) toast.warning?.(`${res.warnings.length} nested reference warning${res.warnings.length === 1 ? "" : "s"} in ${label}: unresolved nested nodes were left unset`);
-  if (ctrl.tab && res?.name) {
-    ctrl.tab.title = String(res.name);
-    state.updateTabState?.(ctrl.tab.id, { title: ctrl.tab.title });
-  }
+  ctrl._remoteLoadError = "";
   resetNav(ctrl);
-  const ok = ctrl.loadCanvasDocument(doc, { record: false, fit: true });
-  if (ok) {
-    ctrl.renderBreadcrumbs?.();
-    if (clearTabKey && ctrl.tab?.[clearTabKey]) {
+  const ok = ctrl.loadCanvasDocument(doc, { record, fit });
+  if (!ok) return { ok: false, message: `${label} could not be mounted` };
+  ctrl.renderBreadcrumbs?.();
+  if (ctrl.tab) {
+    const patch = {};
+    if (res?.name) {
+      ctrl.tab.title = String(res.name);
+      patch.title = ctrl.tab.title;
+    }
+    if (clearTabKey && ctrl.tab[clearTabKey]) {
       ctrl.tab[clearTabKey] = "";
-      state.updateTabState?.(ctrl.tab.id, { [clearTabKey]: "" });
+      patch[clearTabKey] = "";
+    }
+    if (Object.keys(patch).length && ctrl.tab.id) {
+      state.updateTabState?.(ctrl.tab.id, patch);
     }
   }
   const targetTour = String(tourId || ctrl.tab?.tourId || "").trim();
-  if (ok && targetTour && Array.isArray(ctrl.canvas?.tours) && ctrl.canvas.tours.some((t) => t.id === targetTour)) {
+  if (targetTour && Array.isArray(ctrl.canvas?.tours) && ctrl.canvas.tours.some((t) => t.id === targetTour)) {
     ctrl.tourPlayer?.start?.(targetTour);
   }
-  return ok;
+  return { ok: true, message: "" };
+}
+
+async function _loadRemoteCanvas(ctrl, {
+  trackKey,
+  id,
+  kindWord,
+  labelPrefix,
+  defaultClearKey,
+  fetchFn,
+  tourId = "",
+  record = false,
+  fit = true,
+  clearTabKey = defaultClearKey,
+  showCanvasError = true,
+  onError = null,
+}) {
+  const cleanId = String(id || "").trim();
+  if (!cleanId) return false;
+  const gen = ctrl._disposeGen;
+  ctrl[trackKey] = cleanId;
+  ctrl._storeLoading = true;
+  if (showCanvasError) {
+    ctrl._remoteLoadError = "";
+    ctrl.renderHintState?.();
+  }
+  const reportFailure = (msg) => {
+    if (ctrl[trackKey] === cleanId) ctrl[trackKey] = "";
+    toast.error?.(msg);
+    onError?.(msg);
+    if (showCanvasError) {
+      ctrl._remoteLoadError = msg;
+      if (clearTabKey && ctrl.tab?.[clearTabKey]) {
+        ctrl.tab[clearTabKey] = "";
+        if (ctrl.tab.id) state.updateTabState?.(ctrl.tab.id, { [clearTabKey]: "" });
+      }
+      ctrl.renderHintState?.();
+    }
+  };
+  try {
+    const res = await fetchFn(cleanId);
+    if (ctrl._disposeGen !== gen || ctrl[trackKey] !== cleanId) return false;
+    const mounted = await _mountRemoteCanvas(ctrl, res, `${labelPrefix} "${cleanId}"`, {
+      tourId,
+      clearTabKey,
+      record,
+      fit,
+    });
+    if (!mounted.ok) {
+      reportFailure(mounted.message);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    if (ctrl._disposeGen !== gen) return false;
+    reportFailure(`Failed to load ${kindWord} "${cleanId}": ${err?.message || err}`);
+    return false;
+  } finally {
+    ctrl._storeLoading = false;
+    if (showCanvasError) ctrl.renderHintState?.();
+  }
 }
 
 /**
  * Load a read-only server canvas (`GET`, inline document) into the tab as a LOCAL copy: every inline
  * nested canvas is unpacked into local storage; later edits never reach the server.
  */
-export async function loadServerCanvas(ctrl, canvasId, { tourId = "" } = {}) {
-  const cid = String(canvasId || "").trim();
-  if (!cid) return false;
-  ctrl._loadedServerCanvasId = cid;
-  ctrl._storeLoading = true;
-  try {
-    const res = await clientOf(ctrl).getNodemapCanvas(cid);
-    if (ctrl._loadedServerCanvasId !== cid) return false;
-    return await _mountRemoteCanvas(ctrl, res, `Canvas "${cid}"`, { tourId, clearTabKey: "canvasId" });
-  } catch (err) {
-    if (ctrl._loadedServerCanvasId === cid) ctrl._loadedServerCanvasId = "";
-    toast.error?.(`Failed to load canvas "${cid}": ${err?.message || err}`);
-    return false;
-  } finally {
-    ctrl._storeLoading = false;
-  }
+export async function loadServerCanvas(ctrl, canvasId, {
+  tourId = "",
+  record = false,
+  fit = true,
+  clearTabKey = "canvasId",
+  showCanvasError = true,
+  client = null,
+  onError = null,
+} = {}) {
+  const apiClient = client || clientOf(ctrl);
+  return _loadRemoteCanvas(ctrl, {
+    trackKey: "_loadedServerCanvasId",
+    id: canvasId,
+    kindWord: "canvas",
+    labelPrefix: "Canvas",
+    defaultClearKey: "canvasId",
+    fetchFn: (cid) => apiClient.getNodemapCanvas(cid),
+    tourId,
+    record,
+    fit,
+    clearTabKey,
+    showCanvasError,
+    onError,
+  });
 }
 
 /**
  * Load an ephemeral MCP NodeMap draft (`GET /webapi/nodemap/drafts/{draft_id}`) into the tab as a LOCAL copy.
  */
-export async function loadDraftCanvas(ctrl, draftId, { tourId = "" } = {}) {
-  const did = String(draftId || "").trim();
-  if (!did) return false;
-  ctrl._loadedDraftId = did;
-  ctrl._storeLoading = true;
-  try {
-    const res = await clientOf(ctrl).getNodemapDraft(did);
-    if (ctrl._loadedDraftId !== did) return false;
-    return await _mountRemoteCanvas(ctrl, res, `Draft "${did}"`, { tourId, clearTabKey: "draftId" });
-  } catch (err) {
-    if (ctrl._loadedDraftId === did) ctrl._loadedDraftId = "";
-    toast.error?.(`Failed to load draft "${did}": ${err?.message || err}`);
-    return false;
-  } finally {
-    ctrl._storeLoading = false;
+export async function loadDraftCanvas(ctrl, draftId, {
+  tourId = "",
+  record = false,
+  fit = true,
+  clearTabKey = "draftId",
+  showCanvasError = true,
+  client = null,
+  onError = null,
+} = {}) {
+  const apiClient = client || clientOf(ctrl);
+  return _loadRemoteCanvas(ctrl, {
+    trackKey: "_loadedDraftId",
+    id: draftId,
+    kindWord: "draft",
+    labelPrefix: "Draft",
+    defaultClearKey: "draftId",
+    fetchFn: (did) => apiClient.getNodemapDraft(did),
+    tourId,
+    record,
+    fit,
+    clearTabKey,
+    showCanvasError,
+    onError,
+  });
+}
+
+/**
+ * Load a parsed NodeMap link (`{ draftId, canvasId, version, repo, tourId }`) or raw link string
+ * into `ctrl` using its API client (scoped to `link.repo` when provided).
+ */
+export async function loadNodemapFromLink(ctrl, linkOrText, {
+  record = true,
+  fit = true,
+  clearTabKey = "",
+  showCanvasError = false,
+  onError = null,
+} = {}) {
+  const link = typeof linkOrText === "string" ? parseNodemapLink(linkOrText) : linkOrText;
+  if (!link || (!link.draftId && !link.canvasId)) return false;
+  const base = clientOf(ctrl);
+  const client = link.repo && typeof base?.forRepo === "function" ? base.forRepo(link.repo) : base;
+  if (link.draftId) {
+    return loadDraftCanvas(ctrl, link.draftId, {
+      tourId: link.tourId || "",
+      record,
+      fit,
+      clearTabKey,
+      showCanvasError,
+      client,
+      onError,
+    });
   }
+  return loadServerCanvas(ctrl, link.canvasId, {
+    tourId: link.tourId || "",
+    record,
+    fit,
+    clearTabKey,
+    showCanvasError,
+    client,
+    onError,
+  });
 }
 
 /** Self-contained JSON document of the open level (children re-inlined) and the warnings of the export. */

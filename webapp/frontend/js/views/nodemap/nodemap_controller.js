@@ -168,6 +168,7 @@ export class NodeMapController {
     this.keepAlive = true;
     this.hidden = false;
     this.tabLive = new Map(); // tab node id -> live frame record (nodemap_tab_sync.js liveOf())
+    this._remoteLoadError = "";
     this._storeLoading = false;
     this.channelFactory = (name) => (typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(name) : null);
     this.kconfigSource = {
@@ -248,7 +249,7 @@ export class NodeMapController {
     this.searchBar.mount(this.wrapEl);
     this.tourPlayer.mount(this.wrapEl);
     this.subscribe();
-    this._seededAtMount = Boolean(Array.isArray(tabData?.initialNodes) || tabData?.initialCanvas || tabData?.canvasId);
+    this._seededAtMount = Boolean(Array.isArray(tabData?.initialNodes) || tabData?.initialCanvas || tabData?.canvasId || tabData?.draftId);
     this._incomingAtMount = this._seededAtMount ? [] : this.consumeIncoming(tabData);
     if (this._seededAtMount) this.consumeIncoming(tabData);
     this.applyTransform();
@@ -392,6 +393,7 @@ export class NodeMapController {
     this.zoomLabel = null;
     this.hintEl = null;
     this.breadcrumbsEl = null;
+    this._remoteLoadError = "";
   }
 
   subscribe() {
@@ -660,12 +662,14 @@ export class NodeMapController {
     const added = [];
     let seeded = false;
     if (tab.canvasId && tab.canvasId !== this._loadedServerCanvasId) {
+      this._seededAtMount = true;
       seeded = true;
       this.loadServerCanvas(tab.canvasId, { tourId: tab.tourId || "" });
     } else if (tab.canvasId && tab.canvasId === this._loadedServerCanvasId && tab.tourId && this.tourPlayer?.tourId !== tab.tourId) {
       this.tourPlayer?.start?.(tab.tourId);
     }
     if (tab.draftId && tab.draftId !== this._loadedDraftId) {
+      this._seededAtMount = true;
       seeded = true;
       this.loadDraftCanvas(tab.draftId, { tourId: tab.tourId || "" });
     } else if (tab.draftId && tab.draftId === this._loadedDraftId && tab.tourId && this.tourPlayer?.tourId !== tab.tourId) {
@@ -843,8 +847,9 @@ export class NodeMapController {
           </div>
           <div class="nm-breadcrumbs" hidden></div>
           <div class="nm-empty-hint" hidden>
-            <b>Empty canvas</b>
-            <span>+ Add Node, double-click to write a note, or use “Send to NodeMap” in source, man page and tab menus.</span>
+            <b class="nm-empty-title">Empty canvas</b>
+            <div class="nm-load-error" role="alert" hidden></div>
+            <span class="nm-empty-desc">+ Add Node, double-click to write a note, or use “Send to NodeMap” in source, man page and tab menus.</span>
             <div class="nm-empty-actions">
               <button type="button" class="code-btn" data-empty="template">Use Kernel Template…</button>
               <button type="button" class="code-btn" data-empty="library">Open Library…</button>
@@ -1434,7 +1439,7 @@ export class NodeMapController {
     this.tourPlayer?.applyHighlights?.();
     this.minimap?.render();
     this.renderBreadcrumbs();
-    if (this.hintEl) this.hintEl.hidden = this.canvas.nodes.length > 0;
+    this.renderHintState();
     this.trackHistory({ record, coalesce, coalesceEnd, absorb: absorb || (fitted && !record) });
     if (inspector) this.renderInspector();
     if (save || fitted) {
@@ -2332,9 +2337,42 @@ export class NodeMapController {
   onInspectorInput(e, final) { return onInspectorInput(this, e, final); }
   onInspectorClick(e) { return onInspectorClick(this, e); }
 
+  renderHintState() {
+    if (!this.hintEl) return;
+    const empty = !this.canvas?.nodes?.length;
+    this.hintEl.hidden = !empty;
+    if (!empty) return;
+    const titleEl = this.hintEl.querySelector?.(".nm-empty-title");
+    const descEl = this.hintEl.querySelector?.(".nm-empty-desc");
+    const errEl = this.hintEl.querySelector?.(".nm-load-error");
+    if (this._remoteLoadError) {
+      if (titleEl) titleEl.textContent = "Could not load NodeMap";
+      if (errEl) {
+        errEl.textContent = this._remoteLoadError;
+        errEl.hidden = false;
+      }
+      if (descEl) descEl.textContent = "You can start from a template, open the canvas library, or add nodes manually.";
+    } else if (this._storeLoading) {
+      if (titleEl) titleEl.textContent = "Loading NodeMap…";
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.hidden = true;
+      }
+      if (descEl) descEl.textContent = "Fetching canvas payload…";
+    } else {
+      if (titleEl) titleEl.textContent = "Empty canvas";
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.hidden = true;
+      }
+      if (descEl) descEl.textContent = "+ Add Node, double-click to write a note, or use “Send to NodeMap” in source, man page and tab menus.";
+    }
+  }
+
   loadCanvasDocument(doc, { record = true, fit = true } = {}) {
     const canvas = M.normalizeCanvas(doc);
     if (!canvas) return false;
+    this._remoteLoadError = "";
     if (record && this.subMapPath?.length && this.rootCanvas) {
       this.history.reset(M.structuralSnapshot(this.rootCanvas));
     }
@@ -2355,6 +2393,8 @@ export class NodeMapController {
   loadServerCanvas(canvasId, opts = {}) { return Nested.loadServerCanvas(this, canvasId, opts); }
   /** Ephemeral MCP draft -> local copy in this tab (`nodemap_nested.js: loadDraftCanvas`). */
   loadDraftCanvas(draftId, opts = {}) { return Nested.loadDraftCanvas(this, draftId, opts); }
+  /** Parsed or raw NodeMap link -> local copy in this tab (`nodemap_nested.js: loadNodemapFromLink`). */
+  loadNodemapLink(linkOrText, opts = {}) { return Nested.loadNodemapFromLink(this, linkOrText, opts); }
 
   svgOptions({ foreign = true } = {}) {
     return {
