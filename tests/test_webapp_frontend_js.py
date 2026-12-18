@@ -77,8 +77,17 @@ class TestFrontendJs(unittest.TestCase):
         delegation, sessionStorage loop guard, api.js transports, sw.js never caching challenge pages)."""
         suite = JS_TESTS / "challenge_recovery.test.mjs"
         self.assertTrue(suite.is_file(), f"Missing {suite}")
-        res = subprocess.run([self.node, "--test", "--test-timeout=60000", str(suite)], capture_output=True,
-                             text=True, check=False, timeout=120, cwd=str(ROOT))
+        res = subprocess.run([self.node, "--test", "--test-timeout=60000", str(suite)],
+                             capture_output=True, text=True, check=False, timeout=120, cwd=str(ROOT))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertRegex(res.stdout, r"# fail 0")
+
+    def test_reachability_probe_js_suite(self) -> None:
+        """Reachability probe gate JS tests pass (sync probe, AbortError skip, coalescing, cooldown, logging)."""
+        suite = JS_TESTS / "reachability_probe.test.mjs"
+        self.assertTrue(suite.is_file(), f"Missing {suite}")
+        res = subprocess.run([self.node, "--test", "--test-timeout=60000", str(suite)],
+                             capture_output=True, text=True, check=False, timeout=120, cwd=str(ROOT))
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertRegex(res.stdout, r"# fail 0")
 

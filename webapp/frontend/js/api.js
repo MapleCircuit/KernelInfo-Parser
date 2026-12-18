@@ -15,6 +15,115 @@ import { blameQuery, formatBlameOpts } from "./views/code_view/blame_options.js"
 const HEARTBEAT_UP_MS = 60000;
 const HEARTBEAT_DOWN_MS = 5000;
 const HEARTBEAT_TIMEOUT_MS = 5000;
+// After a successful reachability probe, suppress redundant probes on additional failures briefly.
+export const PROBE_SUCCESS_COOLDOWN_MS = 2500;
+export const API_LOG_PREFIX = "[KernelInfo API]";
+const ERROR_BODY_SNIPPET_LEN = 300;
+const SENSITIVE_QUERY_PARAM_RE = /^(?:token|access[-_]?token|refresh[-_]?token|id[-_]?token|auth|authorization|api[-_]?key|apikey|key|secret|client[-_]?secret|password|passwd|pwd|cookie|session[-_]?id|csrf[-_]?token|xsrf[-_]?token|sig|signature|jwt|bearer|credential|credentials|private[-_]?key)$/i;
+
+/** Collapse whitespace, redact obvious secret patterns, and truncate response snippets for logging. */
+function truncateSnippet(rawText, maxLen = ERROR_BODY_SNIPPET_LEN) {
+  if (rawText === null || rawText === undefined) return "";
+  const cleaned = redactSensitiveText(String(rawText).replace(/\s+/g, " ").trim());
+  if (!cleaned) return "";
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned;
+}
+
+/** Redact common secret/credential shapes from logged text (never touches caller payloads). */
+function redactSensitiveText(text) {
+  if (!text) return "";
+  return String(text)
+    .replace(/(bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
+    .replace(/((?:authorization|proxy-authorization|set-cookie|cookie)\s*:\s*)[^;\r\n,]+/gi, "$1[REDACTED]")
+    .replace(/((?:api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|token|secret|password|passwd|pwd|session[-_]?id|csrf[-_]?token|xsrf[-_]?token)\s*[=:]\s*["']?)[^\s"',;&}]+/gi, "$1[REDACTED]");
+}
+
+/** Strip/redact sensitive query parameters from a URL before emitting it to console.error. */
+export function sanitizeLogUrl(rawUrl) {
+  const input = String(rawUrl || "");
+  if (!input) return "";
+  try {
+    const isAbsolute = /^[a-z][a-z0-9+.-]*:\/\//i.test(input);
+    const parsed = new URL(input, "http://localhost");
+    for (const name of [...parsed.searchParams.keys()]) {
+      if (SENSITIVE_QUERY_PARAM_RE.test(name)) {
+        parsed.searchParams.set(name, "[REDACTED]");
+      }
+    }
+    const query = parsed.searchParams.toString();
+    const pathAndQuery = `${parsed.pathname}${query ? `?${query}` : ""}`;
+    return isAbsolute ? `${parsed.origin}${pathAndQuery}` : pathAndQuery;
+  } catch {
+    return input.replace(/#.*$/, "").replace(/([?&](?:token|access[-_]?token|refresh[-_]?token|id[-_]?token|auth|authorization|api[-_]?key|apikey|key|secret|password|passwd|pwd|cookie|session[-_]?id|csrf[-_]?token|xsrf[-_]?token|sig|signature|jwt|bearer)=)[^&]*/gi, "$1[REDACTED]");
+  }
+}
+
+/** True only for API requests eligible to trigger a /webapi/sync reachability probe (never static or /webapi/sync). */
+export function isApiProbeEligibleUrl(rawUrl, baseUrl = "") {
+  try {
+    const parsed = new URL(String(rawUrl || ""), "http://localhost");
+    let pathname = parsed.pathname;
+    if (baseUrl) {
+      const base = new URL(String(baseUrl), "http://localhost");
+      const basePath = base.pathname.replace(/\/+$/, "");
+      if (basePath && basePath !== "/" && pathname.startsWith(`${basePath}/`)) {
+        pathname = pathname.slice(basePath.length);
+      }
+    }
+    if (!pathname.startsWith("/webapi/")) return false;
+    if (pathname === "/webapi/sync" || pathname.startsWith("/webapi/sync/")) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Clone a Response-like object only if supported and not disturbed. */
+function safeClone(response) {
+  if (!response || typeof response.clone !== "function" || response.bodyUsed) return null;
+  try {
+    return response.clone();
+  } catch {
+    return null;
+  }
+}
+
+/** Safely read a truncated body snippet without breaking caller response consumption. */
+async function readBodySnippet(response, maxLen = ERROR_BODY_SNIPPET_LEN) {
+  if (!response) return "";
+  try {
+    if (response.type === "opaque") return "";
+    const reader = safeClone(response) || (typeof response.text === "function" && !response.bodyUsed ? response : null);
+    if (!reader) return "";
+    return truncateSnippet(await reader.text(), maxLen);
+  } catch {
+    return "";
+  }
+}
+
+/** Emit a consistent console.error entry for non-abort API failures and failed sync probes. */
+function logApiError({ method = "GET", url = "", status = null, error = null, bodySnippet = "", probe = "sync-probe-self", probeOutcome = null }) {
+  const cleanMethod = String(method || "GET").toUpperCase();
+  const cleanUrl = sanitizeLogUrl(url);
+  const probeLabel = probeOutcome ? `${probe} (${probeOutcome})` : probe;
+  const parts = [`${API_LOG_PREFIX} ${cleanMethod} ${cleanUrl}`];
+  if (status !== null && status !== undefined) parts.push(`status=${status}`);
+  if (error) {
+    const errName = error.name || "Error";
+    const errMsg = redactSensitiveText(error.message || String(error));
+    parts.push(`error=${errName}: ${errMsg}`);
+  }
+  parts.push(`probe=${probeLabel}`);
+  if (bodySnippet) parts.push(`body="${bodySnippet}"`);
+  console.error(parts.join(" | "));
+}
+
+/** Create a timeout error distinguishable from a caller-initiated AbortError. */
+function makeTimeoutError(timeoutMs) {
+  const err = new Error(`Request timed out after ${timeoutMs}ms`);
+  err.name = "TimeoutError";
+  return err;
+}
 // Request timeout; `timeoutMs` in a request's options raises it for the few endpoints that compute
 // (branch reachability walks the whole history of a branch).
 const REQUEST_TIMEOUT_MS = 10000;
@@ -94,6 +203,7 @@ class ApiClient {
     this._showTimer = null;
     this._heartbeatTimer = null;
     this._pingInFlight = null;
+    this._probeCooldownUntil = 0;
 
     window.addEventListener("online", () => {
       this.isOnline = true;
@@ -101,11 +211,22 @@ class ApiClient {
     });
     window.addEventListener("offline", () => {
       this.isOnline = false;
+      this._noteProbeFailure();
       this._setServerUp(false);
     });
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) this.pingServer();
     });
+  }
+
+  /** Record a successful reachability probe so brief failure bursts skip redundant probes. */
+  _noteProbeSuccess() {
+    this._probeCooldownUntil = Date.now() + PROBE_SUCCESS_COOLDOWN_MS;
+  }
+
+  /** Clear any active probe success cooldown so subsequent recovery attempts run immediately. */
+  _noteProbeFailure() {
+    this._probeCooldownUntil = 0;
   }
 
   /** True once the connection is known to be usable: the link is up and the backend answers. */
@@ -114,9 +235,8 @@ class ApiClient {
   }
 
   /**
-   * Records whether the backend answered. Any HTTP response counts as reachable (a 500 still proves the
-   * server is there); only transport failures and timeouts count as unreachable. Emits
-   * `app:server-status` ({up}) on a change and re-paces the heartbeat.
+   * Records whether the backend answered. Callers should only mark the server unreachable via the sync
+   * probe (or browser `offline` event). Emits `app:server-status` ({up}) on a change and re-paces the heartbeat.
    */
   _setServerUp(up) {
     up = Boolean(up);
@@ -126,24 +246,71 @@ class ApiClient {
     if (this._heartbeatTimer) this.startHeartbeat();
   }
 
-  /** One heartbeat request; resolves to the reachability it observed. Never throws, never cached. */
+  /**
+   * Gate reachability checks on a single coalesced GET /webapi/sync probe with a brief post-success
+   * cooldown. Returns `{ status, outcome, ok }` describing what happened for logging.
+   */
+  async _probeReachability(url = "") {
+    if (url && !isApiProbeEligibleUrl(url, this.baseUrl)) {
+      return { status: "non-api-skipped", outcome: null, ok: this.serverUp };
+    }
+    if (this._probeCooldownUntil > Date.now()) {
+      return { status: "cooldown-skipped", outcome: null, ok: this.serverUp };
+    }
+    if (this._pingInFlight) {
+      const ok = await this._pingInFlight;
+      return { status: "coalesced", outcome: ok ? "probe-succeeded" : "probe-failed", ok };
+    }
+    const ok = await this.pingServer();
+    return { status: "probe-started", outcome: ok ? "probe-succeeded" : "probe-failed", ok };
+  }
+
+  /** One heartbeat/reachability probe request; resolves to the reachability it observed. Never throws, never cached, never recurses. */
   async pingServer() {
     if (this._pingInFlight) return this._pingInFlight;
-    this._pingInFlight = this._doPingServer().finally(() => {
-      this._pingInFlight = null;
+    let promise;
+    try {
+      promise = this._doPingServer();
+    } catch (err) {
+      this._noteProbeFailure();
+      logApiError({
+        method: "GET",
+        url: `${this.baseUrl}/webapi/sync`,
+        error: err,
+        probe: "sync-probe-self",
+        probeOutcome: "probe-failed",
+      });
+      this._setServerUp(false);
+      promise = Promise.resolve(false);
+    }
+    const wrapped = promise.finally(() => {
+      if (this._pingInFlight === wrapped) this._pingInFlight = null;
     });
-    return this._pingInFlight;
+    this._pingInFlight = wrapped;
+    return wrapped;
   }
 
   async _doPingServer() {
+    const url = `${this.baseUrl}/webapi/sync`;
     if (!navigator.onLine) {
+      this._noteProbeFailure();
+      logApiError({
+        method: "GET",
+        url,
+        error: Object.assign(new Error("Browser offline"), { name: "OfflineError" }),
+        probe: "sync-probe-self",
+        probeOutcome: "probe-failed",
+      });
       this._setServerUp(false);
       return false;
     }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), HEARTBEAT_TIMEOUT_MS);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, HEARTBEAT_TIMEOUT_MS);
     try {
-      const url = `${this.baseUrl}/webapi/sync`;
       const res = await fetch(url, {
         method: "GET",
         signal: controller.signal,
@@ -152,25 +319,59 @@ class ApiClient {
       });
       // An Anubis challenge page: the tab reloads (never settles) or the loop guard gave up (server answered)
       if (challengeRecovery.isChallenge(res, url)) return challengeRecovery.recover(res, url).catch(() => true);
-      const ok = res.ok;
-      this._setServerUp(ok);
-      if (ok) {
-        challengeRecovery.noteSuccess();
-        try {
-          const syncData = await res.json();
-          if (this.onSyncData) {
-            this.onSyncData(syncData);
-          }
-        } catch {
-          // Ignore JSON parse failure
-        }
-        const syncHeader = res.headers.get("X-KIP-Sync");
-        if (syncHeader && this.onSyncHeader && !this.onSyncData) {
-          this.onSyncHeader(syncHeader, this.repo || "");
-        }
+      const isOfflineReply = Boolean(res.headers?.get("X-KIP-Offline"));
+      const ok = Boolean(res.ok) && !isOfflineReply;
+      if (!ok) {
+        this._noteProbeFailure();
+        const bodySnippet = await readBodySnippet(res);
+        logApiError({
+          method: "GET",
+          url,
+          status: res.status,
+          error: isOfflineReply ? Object.assign(new Error("Served from offline cache"), { name: "OfflineFallback" }) : null,
+          bodySnippet,
+          probe: "sync-probe-self",
+          probeOutcome: "probe-failed",
+        });
+        this._setServerUp(false);
+        return false;
       }
-      return ok;
-    } catch {
+      this._noteProbeSuccess();
+      this._setServerUp(true);
+      challengeRecovery.noteSuccess();
+      const parseClone = safeClone(res);
+      try {
+        const syncData = await res.json();
+        if (this.onSyncData) {
+          this.onSyncData(syncData);
+        }
+      } catch (parseErr) {
+        const bodySnippet = parseClone ? await readBodySnippet(parseClone) : await readBodySnippet(res);
+        logApiError({
+          method: "GET",
+          url,
+          status: res.status,
+          error: parseErr,
+          bodySnippet,
+          probe: "sync-probe-self",
+          probeOutcome: "probe-succeeded",
+        });
+      }
+      const syncHeader = res.headers?.get("X-KIP-Sync");
+      if (syncHeader && this.onSyncHeader && !this.onSyncData) {
+        this.onSyncHeader(syncHeader, this.repo || "");
+      }
+      return true;
+    } catch (err) {
+      this._noteProbeFailure();
+      const loggedErr = timedOut ? makeTimeoutError(HEARTBEAT_TIMEOUT_MS) : err;
+      logApiError({
+        method: "GET",
+        url,
+        error: loggedErr,
+        probe: "sync-probe-self",
+        probeOutcome: "probe-failed",
+      });
       this._setServerUp(false);
       return false;
     } finally {
@@ -281,16 +482,29 @@ class ApiClient {
    * timeout, or an HTTP error status (with the server's detail).
    */
   async _fetchJson(url, options = {}, timeoutMs = 0) {
+    const effectiveTimeoutMs = timeoutMs || REQUEST_TIMEOUT_MS;
+    const method = String(options.method || "GET").toUpperCase();
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs || REQUEST_TIMEOUT_MS);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, effectiveTimeoutMs);
     // A caller's own signal (a hover card the pointer left) cancels the request too
     const callerSignal = options.signal || null;
+    let onCallerAbort = null;
     if (callerSignal) {
       if (callerSignal.aborted) controller.abort();
-      else callerSignal.addEventListener("abort", () => controller.abort(), { once: true });
+      else {
+        onCallerAbort = () => controller.abort();
+        callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+      }
     }
     this._onRequestStart();
     let answered = false;
+    let failureStatus = null;
+    let failureSnippet = "";
+    let failureLogged = false;
 
     try {
       const response = await fetch(url, {
@@ -306,20 +520,43 @@ class ApiClient {
       clearTimeout(timer);
       // The Service Worker answers from its own cache when the request failed (sw.js, networkFirst);
       // such a reply carries X-KIP-Offline and says nothing about the server being up.
-      answered = !response.headers.get("X-KIP-Offline");
-      this._setServerUp(answered);
-      const syncHeader = response.headers.get("X-KIP-Sync");
+      answered = !response.headers?.get("X-KIP-Offline");
+      const syncHeader = response.headers?.get("X-KIP-Sync");
       if (syncHeader && this.onSyncHeader) this.onSyncHeader(syncHeader, this.repo || "");
 
       // An Anubis challenge page instead of JSON (any status): the tab reloads and this never settles
       if (challengeRecovery.isChallenge(response, url)) return await challengeRecovery.recover(response, url);
       if (response.status === 304) {
-        if (answered) challengeRecovery.noteSuccess();
+        if (answered) {
+          this._setServerUp(true);
+          challengeRecovery.noteSuccess();
+        } else {
+          void this._probeReachability(url).then((probe) => {
+            logApiError({
+              method,
+              url,
+              status: response.status,
+              error: Object.assign(new Error("Served from offline cache"), { name: "OfflineFallback" }),
+              probe: probe.status,
+              probeOutcome: probe.outcome,
+            });
+          }).catch(() => {});
+        }
         return { response, data: null };
       }
       if (!response.ok) {
-        const errText = await response.text();
+        failureStatus = response.status;
+        let errText = "";
+        try {
+          if (response.type !== "opaque" && !response.bodyUsed && typeof response.text === "function") {
+            errText = await response.text();
+          }
+        } catch (readErr) {
+          if (callerSignal?.aborted || readErr?.name === "AbortError") throw readErr;
+          errText = "";
+        }
         if (challengeRecovery.isChallenge(response, url, errText)) return await challengeRecovery.recover(response, url, errText);
+        failureSnippet = truncateSnippet(errText);
         let errMsg = `Request failed: ${response.status}`;
         try {
           const errObj = JSON.parse(errText);
@@ -327,27 +564,67 @@ class ApiClient {
         } catch {
           if (errText) errMsg = errText;
         }
-        console.error(`API Error [${response.status}] for ${url}: ${errMsg}`);
         const error = new Error(errMsg);
         error.status = response.status;
         throw error;
       }
-      const data = await response.json();
-      if (answered) challengeRecovery.noteSuccess();
+      const parseClone = safeClone(response);
+      let data;
+      try {
+        data = await response.json();
+      } catch (parseErr) {
+        failureStatus = response.status;
+        failureSnippet = parseClone ? await readBodySnippet(parseClone) : await readBodySnippet(response);
+        throw parseErr;
+      }
+      if (answered) {
+        this._setServerUp(true);
+        challengeRecovery.noteSuccess();
+      } else {
+        void this._probeReachability(url).then((probe) => {
+          logApiError({
+            method,
+            url,
+            status: response.status,
+            error: Object.assign(new Error("Served from offline cache"), { name: "OfflineFallback" }),
+            probe: probe.status,
+            probeOutcome: probe.outcome,
+          });
+        }).catch(() => {});
+      }
       return { response, data };
     } catch (err) {
       clearTimeout(timer);
-      // Only a transport failure or the timeout means the server is unreachable; an HTTP error status
-      // threw above but already proved it answered.
-      // A request the caller cancelled says nothing about the server
-      if (!answered && !callerSignal?.aborted) this._setServerUp(false);
-      if (callerSignal?.aborted && err?.name !== "AbortError") {
-        const abortErr = new Error("Aborted");
-        abortErr.name = "AbortError";
-        throw abortErr;
+      if (err?.challenge) throw err;
+      const isCallerAbort = Boolean(callerSignal?.aborted || (err?.name === "AbortError" && !timedOut));
+      if (isCallerAbort) {
+        if (callerSignal?.aborted && err?.name !== "AbortError") {
+          const abortErr = new Error("Aborted");
+          abortErr.name = "AbortError";
+          throw abortErr;
+        }
+        throw err;
+      }
+      if (!failureLogged) {
+        failureLogged = true;
+        const probe = await this._probeReachability(url);
+        const loggedErr = timedOut ? makeTimeoutError(effectiveTimeoutMs) : err;
+        logApiError({
+          method,
+          url,
+          status: failureStatus,
+          error: loggedErr,
+          bodySnippet: failureSnippet,
+          probe: probe.status,
+          probeOutcome: probe.outcome,
+        });
       }
       throw err;
     } finally {
+      clearTimeout(timer);
+      if (callerSignal && onCallerAbort) {
+        callerSignal.removeEventListener("abort", onCallerAbort);
+      }
       this._onRequestEnd();
     }
   }
@@ -603,24 +880,86 @@ class ApiClient {
   }
 
   /** Server change tokens {db, frontend, parsed, git, repo}; never cached. `fresh` makes the server recompute them. */
-  async getSync({ fresh = false } = {}) {
+  async getSync({ fresh = false, signal = null, timeoutMs = 0 } = {}) {
     const url = `${this.baseUrl}/webapi/sync${fresh ? "?fresh=true" : ""}`;
-    let res;
+    const effectiveTimeoutMs = timeoutMs || HEARTBEAT_TIMEOUT_MS;
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, effectiveTimeoutMs);
+    let onCallerAbort = null;
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else {
+        onCallerAbort = () => controller.abort();
+        signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+    }
+    let failureStatus = null;
+    let failureSnippet = "";
     try {
-      res = await fetch(url, {
+      const res = await fetch(url, {
+        method: "GET",
+        signal: controller.signal,
         headers: { Accept: "application/json", ...(this.repo ? { "X-KI-Repo": this.repo } : {}) },
         cache: "no-store",
       });
+      clearTimeout(timer);
+      if (challengeRecovery.isChallenge(res, url)) return await challengeRecovery.recover(res, url);
+      const isOfflineReply = Boolean(res.headers?.get("X-KIP-Offline"));
+      if (!res.ok || isOfflineReply) {
+        failureStatus = res.status;
+        failureSnippet = await readBodySnippet(res);
+        const err = new Error(isOfflineReply ? "Served from offline cache" : `HTTP ${res.status}`);
+        err.status = res.status;
+        if (isOfflineReply) err.name = "OfflineFallback";
+        throw err;
+      }
+      const parseClone = safeClone(res);
+      let data;
+      try {
+        data = await res.json();
+      } catch (parseErr) {
+        failureStatus = res.status;
+        failureSnippet = parseClone ? await readBodySnippet(parseClone) : await readBodySnippet(res);
+        throw parseErr;
+      }
+      this._setServerUp(true);
+      challengeRecovery.noteSuccess();
+      return data;
     } catch (err) {
+      clearTimeout(timer);
+      if (err?.challenge) throw err;
+      const isCallerAbort = Boolean(signal?.aborted || (err?.name === "AbortError" && !timedOut));
+      if (isCallerAbort) {
+        if (signal?.aborted && err?.name !== "AbortError") {
+          const abortErr = new Error("Aborted");
+          abortErr.name = "AbortError";
+          throw abortErr;
+        }
+        throw err;
+      }
+      this._noteProbeFailure();
+      const loggedErr = timedOut ? makeTimeoutError(effectiveTimeoutMs) : err;
+      logApiError({
+        method: "GET",
+        url,
+        status: failureStatus,
+        error: loggedErr,
+        bodySnippet: failureSnippet,
+        probe: "sync-probe-self",
+        probeOutcome: "probe-failed",
+      });
       this._setServerUp(false);
       throw err;
+    } finally {
+      clearTimeout(timer);
+      if (signal && onCallerAbort) {
+        signal.removeEventListener("abort", onCallerAbort);
+      }
     }
-    this._setServerUp(true);
-    if (challengeRecovery.isChallenge(res, url)) return challengeRecovery.recover(res, url);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    challengeRecovery.noteSuccess();
-    return data;
   }
 
   _sanitizeVer(v) {
