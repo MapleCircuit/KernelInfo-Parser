@@ -1756,6 +1756,161 @@ class TestAiApiEndpoints(unittest.TestCase):
             web_commits.get_file_history("v3.0", path="kernel/foo.c", limit=500)
             self.assertEqual(m_fhist.call_args.args[2], 200)
 
+    def test_diff_primitives_commit_filters_and_release_removals(self) -> None:
+        # 1. Tree diff change_type + path prefix + group_by=dir + pagination past max_search_offset
+        many_changes = [
+            {"type": "modified", "file_path": f"drivers/net/f{i}.c"} for i in range(2100)
+        ] + [
+            {"type": "deleted", "file_path": f"drivers/legacy/d{i}.c"} for i in range(2105)
+        ]
+        with patch.object(v1_router._diff_service, "get_versions_diff", return_value={
+            "v1": "v3.0",
+            "v2": "master",
+            "summary": {"added_count": 0, "removed_count": 2105, "modified_count": 2100, "renamed_count": 0, "unchanged_count": 10},
+            "removed_dirs": [{"dir": "drivers/legacy", "removed_files": 2105}],
+            "changes": many_changes,
+        }):
+            # Filtering removed files yields them directly at offset 0 without hitting 2000 offset limit
+            r_rem = self.client.get(
+                "/api/v1/diff?version_a=v3.0&version_b=master&change_type=removed&path=drivers/legacy&limit=50&offset=0",
+                headers=self.auth,
+            )
+            self.assertEqual(r_rem.status_code, 200)
+            b_rem = r_rem.json()
+            self.assertEqual(b_rem["total"], 2105)
+            self.assertEqual(b_rem["removed_dirs"][0]["dir"], "drivers/legacy")
+            self.assertTrue(all(c["type"] == "deleted" for c in b_rem["changes"]))
+
+            # Pagination past 2000 succeeds
+            r_page2 = self.client.get(
+                "/api/v1/diff?version_a=v3.0&version_b=master&change_type=removed&limit=50&offset=2050",
+                headers=self.auth,
+            )
+            self.assertEqual(r_page2.status_code, 200)
+            self.assertEqual(len(r_page2.json()["changes"]), 50)
+
+            # group_by=dir aggregates counts
+            r_dir = self.client.get(
+                "/api/v1/diff?version_a=v3.0&version_b=master&change_type=removed&group_by=dir",
+                headers=self.auth,
+            )
+            self.assertEqual(r_dir.status_code, 200)
+            self.assertEqual(r_dir.json()["dirs"][0], {"dir": "drivers/legacy", "total": 2105, "added": 0, "removed": 2105, "modified": 0, "renamed": 0})
+
+            self.assertEqual(
+                self.client.get("/api/v1/diff?version_a=v3.0&version_b=master&change_type=bogus", headers=self.auth).status_code,
+                400,
+            )
+
+        # 2. Maintainers diff endpoint with change filter, q, and pagination
+        with patch.object(v1_router._diff_service, "get_maintainers_diff", return_value={
+            "v1": "v3.0",
+            "v2": "master",
+            "commit_a": "a" * 40,
+            "commit_b": "b" * 40,
+            "summary": {"removed": 1, "added": 1, "renamed": 1, "changed": 1, "files_removed_sections": 1},
+            "removed": [{"name": "OLD SUB", "status": "Maintained", "files": ["drivers/old/"], "maintainers": []}],
+            "added": [{"name": "NEW SUB", "status": "Maintained", "files": ["drivers/new/"], "maintainers": []}],
+            "renamed": [{"kind": "renamed", "old_name": "GOOGLE FIRMWARE", "new_name": "COREBOOT FIRMWARE", "reasons": ["shared_patterns"], "files_before": ["drivers/fw/"], "files_after": ["drivers/fw/"]}],
+            "changed": [{"name": "USB SUB", "files_removed": ["drivers/usb/old.c"], "files_added": []}],
+        }):
+            r_md = self.client.get(
+                "/api/v1/diff/maintainers?version_a=v3.0&version_b=master&change=removed,files_removed",
+                headers=self.auth,
+            )
+            self.assertEqual(r_md.status_code, 200)
+            body_md = r_md.json()
+            self.assertEqual(body_md["total"], 2)
+            self.assertEqual([x["name"] for x in body_md["removed"]], ["OLD SUB"])
+            self.assertEqual([x["name"] for x in body_md["changed"]], ["USB SUB"])
+            self.assertEqual(body_md["added"], [])
+
+        # 3. Kconfig diff filtering and pagination
+        kconfig_syms = [
+            {"name": f"REM_{i}", "change": "removed", "before": [{"file": "drivers/Kconfig", "prompt": f"Rem {i}"}], "after": []}
+            for i in range(5)
+        ] + [
+            {"name": "ADD_1", "change": "added", "before": [], "after": [{"file": "drivers/Kconfig", "prompt": "Add 1"}]},
+            {"name": "TRANS_1", "change": "changed", "marked_transitional": True, "transitional_selects": ["NEW_1"], "before": [{}], "after": [{}]},
+        ]
+        with patch.object(v1_router._diff_service, "get_kconfig_diff", return_value={
+            "v1": "v3.0",
+            "v2": "master",
+            "summary": {"added": 1, "removed": 5, "changed": 1, "marked_transitional": 1, "likely_renamed": 0, "files_added": 0, "files_removed": 0, "files_modified": 1},
+            "added": ["ADD_1"],
+            "removed": [f"REM_{i}" for i in range(5)],
+            "changed": ["TRANS_1"],
+            "symbols": kconfig_syms,
+            "files": [{"file": "drivers/Kconfig", "change": "modified"}],
+            "unindexed_files": [],
+        }):
+            r_kc = self.client.get(
+                "/api/v1/diff/kconfig?version_a=v3.0&version_b=master&change=removed&limit=2&offset=1",
+                headers=self.auth,
+            )
+            self.assertEqual(r_kc.status_code, 200)
+            b_kc = r_kc.json()
+            self.assertEqual(b_kc["total"], 5)
+            self.assertTrue(b_kc["truncated"])
+            self.assertEqual(b_kc["removed"], ["REM_1", "REM_2"])
+            self.assertEqual(b_kc["summary"]["added"], 1)  # full summary preserved
+
+        # 4. Commits query forwarding diff_filter, merges, sort, min_lines_removed, include_stats
+        with patch("api.routers.v1.run_commit_query", return_value={
+            "version": "v3.0", "page": 1, "limit": 10, "total": 1, "has_more": False, "range": "v2.6..v3.0",
+            "commits": [{"commit_hash": "a" * 40, "subject": "drop foo", "lines_removed": 50, "files_deleted": 2}],
+        }) as mock_cq:
+            r_cq = self.client.get(
+                "/api/v1/commits?range=v2.6..v3.0&diff_filter=D&merges=none&sort=lines_removed&min_lines_removed=10&include_stats=true",
+                headers=self.auth,
+            )
+            self.assertEqual(r_cq.status_code, 200)
+            self.assertEqual(r_cq.json()["commits"][0]["lines_removed"], 50)
+            kw = mock_cq.call_args.kwargs
+            self.assertEqual(kw["diff_filter"], "D")
+            self.assertEqual(kw["merges"], "none")
+            self.assertEqual(kw["sort"], "lines_removed")
+            self.assertEqual(kw["min_lines_removed"], 10)
+            self.assertTrue(kw["include_stats"])
+
+        # 5. Insights removals endpoint
+        fake_removals = {
+            "state": "done",
+            "result": {
+                "version_a": "v2.6",
+                "version_b": "v3.0",
+                "commit_a": "1" * 40,
+                "commit_b": "2" * 40,
+                "summary": {"removed_subsystems": 1, "removed_parts_subsystems": 1, "renamed_or_moved": 1},
+                "removed_subsystems": [{
+                    "name": "OLD SUB",
+                    "deleted_files_count": 3,
+                    "lines_removed": 120,
+                    "deleted_files": ["drivers/old/a.c"],
+                    "commits": [{"commit_hash": "c" * 40, "subject": "rm old"}],
+                }],
+                "removed_parts": [{
+                    "subsystem": "USB SUB",
+                    "deleted_files_count": 1,
+                    "lines_removed": 20,
+                    "deleted_files": ["drivers/usb/drop.c"],
+                    "commits": [{"commit_hash": "d" * 40, "subject": "rm usb part"}],
+                }],
+                "renamed_or_moved": [{"kind": "renamed", "old_name": "G", "new_name": "C"}],
+            },
+        }
+        with patch("webapp.backend.services.insights_service.release_removals", return_value=fake_removals):
+            r_rem_ins = self.client.get(
+                "/api/v1/insights/removals?from=v2.6&to=v3.0&include_files=false&limit=10",
+                headers=self.auth,
+            )
+            self.assertEqual(r_rem_ins.status_code, 200)
+            b_ri = r_rem_ins.json()
+            self.assertEqual(b_ri["total"], 2)
+            self.assertEqual(len(b_ri["removed_subsystems"]), 1)
+            self.assertNotIn("deleted_files", b_ri["removed_subsystems"][0])
+            self.assertEqual(len(b_ri["renamed_or_moved"]), 1)
+
 
 class TestVersionOrderingAndDefaultResolution(unittest.TestCase):
     """Verify `list_versions` `order` (`desc` default / `asc`) and `default_version` resolution."""

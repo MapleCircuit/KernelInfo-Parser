@@ -68,6 +68,7 @@ CONSOLIDATED_SUBSUMED_ROUTES: frozenset[str] = frozenset(
         "get_symbol_history",
         "get_revision_diff",
         "get_blob_diff",
+        "get_maintainers_diff",
         "get_kconfig_diff",
         "get_kapi_diff",
         "get_man_diff",
@@ -91,6 +92,7 @@ CONSOLIDATED_SUBSUMED_ROUTES: frozenset[str] = frozenset(
         "get_release_stats",
         "get_merge_window",
         "get_subsystem_health",
+        "get_release_removals",
         "lookup_maintainers",
         "match_patch_maintainers",
         "get_maintainer_person",
@@ -756,16 +758,19 @@ class CompareRevisionsArgs(BaseModel):
 
     version_a: str = Field(..., min_length=1, max_length=256, description="Base Git revision.")
     version_b: str = Field(..., min_length=1, max_length=256, description="Target Git revision.")
-    kind: Literal["tree", "file", "blobs", "kconfig", "kapi", "man"] = Field(
+    kind: Literal["tree", "file", "blobs", "maintainers", "kconfig", "kapi", "man"] = Field(
         default="tree",
         description="Diff kind (`blobs` compares path_a vs path_b).",
     )
-    path: str | None = Field(default=None, max_length=512, description="File path filter (tree/file/man).")
+    path: str | None = Field(default=None, max_length=512, description="File or dir prefix (tree/file/man).")
     path_a: str | None = Field(default=None, max_length=512, description="Path at version_a (blobs/man).")
     path_b: str | None = Field(default=None, max_length=512, description="Path at version_b (blobs/man).")
     arch: str = Field(default=DEFAULT_ARCH, max_length=64)
     kinds: str = Field(default="", max_length=256, description="Comma-separated KAPI kinds (kapi).")
-    q: str = Field(default="", max_length=256, description="Search filter (man).")
+    change_type: list[str] | None = Field(default=None, description="Tree change filter: added, removed, modified, renamed.")
+    group_by: Literal["", "dir"] = Field(default="", description="Tree grouping (`dir`).")
+    change: list[str] | None = Field(default=None, description="Delta filter (maintainers/kconfig).")
+    q: str = Field(default="", max_length=256, description="Search filter (maintainers/kconfig/man).")
     limit: int = Field(default=50, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
@@ -780,6 +785,9 @@ def _handle_compare_revisions(
     path_b: str | None = None,
     arch: str = DEFAULT_ARCH,
     kinds: str = "",
+    change_type: list[str] | None = None,
+    group_by: str = "",
+    change: list[str] | None = None,
     q: str = "",
     limit: int = 50,
     offset: int = 0,
@@ -793,9 +801,26 @@ def _handle_compare_revisions(
             version_b=version_b,
             path_b=path_b,
         )
+    if kind == "maintainers":
+        require_feature("compare", "maintainers")()
+        return v1_module.get_maintainers_diff(
+            version_a=version_a,
+            version_b=version_b,
+            change=change,
+            q=q,
+            limit=limit,
+            offset=offset,
+        )
     if kind == "kconfig":
         require_feature("compare", "kconfig")()
-        return v1_module.get_kconfig_diff(version_a=version_a, version_b=version_b)
+        return v1_module.get_kconfig_diff(
+            version_a=version_a,
+            version_b=version_b,
+            change=change,
+            q=q,
+            limit=limit,
+            offset=offset,
+        )
     if kind == "kapi":
         require_feature("kapi", "compare")()
         return v1_module.get_kapi_diff(version_a=version_a, version_b=version_b, arch=arch, kinds=kinds)
@@ -811,12 +836,24 @@ def _handle_compare_revisions(
             limit=limit,
             offset=offset,
         )
-    if kind == "file" and not path:
-        raise HTTPException(status_code=400, detail="`kind='file'` requires `path`.")
+    if kind == "file":
+        if not path:
+            raise HTTPException(status_code=400, detail="`kind='file'` requires `path`.")
+        return v1_module.get_revision_diff(
+            version_a=version_a,
+            version_b=version_b,
+            path=path,
+            mode="file",
+            limit=limit,
+            offset=offset,
+        )
     return v1_module.get_revision_diff(
         version_a=version_a,
         version_b=version_b,
         path=path or "",
+        change_type=change_type,
+        group_by=group_by,
+        mode="tree",
         limit=limit,
         offset=offset,
     )
@@ -1199,29 +1236,35 @@ def _handle_get_mail(
 class ReleaseInsightsArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["stats", "merge_window", "subsystems"] = Field(
+    kind: Literal["stats", "merge_window", "subsystems", "removals"] = Field(
         default="stats",
-        description="Release stats, merge-window PRs, or subsystem health.",
+        description="Stats, merge-window PRs, subsystem health, or removals.",
     )
     version: str | None = Field(default=None, max_length=256)
-    cycle: bool = Field(default=False, description="Whole cycle on -rc/latest (stats).")
+    version_a: str | None = Field(default=None, max_length=256, description="Base rev override (removals).")
+    version_b: str | None = Field(default=None, max_length=256, description="Target rev override (removals).")
+    cycle: bool = Field(default=False, description="Whole cycle on -rc/latest (stats/removals).")
     metric: ReleaseMetric = Field(default=DEFAULT_METRIC, description="Ranking metric (stats).")  # type: ignore[assignment]
     compute_on_the_fly: bool = Field(default=False, description="Recompute from git (stats).")
-    q: str = Field(default="", max_length=256, description="Search filter (merge_window/subsystems).")
-    section: str = Field(default="", max_length=256, description="Subsystem name filter (merge_window).")
+    q: str = Field(default="", max_length=256, description="Search filter (merge_window/subsystems/removals).")
+    section: str = Field(default="", max_length=256, description="Subsystem filter (merge_window/removals).")
     after_rc1: bool | None = Field(default=None, description="Filter PRs after/before -rc1 (merge_window).")
     window: int = Field(default=4, ge=1, le=12, description="Release window count (subsystems).")
     sec_id: int | None = Field(default=None, ge=1, description="Single MAINTAINERS section ID (subsystems).")
     flag: str = Field(default="", max_length=64, description="Risk flag filter (subsystems).")
+    include_renamed: bool = Field(default=True, description="Include renamed/moved items (removals).")
+    include_files: bool = Field(default=False, description="Include raw deleted file lists (removals).")
     limit: int | None = Field(default=None, ge=1, le=500, description="Max rows (default 25 for stats, 50 otherwise).")
     offset: int = Field(default=0, ge=0)
-    verbose: bool = Field(default=False, description="Full metric metadata and role lists (stats).")
+    verbose: bool = Field(default=False, description="Full metric metadata, role lists, or unclipped removals.")
 
 
 def _handle_get_release_insights(
     *,
     kind: str = "stats",
     version: str | None = None,
+    version_a: str | None = None,
+    version_b: str | None = None,
     cycle: bool = False,
     metric: str = DEFAULT_METRIC,
     compute_on_the_fly: bool = False,
@@ -1231,6 +1274,8 @@ def _handle_get_release_insights(
     window: int = 4,
     sec_id: int | None = None,
     flag: str = "",
+    include_renamed: bool = True,
+    include_files: bool = False,
     limit: int | None = None,
     offset: int = 0,
 ) -> Any:
@@ -1252,6 +1297,20 @@ def _handle_get_release_insights(
             sec_id=sec_id,
             q=q,
             flag=flag,
+            limit=limit if limit is not None else 50,
+            offset=offset,
+        )
+    if kind == "removals":
+        require_feature("insights", "commits")()
+        return v1_module.get_release_removals(
+            version=version,
+            version_a=version_a,
+            version_b=version_b,
+            cycle=cycle,
+            q=q,
+            section=section,
+            include_renamed=include_renamed,
+            include_files=include_files,
             limit=limit if limit is not None else 50,
             offset=offset,
         )
@@ -2024,7 +2083,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="compare_revisions",
         title="Compare revisions",
-        description="Diff revisions: tree, file, blobs, Kconfig, KAPI, or man pages.",
+        description="Diff revisions: tree, file, blobs, MAINTAINERS, Kconfig, KAPI, or man pages.",
         rest_path="/api/v1/diff",
         model=CompareRevisionsArgs,
         handler=_handle_compare_revisions,
@@ -2084,7 +2143,7 @@ CONSOLIDATED_TOOL_SPECS: tuple[ConsolidatedToolSpec, ...] = (
     ConsolidatedToolSpec(
         name="get_release_insights",
         title="Release insights",
-        description="Release stats, merge-window PRs, or subsystem health.",
+        description="Release stats, merge-window PRs, subsystem health, or removals.",
         rest_path="/api/v1/insights/release-stats",
         model=ReleaseInsightsArgs,
         handler=_handle_get_release_insights,

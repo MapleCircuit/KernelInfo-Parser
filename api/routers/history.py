@@ -49,8 +49,12 @@ def query_commits(
     until: Annotated[str, Query(max_length=32)] = "",
     range: Annotated[str, Query(max_length=256)] = "",
     release: Annotated[str, Query(max_length=128)] = "",
-    merges: Annotated[str, Query(max_length=16)] = "",
+    merges: Annotated[str, Query(max_length=16, description="Merge filter: `only`, `none`/`exclude`, or `all`.")] = "",
     section: Annotated[str, Query(max_length=128)] = "",
+    diff_filter: Annotated[str, Query(max_length=16, description="Git `--diff-filter` letters (e.g. `D`, `A`, `M`, `R`).")] = "",
+    sort: Annotated[str, Query(pattern="^(date|lines_removed|lines_changed)$", description="Sort order: `date`, `lines_removed`, or `lines_changed` (bounded).")] = "date",
+    min_lines_removed: Annotated[int, Query(ge=0, description="Minimum removed lines per commit (bounded).")] = 0,
+    include_stats: Annotated[bool, Query(description="Include line counts and deleted-file stats.")] = False,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
     include_body: Annotated[bool, Query(description="Include bounded commit body text (<=2 KiB per commit).")] = False,
@@ -69,7 +73,10 @@ def query_commits(
     q_clean = q.strip()
     is_hex_q = bool(q_clean and _HEX_QUERY.fullmatch(q_clean.lower()))
     ver = resolve_version(version) if version else ""
-    structured = any((path, author, committer, role, since, until, range, release, merges, section))
+    structured = any((
+        path, author, committer, role, since, until, range, release, merges, section,
+        diff_filter, sort != "date", min_lines_removed > 0, include_stats,
+    ))
     use_git_query = structured or (bool(q_clean) and not is_hex_q)
     if use_git_query:
         validate_pathspecs(path)
@@ -93,6 +100,14 @@ def query_commits(
                 "limit": limit,
                 "offset": offset,
             }
+            if diff_filter:
+                run_kw["diff_filter"] = diff_filter
+            if sort != "date":
+                run_kw["sort"] = sort
+            if min_lines_removed > 0:
+                run_kw["min_lines_removed"] = min_lines_removed
+            if include_stats:
+                run_kw["include_stats"] = True
             if include_body:
                 run_kw["include_body"] = True
             res = run_fn(ver, **run_kw)
@@ -169,6 +184,8 @@ def query_commits(
             out["window_applied"] = res["window_applied"]
         if res.get("range"):
             out["range"] = res["range"]
+        if res.get("scan_capped"):
+            out["scan_capped"] = True
         return out
 
     extra_kw: dict[str, Any] = {"include_body": True} if include_body else {}

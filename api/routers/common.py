@@ -95,6 +95,7 @@ _ENDPOINT_CATALOG: list[dict[str, Any]] = [
     # Compare & Diffs (api/routers/diffs.py)
     {"method": "GET", "path": "/api/v1/diff", "feature": "compare", "summary": "Bounded diff between two revisions (file or tree summary)"},
     {"method": "GET", "path": "/api/v1/diff/blobs", "feature": "compare", "summary": "Line diff between any two repository file paths at any two revisions"},
+    {"method": "GET", "path": "/api/v1/diff/maintainers", "feature": "maintainers", "summary": "Semantic MAINTAINERS section diff between two revisions"},
     {"method": "GET", "path": "/api/v1/diff/kconfig", "feature": "kconfig", "summary": "Kconfig symbol definitions added, removed, and changed between two revisions"},
     {"method": "GET", "path": "/api/v1/diff/kapi", "feature": "kapi", "summary": "Kernel API changelog (syscalls, exports, params, tracepoints, modules) between two revisions"},
     {"method": "GET", "path": "/api/v1/diff/man", "feature": "man", "summary": "Linux man-pages entries added, modified, or deleted between two revisions"},
@@ -126,6 +127,7 @@ _ENDPOINT_CATALOG: list[dict[str, Any]] = [
     {"method": "GET", "path": "/api/v1/insights/release-stats", "feature": "commits", "summary": "Release statistics, ranked developers, and employers"},
     {"method": "GET", "path": "/api/v1/insights/merge-window", "feature": "commits", "summary": "Merge-window pull requests for a release cycle (final, unreleased -rc, or latest)"},
     {"method": "GET", "path": "/api/v1/insights/subsystems", "feature": "maintainers", "summary": "MAINTAINERS subsystem health metrics, review coverage, bus factor, and risk flags"},
+    {"method": "GET", "path": "/api/v1/insights/removals", "feature": "commits", "summary": "Removed subsystems, removed subsystem parts, Kconfig removals, deleted dirs, and removing commits"},
     {"method": "GET", "path": "/api/v1/insights/cves", "feature": "cve", "summary": "Release CVE security report filtered by state and CVSS threshold"},
     {"method": "POST", "path": "/api/v1/watch/changes", "feature": None, "mcp": True, "read_only": True, "summary": "Stateless read-only change check between two revisions for watched files, dirs, symbols, Kconfig, or sections"},
     # Maintainers, Docs, Man, CVE & P3 REST-Only Utilities (api/routers/misc.py)

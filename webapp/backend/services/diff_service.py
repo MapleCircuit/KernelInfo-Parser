@@ -14,6 +14,7 @@ import posixpath
 import re
 import subprocess
 import threading
+from collections import defaultdict
 from typing import Any
 
 from fastapi import HTTPException
@@ -26,7 +27,13 @@ from parser.kconfig_ast.kconfig_definitions import (
     RAW_FIELDS,
     kconfig_field_changes,
 )
-from webapp.backend.config import get_backend_diff_config, get_repo_dir
+from parser.maintainer_ast.maintainer_diff import diff_maintainers
+from webapp.backend.config import (
+    get_active_insights_config,
+    get_active_repo_name,
+    get_backend_diff_config,
+    get_repo_dir,
+)
 from webapp.backend.database.helpers import (
     get_version_info,
     safe_decode,
@@ -34,6 +41,7 @@ from webapp.backend.database.helpers import (
 from webapp.backend.database.pool import get_reader
 from webapp.backend.security.jail import is_safe_rel_path
 from webapp.backend.services import kconfig_facts
+from webapp.backend.services.disk_cache import DiskCache
 from webapp.backend.services.git_service import parse_unified_diff
 from webapp.backend.services.tree_resolver import git_tree_resolver, tree_resolver
 
@@ -58,9 +66,124 @@ RENAME_TIMEOUT = 30.0
 MAX_RENAME_SEARCH_PAIRS = 60_000_000
 RENAME_SEARCH_TIMEOUT = 110.0
 _RENAME_LIMIT_RE = re.compile(rb"at least (\d+)")
+_FULL_HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+KCONFIG_DIFF_FORMAT = 2
+MAINTAINERS_DIFF_FORMAT = 1
+_DIFF_DISK = DiskCache("diffs", max_bytes=128 << 20)
 
 
 KCONFIG_TYPE_CODES = {name: code for code, name in KCONFIG_TYPE_NAMES.items()}
+
+
+def compute_removed_dirs(
+    files_v2: dict[str, Any] | set[str],
+    deleted_paths: list[str] | set[str],
+    renamed_old_paths: list[str] | set[str] = (),
+) -> list[dict[str, Any]]:
+    """Collapse deleted paths into the highest ancestor directories that no longer exist in `files_v2`."""
+    if not deleted_paths and not renamed_old_paths:
+        return []
+    surviving_dirs: set[str] = set()
+    for p in files_v2:
+        d = posixpath.dirname(p)
+        while d and d not in surviving_dirs:
+            surviving_dirs.add(d)
+            d = posixpath.dirname(d)
+
+    dir_deleted: dict[str, int] = defaultdict(int)
+    dir_renamed_out: dict[str, int] = defaultdict(int)
+
+    def _top_vanished_dir(path: str) -> str | None:
+        parts = path.split("/")[:-1]
+        prefix = ""
+        for part in parts:
+            prefix = f"{prefix}/{part}" if prefix else part
+            if prefix not in surviving_dirs:
+                return prefix
+        return None
+
+    for p in deleted_paths:
+        d = _top_vanished_dir(p)
+        if d is not None:
+            dir_deleted[d] += 1
+    for p in renamed_old_paths:
+        d = _top_vanished_dir(p)
+        if d is not None:
+            dir_renamed_out[d] += 1
+
+    all_dirs = set(dir_deleted) | {d for d in dir_renamed_out if d in dir_deleted}
+    out: list[dict[str, Any]] = []
+    for d in all_dirs:
+        entry: dict[str, Any] = {"dir": d, "removed_files": dir_deleted[d]}
+        if dir_renamed_out.get(d):
+            entry["renamed_out_files"] = dir_renamed_out[d]
+        out.append(entry)
+    out.sort(key=lambda item: (-item["removed_files"], item["dir"]))
+    return out
+
+
+def _annotate_kconfig_renames_and_transitional(symbols: list[dict[str, Any]]) -> tuple[int, int]:
+    """Annotate `marked_transitional`, `was_transitional`, and deterministic `likely_renamed_to`/`from`."""
+    marked_transitional_count = 0
+    added_by_file_prompt: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    added_by_dir_prompt: dict[tuple[str, str, int], list[dict[str, Any]]] = defaultdict(list)
+    removed_candidates: list[dict[str, Any]] = []
+
+    for entry in symbols:
+        change = entry.get("change")
+        before = entry.get("before") or []
+        after = entry.get("after") or []
+        if change == "changed" and len(before) == 1 and len(after) == 1:
+            if not before[0]["facts"].get("transitional") and after[0]["facts"].get("transitional"):
+                entry["marked_transitional"] = True
+                marked_transitional_count += 1
+                sel = []
+                for key in ("selects", "implies"):
+                    for expr in after[0]["facts"].get(key) or []:
+                        tok = str(expr).split()[0] if str(expr).split() else ""
+                        if tok and tok not in sel:
+                            sel.append(tok)
+                if sel:
+                    entry["transitional_selects"] = sel
+        elif change == "removed":
+            if any(d["facts"].get("transitional") for d in before):
+                entry["was_transitional"] = True
+            if len(before) == 1 and (before[0].get("prompt") or "").strip():
+                removed_candidates.append(entry)
+        elif change == "added" and len(after) == 1 and (after[0].get("prompt") or "").strip():
+            d0 = after[0]
+            norm_prompt = d0["prompt"].strip().lower()
+            added_by_file_prompt[(d0["file"], norm_prompt)].append(entry)
+            added_by_dir_prompt[(posixpath.dirname(d0["file"]), norm_prompt, d0.get("type", 0))].append(entry)
+
+    # Only annotate unambiguous 1-to-1 prompt matches in the same file (or same dir + type).
+    rem_by_file_prompt: dict[tuple[str, str], int] = defaultdict(int)
+    rem_by_dir_prompt: dict[tuple[str, str, int], int] = defaultdict(int)
+    for entry in removed_candidates:
+        d0 = entry["before"][0]
+        np = d0["prompt"].strip().lower()
+        rem_by_file_prompt[(d0["file"], np)] += 1
+        rem_by_dir_prompt[(posixpath.dirname(d0["file"]), np, d0.get("type", 0))] += 1
+
+    likely_renamed_count = 0
+    matched_added: set[str] = set()
+    for entry in removed_candidates:
+        d0 = entry["before"][0]
+        np = d0["prompt"].strip().lower()
+        fk = (d0["file"], np)
+        dk = (posixpath.dirname(d0["file"]), np, d0.get("type", 0))
+        target: dict[str, Any] | None = None
+        if rem_by_file_prompt[fk] == 1 and len(added_by_file_prompt.get(fk, ())) == 1:
+            target = added_by_file_prompt[fk][0]
+        elif rem_by_dir_prompt[dk] == 1 and len(added_by_dir_prompt.get(dk, ())) == 1:
+            target = added_by_dir_prompt[dk][0]
+        if target is not None and target["name"] not in matched_added:
+            matched_added.add(target["name"])
+            entry["likely_renamed_to"] = target["name"]
+            target["likely_renamed_from"] = entry["name"]
+            likely_renamed_count += 1
+
+    return marked_transitional_count, likely_renamed_count
 
 
 def _read_kconfig_blobs(shas: set[str]) -> dict[str, str]:
@@ -200,6 +323,8 @@ class DiffService:
                 })
             changes.sort(key=lambda c: c["file_path"])
 
+            removed_dirs = compute_removed_dirs(files_v2, deleted_paths, renamed_old)
+
             return {
                 "v1": vname1,
                 "v2": vname2,
@@ -212,6 +337,7 @@ class DiffService:
                     "unchanged_count": unchanged_count,
                 },
                 "renames": rename_info,
+                "removed_dirs": removed_dirs,
                 "changes": changes,
             }
 
@@ -366,7 +492,16 @@ class DiffService:
             empty = {
                 "v1": vname1,
                 "v2": vname2,
-                "summary": {"added": 0, "removed": 0, "changed": 0, "files_added": 0, "files_removed": 0, "files_modified": 0},
+                "summary": {
+                    "added": 0,
+                    "removed": 0,
+                    "changed": 0,
+                    "marked_transitional": 0,
+                    "likely_renamed": 0,
+                    "files_added": 0,
+                    "files_removed": 0,
+                    "files_modified": 0,
+                },
                 "added": [],
                 "removed": [],
                 "changed": [],
@@ -376,6 +511,18 @@ class DiffService:
             }
             if vname1 == vname2 or (vid1 == vid2 and vid1 > 0):
                 return empty
+
+            sha1 = git_tree_resolver.resolve_commit_sha(vname1)
+            sha2 = git_tree_resolver.resolve_commit_sha(vname2)
+            cache_key = (
+                f"{get_active_repo_name()}|kconfig-diff|{KCONFIG_DIFF_FORMAT}|{sha1}|{sha2}"
+                if sha1 and sha2 and _FULL_HEX_SHA_RE.match(sha1) and _FULL_HEX_SHA_RE.match(sha2)
+                else ""
+            )
+            if cache_key:
+                cached = _DIFF_DISK.get(cache_key)
+                if isinstance(cached, dict):
+                    return {**cached, "v1": vname1, "v2": vname2}
 
             tree1 = git_tree_resolver.list_tree(vname1)
             tree2 = git_tree_resolver.list_tree(vname2)
@@ -418,16 +565,19 @@ class DiffService:
                 entry["changes"] = kconfig_field_changes(before[0]["facts"], after[0]["facts"])
             symbols.append(entry)
 
+        marked_transitional_count, likely_renamed_count = _annotate_kconfig_renames_and_transitional(symbols)
         added = [s["name"] for s in symbols if s["change"] == "added"]
         removed = [s["name"] for s in symbols if s["change"] == "removed"]
         changed = [s["name"] for s in symbols if s["change"] == "changed"]
-        return {
+        result = {
             "v1": vname1,
             "v2": vname2,
             "summary": {
                 "added": len(added),
                 "removed": len(removed),
                 "changed": len(changed),
+                "marked_transitional": marked_transitional_count,
+                "likely_renamed": likely_renamed_count,
                 "files_added": sum(1 for f in files if f["change"] == "added"),
                 "files_removed": sum(1 for f in files if f["change"] == "removed"),
                 "files_modified": sum(1 for f in files if f["change"] == "modified"),
@@ -440,6 +590,71 @@ class DiffService:
             # Both trees are read from Git, so every file is compared (kept for API compatibility)
             "unindexed_files": [],
         }
+        if cache_key:
+            _DIFF_DISK.put(cache_key, result)
+        return result
+
+    def get_maintainers_diff(self, v1: str, v2: str) -> dict[str, Any]:
+        """Semantic MAINTAINERS diff between two revisions (indexed releases or Git refs)."""
+        from webapp.backend.services.insights_service import _load_maintainers
+
+        sha1 = git_tree_resolver.resolve_commit_sha(v1)
+        sha2 = git_tree_resolver.resolve_commit_sha(v2)
+        vname1, vname2 = v1, v2
+        if sha1 is None or sha2 is None:
+            with get_reader() as reader:
+                _vid1, vname1, _vid2, vname2 = self._resolve_pair(reader, v1, v2)
+            sha1 = sha1 or git_tree_resolver.resolve_commit_sha(vname1)
+            sha2 = sha2 or git_tree_resolver.resolve_commit_sha(vname2)
+
+        cache_key = (
+            f"{get_active_repo_name()}|maintainers-diff|{MAINTAINERS_DIFF_FORMAT}|{sha1}|{sha2}"
+            if sha1 and sha2 and _FULL_HEX_SHA_RE.match(sha1) and _FULL_HEX_SHA_RE.match(sha2)
+            else ""
+        )
+        if cache_key:
+            cached = _DIFF_DISK.get(cache_key)
+            if isinstance(cached, dict):
+                return {**cached, "v1": vname1, "v2": vname2}
+
+        sections_a, _ = _load_maintainers(vname1, sha1)
+        sections_b, _ = _load_maintainers(vname2, sha2)
+
+        files_a = git_tree_resolver.list_tree(sha1 or vname1)
+        files_b = git_tree_resolver.list_tree(sha2 or vname2)
+        renamed_files: dict[str, str] | None = None
+        deleted_set: set[str] | None = None
+        if files_a is not None and files_b is not None:
+            added_paths = [p for p in files_b if p not in files_a]
+            deleted_paths = [p for p in files_a if p not in files_b]
+            rev_a = sha1 or vname1
+            rev_b = sha2 or vname2
+            renamed_pairs, _ = self._pair_renames(
+                rev_a, rev_b, files_a, files_b, added_paths, deleted_paths, use_git=True,
+            )
+            renamed_files = {o: n for o, n, _ in renamed_pairs}
+            deleted_set = set(deleted_paths) - set(renamed_files)
+
+        catchall = str(get_active_insights_config().get("catchall_section", "THE REST") or "THE REST")
+        delta = diff_maintainers(
+            sections_a,
+            sections_b,
+            renamed_files=renamed_files,
+            deleted_files=deleted_set,
+            files_a=files_a,
+            files_b=files_b,
+            catchall_section=catchall,
+        )
+        out = {
+            "v1": vname1,
+            "v2": vname2,
+            "commit_a": sha1,
+            "commit_b": sha2,
+            **delta,
+        }
+        if cache_key:
+            _DIFF_DISK.put(cache_key, out)
+        return out
 
     @staticmethod
     def _comparable(d: dict[str, Any]) -> tuple:

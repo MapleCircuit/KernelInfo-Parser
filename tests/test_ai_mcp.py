@@ -3834,6 +3834,107 @@ class TestMcpStatefulSessionsAndFallback(_McpFixture):
         finally:
             cfg["api"]["mcp_sessions"] = orig
 
+    def test_compare_revisions_and_insights_removals_and_commit_filters(self) -> None:
+        # 1. compare_revisions(kind="tree") with change_type/group_by + kind="maintainers" + kind="kconfig"
+        with patch.object(v1_router._diff_service, "get_versions_diff", return_value={
+            "v1": "v3.0",
+            "v2": "master",
+            "summary": {"added_count": 1, "removed_count": 1, "modified_count": 0, "renamed_count": 0, "unchanged_count": 0},
+            "removed_dirs": [{"dir": "drivers/old", "removed_files": 1}],
+            "changes": [
+                {"type": "added", "file_path": "drivers/new/a.c"},
+                {"type": "deleted", "file_path": "drivers/old/b.c"},
+            ],
+        }), patch.object(v1_router._diff_service, "get_maintainers_diff", return_value={
+            "v1": "v3.0",
+            "v2": "master",
+            "summary": {"removed": 1, "added": 0, "renamed": 1, "changed": 0, "files_removed_sections": 0},
+            "removed": [{"name": "OLD SUB", "status": "Maintained", "files": ["drivers/old/"], "maintainers": []}],
+            "added": [],
+            "renamed": [{"kind": "renamed", "old_name": "GOOGLE FIRMWARE", "new_name": "COREBOOT FIRMWARE", "reasons": ["shared_patterns"], "files_before": [], "files_after": []}],
+            "changed": [],
+        }), patch.object(v1_router._diff_service, "get_kconfig_diff", return_value={
+            "v1": "v3.0",
+            "v2": "master",
+            "summary": {"added": 1, "removed": 2, "changed": 0},
+            "added": ["A1"],
+            "removed": ["R1", "R2"],
+            "changed": [],
+            "symbols": [
+                {"name": "A1", "change": "added", "before": [], "after": [{"file": "Kconfig", "prompt": "A1"}]},
+                {"name": "R1", "change": "removed", "before": [{"file": "Kconfig", "prompt": "R1"}], "after": []},
+                {"name": "R2", "change": "removed", "before": [{"file": "Kconfig", "prompt": "R2"}], "after": []},
+            ],
+            "files": [],
+            "unindexed_files": [],
+        }):
+            tree_rem = self.assertToolOk(self.call("compare_revisions", {
+                "version_a": "v3.0", "version_b": "master", "kind": "tree", "change_type": "removed", "path": "drivers/old",
+            }))
+            self.assertEqual(tree_rem["total"], 1)
+            self.assertEqual(tree_rem["changes"][0]["file_path"], "drivers/old/b.c")
+
+            maint = self.assertToolOk(self.call("compare_revisions", {
+                "version_a": "v3.0", "version_b": "master", "kind": "maintainers", "change": "removed",
+            }))
+            self.assertEqual([x["name"] for x in maint["removed"]], ["OLD SUB"])
+
+            kc = self.assertToolOk(self.call("compare_revisions", {
+                "version_a": "v3.0", "version_b": "master", "kind": "kconfig", "change": "removed", "limit": 1, "offset": 1,
+            }))
+            self.assertEqual(kc["total"], 2)
+            self.assertEqual(kc["removed"], ["R2"])
+
+        # 2. get_release_insights(kind="removals") + compact MCP projection (commits capped to 5 unless verbose=True)
+        long_commits = [{"commit_hash": f"{i:040x}", "subject": f"rm {i}"} for i in range(8)]
+        long_dirs = [{"dir": f"drivers/old/d{i}", "removed_files": 1} for i in range(12)]
+        fake_rem = {
+            "state": "done",
+            "result": {
+                "version_a": "v3.0",
+                "version_b": "v3.1-rc1",
+                "commit_a": "1" * 40,
+                "commit_b": "2" * 40,
+                "summary": {"removed_subsystems": 1, "removed_parts_subsystems": 0, "renamed_or_moved": 1},
+                "removed_subsystems": [{
+                    "name": "OLD SUB",
+                    "deleted_files_count": 12,
+                    "lines_removed": 300,
+                    "removed_dirs": long_dirs,
+                    "commits": long_commits,
+                    "deleted_files": ["drivers/old/d0/a.c"],
+                }],
+                "removed_parts": [],
+                "renamed_or_moved": [{"kind": "renamed", "old_name": "A", "new_name": "B"}],
+            },
+        }
+        with patch("webapp.backend.services.insights_service.release_removals", return_value=fake_rem):
+            compact = self.assertToolOk(self.call("get_release_insights", {
+                "kind": "removals", "version": "v3.1-rc1",
+            }))
+            self.assertEqual(len(compact["removed_subsystems"][0]["commits"]), 5)
+            self.assertEqual(compact["removed_subsystems"][0]["commits_total"], 8)
+            self.assertEqual(len(compact["removed_subsystems"][0]["removed_dirs"]), 10)
+            self.assertNotIn("deleted_files", compact["removed_subsystems"][0])
+
+            full = self.assertToolOk(self.call("get_release_insights", {
+                "kind": "removals", "version_a": "v3.0", "version_b": "v3.1-rc1", "include_files": True, "verbose": True,
+            }))
+            self.assertEqual(len(full["removed_subsystems"][0]["commits"]), 8)
+            self.assertEqual(full["removed_subsystems"][0]["deleted_files"], ["drivers/old/d0/a.c"])
+
+        # 3. query_commits MCP exposes diff_filter & sort
+        with patch("api.routers.v1.run_commit_query", return_value={
+            "version": "v3.0", "page": 1, "limit": 25, "total": 1, "has_more": False, "range": "v2.6..v3.0",
+            "commits": [{"commit_hash": "e" * 40, "subject": "drop x", "lines_removed": 25}],
+        }) as mock_cq:
+            qc = self.assertToolOk(self.call("query_commits", {
+                "range": "v2.6..v3.0", "diff_filter": "D", "merges": "none", "sort": "lines_removed",
+            }))
+            self.assertEqual(qc["commits"][0]["lines_removed"], 25)
+            self.assertEqual(mock_cq.call_args.kwargs["diff_filter"], "D")
+            self.assertEqual(mock_cq.call_args.kwargs["sort"], "lines_removed")
+
 
 if __name__ == "__main__":
     unittest.main()

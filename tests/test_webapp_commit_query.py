@@ -463,6 +463,87 @@ class TestVersionlessTipAndMultiWordSearch(unittest.TestCase):
                     self.assertEqual(len(res_old["commits"]), 1)
                     self.assertNotIn("window_applied", res_old)
 
+    def test_diff_filter_merges_and_sort_by_lines_removed(self) -> None:
+        from webapp.backend.services import release_service as rs
+
+        # Invalid diff_filter or unbounded stats sort raises 400
+        with self.assertRaises(HTTPException):
+            cq.clean_diff_filter("Z")
+        with self.assertRaises(HTTPException):
+            cq.query_commits("v1.1", sort="lines_removed")
+        with self.assertRaises(HTTPException):
+            cq.query_commits("v1.1", min_lines_removed=10)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            env = {
+                **os.environ,
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_SYSTEM": "/dev/null",
+                "GIT_COMMITTER_NAME": "C",
+                "GIT_COMMITTER_EMAIL": "c@x.org",
+            }
+
+            def git(*args: str, date: str = "2025-01-01T10:00:00Z") -> str:
+                return subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env={**env, "GIT_COMMITTER_DATE": date, "GIT_AUTHOR_DATE": date},
+                ).stdout.strip()
+
+            subprocess.run(["git", "init", "-q", "-b", "master", str(repo)], check=True, env=env)
+            git("config", "user.name", "Ann")
+            git("config", "user.email", "ann@x.org")
+            (repo / "small.c").write_text("line1\nline2\n")
+            (repo / "big.c").write_text("".join(f"line {i}\n" for i in range(40)))
+            (repo / "keep.c").write_text("keep\n")
+            git("add", "-A")
+            git("commit", "-q", "-m", "init", date="2025-01-01T10:00:00Z")
+            git("tag", "v1.0")
+
+            # Branch with two non-merge deletion commits, merged into master
+            git("checkout", "-q", "-b", "feat")
+            (repo / "small.c").unlink()
+            git("add", "-A")
+            git("commit", "-q", "-m", "drop small", date="2025-01-02T10:00:00Z")
+            small_sha = git("rev-parse", "HEAD")
+
+            (repo / "big.c").unlink()
+            git("add", "-A")
+            git("commit", "-q", "-m", "drop big", date="2025-01-03T10:00:00Z")
+            big_sha = git("rev-parse", "HEAD")
+
+            git("checkout", "-q", "master")
+            (repo / "keep.c").write_text("keep updated\n")
+            git("add", "-A")
+            git("commit", "-q", "-m", "modify keep", date="2025-01-04T10:00:00Z")
+            git("merge", "--no-ff", "feat", "-m", "Merge branch 'feat'", date="2025-01-05T10:00:00Z")
+            git("tag", "v1.1")
+
+            with patch.object(cq, "get_repo_dir", lambda: repo), \
+                    patch.object(rs, "get_repo_dir", lambda: repo), \
+                    patch("webapp.backend.services.commit_facts.commit_ids", return_value={}):
+                rs._TAGS_CACHE.clear()
+
+                # diff_filter=D + merges=exclude excludes merge and modify commits
+                d_only = cq.query_commits(
+                    "v1.1", release="v1.1", diff_filter="D", merges="exclude", include_stats=True,
+                )
+                self.assertEqual([c["commit_hash"] for c in d_only["commits"]], [big_sha, small_sha])
+                self.assertTrue(all(not c["is_merge"] for c in d_only["commits"]))
+                self.assertEqual(d_only["commits"][0]["deleted_files"], ["big.c"])
+                self.assertEqual(d_only["commits"][0]["lines_removed"], 40)
+
+                # sort=lines_removed with min_lines_removed filters out small deletion
+                sorted_rem = cq.query_commits(
+                    "v1.1", range_="v1.0..v1.1", diff_filter="D", merges="none",
+                    sort="lines_removed", min_lines_removed=10,
+                )
+                self.assertEqual([c["commit_hash"] for c in sorted_rem["commits"]], [big_sha])
+                self.assertEqual(sorted_rem["total"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -261,6 +261,122 @@ def get_subsystem_health(
     return _with_repo(job_answer(insights_service.subsystem_health(ver, window, wait=2.0), _shape))
 
 
+@router.get("/insights/removals", dependencies=[Depends(require_feature("insights", "commits"))])
+def get_release_removals(
+    version: Annotated[str | None, Query(max_length=256)] = None,
+    version_a: Annotated[str | None, Query(max_length=256)] = None,
+    version_b: Annotated[str | None, Query(max_length=256)] = None,
+    from_rev: Annotated[str | None, Query(alias="from", max_length=256)] = None,
+    to_rev: Annotated[str | None, Query(alias="to", max_length=256)] = None,
+    cycle: Annotated[bool, Query(description="On an `-rc` tag, span from the previous final release instead of prior `-rc`.")] = False,
+    q: Annotated[str, Query(max_length=256, description="Filter by subsystem, symbol, directory, pattern, or commit subject.")] = "",
+    section: Annotated[str, Query(max_length=256, description="Filter to matching MAINTAINERS subsystem names.")] = "",
+    include_renamed: Annotated[bool, Query(description="Include renamed, moved, consolidated, and transitional items.")] = True,
+    include_files: Annotated[bool, Query(description="Include raw deleted file path lists per subsystem/part.")] = False,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> Any:
+    """Unified release/merge-window removals: removed subsystems, removed subsystem parts, Kconfig removals, deleted dirs, and removing commits."""
+    eff_a = (version_a or from_rev or "").strip() or None
+    eff_b = (version_b or to_rev or "").strip() or None
+    if eff_a or eff_b:
+        if not (eff_a and eff_b):
+            raise HTTPException(status_code=400, detail="Provide both `version_a` and `version_b` (or `from` and `to`).")
+        safe_rev(eff_a, "version_a")
+        safe_rev(eff_b, "version_b")
+        ver: str | None = None
+    else:
+        ver = resolve_version(version)
+
+    needle = q.strip().lower()
+    sec_needle = section.strip().lower()
+
+    def _strip_files(item: dict[str, Any]) -> dict[str, Any]:
+        if include_files:
+            return dict(item)
+        return {k: v for k, v in item.items() if k != "deleted_files"}
+
+    def _matches_sec_q(name: str, item: dict[str, Any]) -> bool:
+        if sec_needle and sec_needle not in name.lower():
+            return False
+        if not needle:
+            return True
+        if needle in name.lower():
+            return True
+        for k in ("patterns", "deleted_files"):
+            if any(needle in str(v).lower() for v in item.get(k) or ()):
+                return True
+        for d in item.get("removed_dirs") or ():
+            if needle in str(d.get("dir") or "").lower():
+                return True
+        for p in item.get("removed_patterns") or ():
+            if needle in str(p.get("pattern") or "").lower():
+                return True
+        for kc in item.get("removed_kconfig") or ():
+            if needle in str(kc.get("symbol") or "").lower() or needle in str(kc.get("file") or "").lower():
+                return True
+        for c in item.get("commits") or ():
+            if needle in str(c.get("subject") or "").lower() or needle in str(c.get("commit_hash") or "").lower():
+                return True
+        return False
+
+    def _matches_renamed(item: dict[str, Any]) -> bool:
+        hay = " ".join(
+            str(item.get(k) or "")
+            for k in ("old_name", "new_name", "section", "pattern", "symbol", "replaced_by", "dir", "file")
+        ).lower()
+        if sec_needle and sec_needle not in hay:
+            return False
+        return not (needle and needle not in hay)
+
+    def _shape(r: dict[str, Any]) -> dict[str, Any]:
+        subs = [
+            _strip_files(s)
+            for s in r.get("removed_subsystems") or ()
+            if _matches_sec_q(str(s.get("name") or ""), s)
+        ]
+        parts = [
+            _strip_files(p)
+            for p in r.get("removed_parts") or ()
+            if _matches_sec_q(str(p.get("subsystem") or ""), p)
+        ]
+        combined = [("subsystem", s) for s in subs] + [("part", p) for p in parts]
+        page, total, truncated = paginate_items(combined, limit, offset)
+        page_subs = [item for kind, item in page if kind == "subsystem"]
+        page_parts = [item for kind, item in page if kind == "part"]
+
+        out: dict[str, Any] = {
+            "repo": get_active_repo_name(),
+            "version_a": r.get("version_a"),
+            "version_b": r.get("version_b"),
+            "commit_a": r.get("commit_a"),
+            "commit_b": r.get("commit_b"),
+            "summary": r.get("summary"),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "truncated": truncated,
+            "removed_subsystems": page_subs,
+            "removed_parts": page_parts,
+        }
+        if include_renamed:
+            ren_all = [item for item in r.get("renamed_or_moved") or () if _matches_renamed(item)]
+            ren_page = ren_all[:limit] if offset == 0 else []
+            out["renamed_or_moved_total"] = len(ren_all)
+            out["renamed_or_moved_truncated"] = offset == 0 and len(ren_all) > limit
+            out["renamed_or_moved"] = ren_page
+        return out
+
+    return _with_repo(
+        job_answer(
+            insights_service.release_removals(
+                ver, version_a=eff_a, version_b=eff_b, cycle=cycle, wait=2.0,
+            ),
+            _shape,
+        )
+    )
+
+
 @router.get("/insights/cves", dependencies=[Depends(require_feature("insights", "cve"))])
 def get_release_cve_report(
     version: Annotated[str | None, Query(max_length=256)] = None,

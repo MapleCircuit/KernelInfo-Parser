@@ -2531,3 +2531,25 @@ def subsystem_health(tag: str, window: int = 4, wait: float = 0.0) -> dict[str, 
         ck,
         wait,
     )
+
+
+def release_removals(
+    version: str | None = None,
+    *,
+    version_a: str | None = None,
+    version_b: str | None = None,
+    cycle: bool = False,
+    wait: float = 0.0,
+) -> dict[str, Any]:
+    """On-demand cached removals insight for a release/RC or explicit revision pair."""
+    from webapp.backend.services.removals_service import (
+        release_removals as _release_removals,
+    )
+
+    return _release_removals(
+        version,
+        version_a=version_a,
+        version_b=version_b,
+        cycle=cycle,
+        wait=wait,
+    )

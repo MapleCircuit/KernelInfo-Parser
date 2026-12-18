@@ -600,5 +600,145 @@ class TestMaintainerAndCreditsIntegration(unittest.TestCase):
                 main.G.MF = orig_g_mf
 
 
+class TestMaintainerDiff(unittest.TestCase):
+    """Test pure semantic MAINTAINERS diffing (`parser.maintainer_ast.maintainer_diff.diff_maintainers`)."""
+
+    def test_removed_added_renamed_consolidated_and_changed(self) -> None:
+        from parser.maintainer_ast.maintainer_diff import diff_maintainers
+
+        raw_a = """CRYPTO LIBRARY
+M: Herbert Xu <herbert@gondor.apana.org.au>
+S: Maintained
+F: lib/crypto/
+
+GOOGLE FIRMWARE DRIVERS
+M: Julius Werner <jwerner@chromium.org>
+S: Supported
+T: git https://chromium.googlesource.com/chromiumos/third_party/kernel
+F: drivers/firmware/google/
+
+KEYS-TRUSTED-PLPKS
+M: Nayna Jain <nayna@linux.ibm.com>
+S: Supported
+F: security/keys/trusted-keys/trusted_plpks.c
+
+LEGACY FOOBAR DRIVER
+M: Old Dev <old@example.org>
+S: Maintained
+F: drivers/misc/legacy_foobar/
+
+SIPHASH PRF ROUTINES
+M: Jason Donenfeld <Jason@zx2c4.com>
+S: Maintained
+F: lib/siphash.c
+F: include/linux/siphash.h
+
+USB GADGET SUBSYSTEM
+M: Greg KH <gregkh@linuxfoundation.org>
+S: Maintained
+F: drivers/usb/gadget/
+F: drivers/usb/gadget/udc/legacy_udc.c
+
+THE REST
+M: Linus Torvalds <torvalds@linux-foundation.org>
+S: Maintained
+F: *
+F: */
+"""
+
+        raw_b = """CRYPTO LIBRARY
+M: Herbert Xu <herbert@gondor.apana.org.au>
+S: Maintained
+F: lib/crypto/
+F: lib/siphash.c
+F: include/linux/siphash.h
+
+COREBOOT FIRMWARE DRIVERS
+M: Julius Werner <jwerner@chromium.org>
+S: Supported
+T: git https://chromium.googlesource.com/chromiumos/third_party/kernel
+F: drivers/firmware/google/
+
+KEYS-TRUSTED-PKWM
+M: Nayna Jain <nayna@linux.ibm.com>
+S: Supported
+F: security/keys/trusted-keys/trusted_pkwm.c
+
+NEW BAZ DRIVER
+M: New Dev <new@example.org>
+S: Maintained
+F: drivers/misc/new_baz.c
+
+USB GADGET SUBSYSTEM
+M: Greg KH <gregkh@linuxfoundation.org>
+M: New CoMaint <comaint@example.org>
+S: Supported
+F: drivers/usb/gadget/
+F: drivers/usb/gadget/function/u_new.c
+
+THE REST
+M: Linus Torvalds <torvalds@linux-foundation.org>
+S: Maintained
+F: *
+F: */
+"""
+        secs_a = MaintainerParser(raw_a).parse()
+        secs_b = MaintainerParser(raw_b).parse()
+
+        files_a = {
+            "lib/crypto/sha256.c",
+            "drivers/firmware/google/coreboot_table.c",
+            "security/keys/trusted-keys/trusted_plpks.c",
+            "drivers/misc/legacy_foobar/main.c",
+            "lib/siphash.c",
+            "include/linux/siphash.h",
+            "drivers/usb/gadget/udc/core.c",
+            "drivers/usb/gadget/udc/legacy_udc.c",
+        }
+        files_b = {
+            "lib/crypto/sha256.c",
+            "drivers/firmware/google/coreboot_table.c",
+            "security/keys/trusted-keys/trusted_pkwm.c",
+            "drivers/misc/new_baz.c",
+            "lib/siphash.c",
+            "include/linux/siphash.h",
+            "drivers/usb/gadget/udc/core.c",
+            "drivers/usb/gadget/function/u_new.c",
+        }
+        renamed_files = {
+            "security/keys/trusted-keys/trusted_plpks.c": "security/keys/trusted-keys/trusted_pkwm.c",
+        }
+        deleted_files = {
+            "drivers/misc/legacy_foobar/main.c",
+            "drivers/usb/gadget/udc/legacy_udc.c",
+        }
+
+        res = diff_maintainers(
+            secs_a,
+            secs_b,
+            renamed_files=renamed_files,
+            deleted_files=deleted_files,
+            files_a=files_a,
+            files_b=files_b,
+        )
+        self.assertEqual([r["name"] for r in res["removed"]], ["LEGACY FOOBAR DRIVER"])
+        self.assertEqual([a["name"] for a in res["added"]], ["NEW BAZ DRIVER"])
+
+        renamed_pairs = {(r["kind"], r["old_name"], r["new_name"]) for r in res["renamed"]}
+        self.assertIn(("renamed", "GOOGLE FIRMWARE DRIVERS", "COREBOOT FIRMWARE DRIVERS"), renamed_pairs)
+        self.assertIn(("renamed", "KEYS-TRUSTED-PLPKS", "KEYS-TRUSTED-PKWM"), renamed_pairs)
+        self.assertIn(("consolidated", "SIPHASH PRF ROUTINES", "CRYPTO LIBRARY"), renamed_pairs)
+
+        changed_by_name = {c["name"]: c for c in res["changed"]}
+        usb = changed_by_name["USB GADGET SUBSYSTEM"]
+        self.assertEqual(usb["files_removed"], ["drivers/usb/gadget/udc/legacy_udc.c"])
+        self.assertEqual(usb["files_added"], ["drivers/usb/gadget/function/u_new.c"])
+        self.assertEqual(usb["status_changed"], {"before": "Maintained", "after": "Supported"})
+        self.assertEqual(usb["maintainers_changed"]["added"], ["New CoMaint <comaint@example.org>"])
+        self.assertEqual(res["summary"]["removed"], 1)
+        self.assertEqual(res["summary"]["added"], 1)
+        self.assertEqual(res["summary"]["renamed"], 3)
+
+
 if __name__ == "__main__":
     unittest.main()

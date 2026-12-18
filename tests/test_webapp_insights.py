@@ -1834,3 +1834,264 @@ class TestSubsystemHealthDeltasAndFixes(unittest.TestCase):
         self.assertNotEqual(seen_keys[0], seen_keys[1])
 
 
+class TestReleaseRemovals(unittest.TestCase):
+    """End-to-end fixture Git repo test for unified removals insight (`removals_service.py`)."""
+
+    def test_removals_subsystems_parts_renames_and_commit_attribution(self) -> None:
+        import shutil
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        if not shutil.which("git"):
+            self.skipTest("git is not installed")
+
+        from tests.db_fixtures import make_db, patch_reader
+        from webapp.backend.database import helpers as db_helpers
+        from webapp.backend.services import (
+            diff_service,
+            kconfig_facts,
+            removals_service,
+            tree_resolver as tr_mod,
+        )
+        from webapp.backend.services.tree_resolver import git_tree_resolver
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "linux"
+            env = {
+                **os.environ,
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_SYSTEM": "/dev/null",
+                "GIT_AUTHOR_NAME": "Linus",
+                "GIT_AUTHOR_EMAIL": "torvalds@linux-foundation.org",
+                "GIT_COMMITTER_NAME": "Linus",
+                "GIT_COMMITTER_EMAIL": "torvalds@linux-foundation.org",
+            }
+
+            def git(*args: str, author: str = "Linus <torvalds@linux-foundation.org>", date: str = "2026-01-01T10:00:00Z") -> str:
+                return subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env={**env, "GIT_COMMITTER_DATE": date, "GIT_AUTHOR_DATE": date},
+                ).stdout.strip()
+
+            def commit(msg: str, author: str = "Dev <dev@x.org>", date: str = "2026-01-02T10:00:00Z") -> str:
+                git("add", "-A", date=date)
+                git("commit", "-q", "-m", msg, f"--author={author}", date=date)
+                return git("rev-parse", "HEAD")
+
+            subprocess.run(["git", "init", "-q", "-b", "master", str(repo)], check=True, env=env)
+            (repo / "MAINTAINERS").write_text(
+                """CRYPTO LIBRARY
+M: Herbert Xu <herbert@x.org>
+S: Maintained
+F: lib/crypto/
+
+GOOGLE FIRMWARE DRIVERS
+M: Julius Werner <jwerner@x.org>
+S: Supported
+F: drivers/firmware/google/
+
+LEGACY FOO SUBSYSTEM
+M: Old Maint <old@x.org>
+S: Maintained
+F: drivers/foo/
+
+SIPHASH PRF ROUTINES
+M: Jason Donenfeld <jason@x.org>
+S: Maintained
+F: lib/siphash.c
+
+USB GADGET SUBSYSTEM
+M: Greg KH <gregkh@x.org>
+S: Maintained
+F: drivers/usb/gadget/
+F: drivers/usb/gadget/old_part.c
+
+THE REST
+M: Linus Torvalds <torvalds@linux-foundation.org>
+S: Maintained
+F: *
+F: */
+""",
+                encoding="utf-8",
+            )
+            for rel, content in {
+                "Kconfig": 'source "drivers/foo/Kconfig"\nsource "drivers/media/Kconfig"\n',
+                "lib/crypto/sha256.c": "int sha256(void) { return 0; }\n",
+                "lib/siphash.c": "int siphash(void) { return 0; }\n",
+                "drivers/firmware/google/coreboot.c": "int cb(void) { return 0; }\n",
+                "drivers/foo/Kconfig": 'config LEGACY_FOO\n\ttristate "Legacy Foo driver"\n',
+                "drivers/foo/foo.c": "int foo_a(void) { return 1; }\nint foo_b(void) { return 2; }\n",
+                "drivers/usb/gadget/core.c": "int usb_core(void) { return 0; }\n",
+                "drivers/usb/gadget/old_part.c": "int old_part(void) { return 1; }\n",
+                "drivers/media/Kconfig": (
+                    'config VIDEO_OLD\n\tbool "Old video driver"\n'
+                    'config VIDEO_DEAD\n\tbool "Dead video driver"\n'
+                    'config VIDEO_NEW\n\tbool "New unified driver"\n'
+                ),
+                "drivers/orphan_drv/orphan.c": "int orphan(void) { return 1; }\n",
+            }.items():
+                (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                (repo / rel).write_text(content, encoding="utf-8")
+            commit("Initial v1.0", date="2026-01-01T10:00:00Z")
+            git("tag", "v1.0")
+
+            # Side branch for merge window removals
+            git("checkout", "-q", "-b", "removals-pr")
+            (repo / "drivers/foo/Kconfig").unlink()
+            (repo / "drivers/foo/foo.c").unlink()
+            (repo / "MAINTAINERS").write_text(
+                (repo / "MAINTAINERS").read_text(encoding="utf-8").replace(
+                    "LEGACY FOO SUBSYSTEM\nM: Old Maint <old@x.org>\nS: Maintained\nF: drivers/foo/\n\n",
+                    "",
+                ),
+                encoding="utf-8",
+            )
+            c_foo = commit("drivers: remove LEGACY FOO subsystem", author="Cleaner <clean@x.org>", date="2026-01-03T10:00:00Z")
+
+            # Surviving subsystem drops F: pattern & deletes file + unmapped dir deletion
+            (repo / "drivers/usb/gadget/old_part.c").unlink()
+            (repo / "MAINTAINERS").write_text(
+                (repo / "MAINTAINERS").read_text(encoding="utf-8").replace(
+                    "F: drivers/usb/gadget/old_part.c\n",
+                    "",
+                ),
+                encoding="utf-8",
+            )
+            c_usb = commit("usb: gadget: drop old_part driver", author="Greg KH <gregkh@x.org>", date="2026-01-04T10:00:00Z")
+
+            (repo / "drivers/orphan_drv/orphan.c").unlink()
+            c_orphan = commit("drivers: remove unmaintained orphan_drv", date="2026-01-05T10:00:00Z")
+
+            # Kconfig removal + transitional marker + subsystem rename + consolidation
+            (repo / "Kconfig").write_text('source "drivers/media/Kconfig"\n', encoding="utf-8")
+            (repo / "drivers/media/Kconfig").write_text(
+                'config VIDEO_OLD\n\tbool "Old video driver (transitional)"\n\ttransitional\n\tselect VIDEO_NEW\n'
+                'config VIDEO_NEW\n\tbool "New unified driver"\n',
+                encoding="utf-8",
+            )
+            c_kc = commit("media: mark VIDEO_OLD transitional and drop VIDEO_DEAD", date="2026-01-06T10:00:00Z")
+
+            maint_now = (repo / "MAINTAINERS").read_text(encoding="utf-8")
+            maint_now = maint_now.replace("GOOGLE FIRMWARE DRIVERS", "COREBOOT FIRMWARE DRIVERS")
+            maint_now = maint_now.replace(
+                "F: lib/crypto/\n",
+                "F: lib/crypto/\nF: lib/siphash.c\n",
+            ).replace(
+                "SIPHASH PRF ROUTINES\nM: Jason Donenfeld <jason@x.org>\nS: Maintained\nF: lib/siphash.c\n\n",
+                "",
+            )
+            (repo / "MAINTAINERS").write_text(maint_now, encoding="utf-8")
+            commit("MAINTAINERS: rename Google firmware and fold siphash into crypto", date="2026-01-07T10:00:00Z")
+
+            git("checkout", "-q", "master")
+            m_sha = git(
+                "merge", "--no-ff", "removals-pr",
+                "-m", "Merge branch 'removals-pr'",
+                date="2026-01-08T10:00:00Z",
+            )
+            m_sha = git("rev-parse", "HEAD")
+            git("tag", "v1.1-rc1")
+
+            db = make_db("mock")
+            from core import DBLayout as D
+            for tbl in (D.m_git_ref, D.m_commit, D.m_ingest_state, D.m_file, D.m_blob_facts, D.m_file_name):
+                db.create_table(tbl)
+
+            with patch_reader(db), \
+                    mock.patch.object(rs, "get_repo_dir", lambda: repo), \
+                    mock.patch.object(ins, "get_repo_dir", lambda: repo), \
+                    mock.patch.object(diff_service, "get_repo_dir", lambda: repo), \
+                    mock.patch.object(db_helpers, "get_repo_dir", lambda: repo), \
+                    mock.patch.object(tr_mod, "get_repo_dir", lambda: repo), \
+                    mock.patch.object(kconfig_facts, "get_repo_dir", lambda: repo), \
+                    mock.patch.object(removals_service, "get_repo_dir", lambda: repo), \
+                    mock.patch.object(ins, "_DISK", _NoDisk()), \
+                    mock.patch.object(diff_service, "_DIFF_DISK", _NoDisk()):
+                rs._TAGS_CACHE.clear()
+                git_tree_resolver.clear_revision_caches()
+                kconfig_facts._DEFS_CACHE.clear()
+                db_helpers.clear_version_caches()
+                self.addCleanup(db_helpers.clear_version_caches)
+                state = ins.release_removals("v1.1-rc1", wait=10.0)
+                self.assertEqual(state["state"], "done", state.get("error"))
+                res = state["result"]
+
+            self.assertEqual((res["version_a"], res["version_b"]), ("v1.0", "v1.1-rc1"))
+
+            # 1. Whole removed subsystem + non-merge removing commit + introducing merge
+            rem_subs = {s["name"]: s for s in res["removed_subsystems"]}
+            self.assertEqual(list(rem_subs.keys()), ["LEGACY FOO SUBSYSTEM"])
+            foo = rem_subs["LEGACY FOO SUBSYSTEM"]
+            self.assertEqual(foo["deleted_files_count"], 2)
+            self.assertEqual(foo["removing_commit"]["commit_hash"], c_foo)
+            self.assertEqual(foo["removing_commit"]["merge_commit"]["commit_hash"], m_sha)
+            self.assertEqual([k["symbol"] for k in foo["removed_kconfig"]], ["LEGACY_FOO"])
+
+            # 2. Surviving subsystem parts: USB dropped F: pattern, THE REST caught orphan_drv + Kconfig
+            parts = {p["subsystem"]: p for p in res["removed_parts"]}
+            self.assertIn("USB GADGET SUBSYSTEM", parts)
+            usb = parts["USB GADGET SUBSYSTEM"]
+            self.assertEqual(usb["removed_patterns"][0]["pattern"], "drivers/usb/gadget/old_part.c")
+            self.assertEqual(usb["removed_patterns"][0]["removing_commit"]["commit_hash"], c_usb)
+
+            rest = parts["THE REST"]
+            self.assertTrue(any(d["dir"] == "drivers/orphan_drv" and d["removing_commit"]["commit_hash"] == c_orphan for d in rest["removed_dirs"]))
+            kc_by_sym = {k["symbol"]: k for k in rest["removed_kconfig"]}
+            self.assertIn("VIDEO_DEAD", kc_by_sym)
+            self.assertEqual(kc_by_sym["VIDEO_DEAD"]["removing_commit"]["commit_hash"], c_kc)
+            self.assertNotIn("VIDEO_OLD", kc_by_sym)  # transitional, not removed!
+
+            # 3. Renamed / consolidated / transitional items separated into renamed_or_moved
+            ren = res["renamed_or_moved"]
+            self.assertTrue(any(x.get("kind") == "renamed" and x.get("old_name") == "GOOGLE FIRMWARE DRIVERS" and x.get("new_name") == "COREBOOT FIRMWARE DRIVERS" for x in ren))
+            self.assertTrue(any(x.get("kind") == "consolidated" and x.get("old_name") == "SIPHASH PRF ROUTINES" and x.get("new_name") == "CRYPTO LIBRARY" for x in ren))
+            self.assertTrue(any(x.get("kind") == "kconfig_transitional" and x.get("symbol") == "VIDEO_OLD" and x.get("replaced_by") == ["VIDEO_NEW"] for x in ren))
+
+    def test_diff_service_removed_dirs_and_kconfig_annotations(self) -> None:
+        from webapp.backend.services.diff_service import (
+            _annotate_kconfig_renames_and_transitional,
+            compute_removed_dirs,
+        )
+
+        files_v2 = {"drivers/net/keep.c": "1"}
+        deleted = ["drivers/old_sub/a.c", "drivers/old_sub/sub/b.c", "drivers/net/drop.c"]
+        dirs = compute_removed_dirs(files_v2, deleted)
+        self.assertEqual(dirs, [{"dir": "drivers/old_sub", "removed_files": 2}])
+
+        syms = [
+            {
+                "name": "RTL8723BS",
+                "change": "removed",
+                "before": [{"file": "drivers/staging/rtl8723bs/Kconfig", "prompt": "Realtek RTL8723BS SDIO", "type": 2, "facts": {"transitional": False}}],
+                "after": [],
+            },
+            {
+                "name": "RTW88_8723BS",
+                "change": "added",
+                "before": [],
+                "after": [{"file": "drivers/net/wireless/realtek/rtw88/Kconfig", "prompt": "Realtek RTL8723BS SDIO", "type": 2, "facts": {"transitional": False}}],
+            },
+            {
+                "name": "OLD_FOO",
+                "change": "changed",
+                "before": [{"file": "Kconfig", "prompt": "Old foo", "type": 1, "facts": {"transitional": False, "selects": [], "implies": []}}],
+                "after": [{"file": "Kconfig", "prompt": "Old foo", "type": 1, "facts": {"transitional": True, "selects": ["NEW_FOO"], "implies": []}}],
+            },
+        ]
+        trans_cnt, ren_cnt = _annotate_kconfig_renames_and_transitional(syms)
+        self.assertEqual((trans_cnt, ren_cnt), (1, 0))  # different dir -> not same-file/dir rename unless same dir
+        # Same directory rename test
+        syms[1]["after"][0]["file"] = "drivers/staging/rtl8723bs/Kconfig"
+        trans_cnt2, ren_cnt2 = _annotate_kconfig_renames_and_transitional(syms)
+        self.assertEqual((trans_cnt2, ren_cnt2), (1, 1))
+        self.assertEqual(syms[0]["likely_renamed_to"], "RTW88_8723BS")
+        self.assertEqual(syms[1]["likely_renamed_from"], "RTL8723BS")
+        self.assertTrue(syms[2]["marked_transitional"])
+        self.assertEqual(syms[2]["transitional_selects"], ["NEW_FOO"])
+
+

@@ -179,8 +179,8 @@ _DIRECT_TOOL_DESCS: dict[str, str] = {
     "get_implementations": "Ops-table / function-pointer implementations by `struct` or `function`.",
     "grep_code": "Bounded `git grep` over a revision tree.",
     "query_commits": (
-        "Commit subject/body search via `git log` (omitted `version` covers up to latest branch/RC; "
-        "default 730d lookback, optional `include_body`). Prefer `search_mail` or `get_release_insights` for broad recent-cycle discovery."
+        "Commit search via `git log` (omitted `version` covers up to latest branch/RC; "
+        "supports `diff_filter`, `merges`, `sort`, `include_stats`, `include_body`). Prefer `search_mail` or `get_release_insights` for broad discovery."
     ),
     "get_file_blame": "Bounded `git blame` line slice.",
     "search_kconfig": "Search Kconfig symbols by name or prompt.",
@@ -1665,6 +1665,28 @@ def _project_mcp_result(
                 else:
                     compact_top[role_key] = role_rows[:10]
             out["top"] = compact_top
+        return out
+
+    if name == "get_release_insights" and input_args.get("kind") == "removals":
+        out = dict(result)
+        for bucket in ("removed_subsystems", "removed_parts"):
+            rows = out.get(bucket)
+            if not isinstance(rows, list):
+                continue
+            compact_rows: list[Any] = []
+            for item in rows:
+                if not isinstance(item, dict):
+                    compact_rows.append(item)
+                    continue
+                ci = dict(item)
+                if isinstance(ci.get("commits"), list) and len(ci["commits"]) > 5:
+                    ci["commits_total"] = len(ci["commits"])
+                    ci["commits"] = ci["commits"][:5]
+                if isinstance(ci.get("removed_dirs"), list) and len(ci["removed_dirs"]) > 10:
+                    ci["removed_dirs_total"] = len(ci["removed_dirs"])
+                    ci["removed_dirs"] = ci["removed_dirs"][:10]
+                compact_rows.append(ci)
+            out[bucket] = compact_rows
         return out
 
     if name == "get_tree":
